@@ -20,9 +20,13 @@ interface AndroidNativeComponent {
 typealias NativeComponentFactory = (context: Context, emit: (String, Any?) -> Unit) -> AndroidNativeComponent
 class AndroidPlatformExtensions(
     val modules: Map<String, NativeModuleHandler> = emptyMap(),
-    val components: Map<String, NativeComponentFactory> = emptyMap(),
+    components: Map<String, NativeComponentFactory> = emptyMap(),
     val subscriptions: Map<String, NativeEventSource> = emptyMap()
-)
+) {
+    val components: Map<String, NativeComponentFactory> = components.toMutableMap().apply {
+        putIfAbsent("AnseronUI.DateTimePicker") { context, emit -> AndroidDateTimePicker(context, emit) }
+    }
+}
 internal fun decodeNativeJSON(value: String): Any? = JSONTokener(value).nextValue().let { if (it === JSONObject.NULL) null else it }
 internal fun encodeNativeJSON(value: Any?): String {
     val wrapped = JSONObject.wrap(value) ?: JSONObject.NULL

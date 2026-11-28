@@ -722,7 +722,7 @@ class AndroidRenderer(val root: FrameLayout, private val extensions: AndroidPlat
                 "View" -> { view = ShadowLayout(); content = view }
                 "Text" -> { view = textPool.pollFirst() ?: TextView(root.context); content = null }
                 "RichText" -> { view = TextView(root.context); content = null }
-                "TextInput" -> { view = EditText(root.context); content = null }
+                "TextInput" -> { view = EditText(root.context).apply { background = null; setPadding(0, 0, 0, 0) }; content = null }
                 "ScrollView" -> {
                     val scroll = TouchScrollView().apply { isFillViewport = true }
                     val inner = ShadowLayout()

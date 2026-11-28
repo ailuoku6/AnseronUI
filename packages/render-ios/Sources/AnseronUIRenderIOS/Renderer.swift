@@ -399,6 +399,7 @@ private final class TouchSession {
     private var revision: UInt32 = 0
     private let extensions: IOSPlatformExtensions
     private var touchSessions: [ObjectIdentifier: TouchSession] = [:]
+    private var appearanceRefreshScheduled = false
 
     public init(root: UIView, extensions: IOSPlatformExtensions? = nil) {
         self.root = root
@@ -498,6 +499,16 @@ private final class TouchSession {
 
     /// Repaint stored declarations without re-entering Core or changing layout.
     public func appearanceChanged() {
+        guard !appearanceRefreshScheduled else { return }
+        appearanceRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.appearanceRefreshScheduled = false
+            self.refreshAppearance()
+        }
+    }
+
+    private func refreshAppearance() {
         if #available(iOS 18.0, *) { root.updateTraitsIfNeeded() }
         for record in nodes.values {
             guard let raw = record.declaredProps else { continue }
@@ -534,6 +545,8 @@ private final class TouchSession {
             view = label
         case "TextInput":
             let field = UITextField()
+            field.borderStyle = .none
+            field.backgroundColor = .clear
             field.font = font
             field.text = text.isEmpty ? " " : text
             view = field
@@ -563,6 +576,9 @@ private final class TouchSession {
                 view = label; content = label
             case "TextInput":
                 let field = UITextField()
+                field.borderStyle = .none
+                field.backgroundColor = .clear
+                field.textAlignment = .left
                 field.autocapitalizationType = .none
                 field.autocorrectionType = .no
                 field.spellCheckingType = .no
@@ -842,8 +858,9 @@ private final class TouchSession {
                     offset += length
                 }
             }
-        } else if affects("value", "inputRevision", "placeholder", "placeholderTextColor", "dmPlaceholderTextColor", "fontSize", "fontWeight", "fontStyle", "color", "dmColor", "editable", "disabled", "secureTextEntry", "keyboardType", "returnKeyType", "autoCapitalize", "autoCorrect", "maxLength"), let field = view as? UITextField {
+        } else if affects("value", "inputRevision", "placeholder", "placeholderTextColor", "dmPlaceholderTextColor", "fontSize", "fontWeight", "fontStyle", "color", "dmColor", "editable", "disabled", "secureTextEntry", "keyboardType", "returnKeyType", "autoCapitalize", "autoCorrect", "maxLength", "textAlign"), let field = view as? UITextField {
             record.applyingValue = true
+            field.textAlignment = alignment(props.textAlign)
             if affects("value", "inputRevision"), (props.inputRevision ?? 0) >= record.inputRevision && field.markedTextRange == nil {
                 let value = props.value ?? ""
                 if field.text != value { field.text = value }
@@ -995,6 +1012,10 @@ private final class TouchSession {
             value.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: value.length))
             label.attributedText = value
         }
+    }
+
+    private func alignment(_ value: String?) -> NSTextAlignment {
+        value == "center" ? .center : (value == "right" ? .right : .left)
     }
 
     public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {

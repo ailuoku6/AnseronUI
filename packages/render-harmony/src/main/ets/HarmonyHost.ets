@@ -113,6 +113,7 @@ export class HarmonyHost {
   private netConnection: connection.NetConnection | null = null;
   private active: boolean = true;
   private dark: boolean = false;
+  private appearanceRefreshQueued: boolean = false;
   private environmentVersion: number = 0;
   private keyboardListener: (height: number) => void = (height: number) => { this.events.emit('keyboard', new KeyboardValue(height > 0, this.ui.px2vp(height))); };
   private configListener: (configuration: Configuration) => void = (configuration: Configuration) => { this.setAppearance(configuration.colorMode === 0); this.environmentChanged(); };
@@ -563,7 +564,18 @@ export class HarmonyHost {
   }
   setActive(active: boolean): void { if (this.active === active) return; this.active = active; this.radio?.setActive(active && this.visible); this.events.emit('appState',active ? 'active' : 'background'); }
   private environmentChanged(): void { if (this.ready && !this.closed) { const payload: EnvironmentChanged = { type: 'EnvironmentChanged', version: ++this.environmentVersion }; this.send(payload); } }
-  setAppearance(dark: boolean): void { if (this.dark === dark) return; this.dark = dark; if (this.renderer) native.appearance(this.renderer,dark); this.events.emit('appearance',dark ? 'dark' : 'light'); }
+  setAppearance(dark: boolean): void {
+    if (this.dark === dark) return;
+    this.dark = dark;
+    if (!this.appearanceRefreshQueued) {
+      this.appearanceRefreshQueued = true;
+      setTimeout(() => {
+        this.appearanceRefreshQueued = false;
+        if (!this.closed && this.renderer) native.appearance(this.renderer, this.dark);
+      }, 0);
+    }
+    this.events.emit('appearance', dark ? 'dark' : 'light');
+  }
   private metrics(): WindowMetrics {
     const value = new WindowMetrics(this.width, this.height, this.ui.vp2px(1));
     if (this.systemWindow) {

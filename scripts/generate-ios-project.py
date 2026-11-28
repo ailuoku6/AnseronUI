@@ -14,6 +14,7 @@ build_files = []
 for path, filetype in [
     ('App.swift', 'sourcecode.swift'),
     ('../../../packages/render-ios/Sources/AnseronUIRenderIOS/Extensions.swift', 'sourcecode.swift'),
+    ('../../../packages/render-ios/Sources/AnseronUIRenderIOS/DateTimePicker.swift', 'sourcecode.swift'),
     ('../../../packages/render-ios/Sources/AnseronUIRenderIOS/StandardServices.swift', 'sourcecode.swift'),
     ('../../../packages/render-ios/Sources/AnseronUIRenderIOS/ApplicationServices.swift', 'sourcecode.swift'),
     ('../../../packages/render-ios/Sources/AnseronUIRenderIOS/RadioServices.swift', 'sourcecode.swift'),

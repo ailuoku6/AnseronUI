@@ -291,7 +291,7 @@ private final class DesktopScrollView: NSScrollView {
         case "TextInput":
             let field = NSTextField(); field.delegate = self
             field.target = self; field.action = #selector(submitted(_:))
-            field.isBezeled = false; field.drawsBackground = false
+            field.isBezeled = false; field.drawsBackground = false; field.focusRingType = .none
             widget = field; content = field
         case "ScrollView":
             let scroll = DesktopScrollView(); scroll.drawsBackground = false; scroll.borderType = .noBorder
@@ -387,7 +387,7 @@ private final class DesktopScrollView: NSScrollView {
             let replacement: NSTextField = p.secureTextEntry == true ? NSSecureTextField() : NSTextField()
             replacement.frame = field.frame; replacement.autoresizingMask = [.width,.height]
             replacement.stringValue = field.stringValue; replacement.delegate = self; replacement.target = self; replacement.action = #selector(submitted(_:))
-            replacement.isBezeled = false; replacement.drawsBackground = false
+            replacement.isBezeled = false; replacement.drawsBackground = false; replacement.focusRingType = .none
             field.removeFromSuperview(); r.view.addSubview(replacement); r.widget = replacement; r.content = replacement
             if wasEditing { root.window?.makeFirstResponder(replacement) }
         }

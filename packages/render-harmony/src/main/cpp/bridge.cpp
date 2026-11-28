@@ -26,6 +26,7 @@
 #include <cmath>
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 
 namespace anseronui {
 std::map<std::string,ComponentFactory>& factories(){static std::map<std::string,ComponentFactory> value;return value;}
@@ -121,7 +122,7 @@ struct TouchSession {
   uint32_t target=0; anseronui::TouchPolicy policy; bool cancelled=false;
   float x=0,y=0,pageX=0,pageY=0,localOriginX=0,localOriginY=0,rootOriginX=0,rootOriginY=0;
 };
-struct Node { std::shared_ptr<bool> alive=std::make_shared<bool>(true); Surface *surface=nullptr;uint32_t id=0,parent=0,inputRevision=0;ArkUI_NodeHandle handle=nullptr,container=nullptr;std::string kind;std::string declaredJSON="{}";std::string mediaSource;anseronui::NativeComponent custom;std::set<std::string> events;std::vector<uint32_t> children;bool updating=false;std::string touchAction="auto";std::string accessibilityProps="{}";ArkUI_AccessibilityState *accessibilityState=nullptr;ArkUI_AccessibilityValue *accessibilityValue=nullptr;~Node(){if(accessibilityState)OH_ArkUI_AccessibilityState_Dispose(accessibilityState);if(accessibilityValue)OH_ArkUI_AccessibilityValue_Dispose(accessibilityValue);}bool enabled=true;float x=0,y=0,width=0,height=0,anchor=0,nextAnchor=0;anseronui::ScrollAnchor scrollAnchor; std::map<std::string,std::string> strings; std::map<std::string,double> numbers; std::set<std::string> declared; std::vector<ArkUI_NodeHandle> spans;std::vector<std::pair<std::string,std::string>> spanColors; ArkUI_GestureRecognizer *longPress=nullptr;ArkUI_NodeHandle mediaNode=nullptr; };
+struct Node { std::shared_ptr<bool> alive=std::make_shared<bool>(true); Surface *surface=nullptr;uint32_t id=0,parent=0,inputRevision=0;ArkUI_NodeHandle handle=nullptr,container=nullptr;ArkUI_NodeHandle datePicker=nullptr,timePicker=nullptr;std::string pickerValue;std::function<void(const std::string&)> nativeEmit;std::string kind;std::string declaredJSON="{}";std::string mediaSource;anseronui::NativeComponent custom;std::set<std::string> events;std::vector<uint32_t> children;bool updating=false;std::string touchAction="auto";std::string accessibilityProps="{}";ArkUI_AccessibilityState *accessibilityState=nullptr;ArkUI_AccessibilityValue *accessibilityValue=nullptr;~Node(){if(accessibilityState)OH_ArkUI_AccessibilityState_Dispose(accessibilityState);if(accessibilityValue)OH_ArkUI_AccessibilityValue_Dispose(accessibilityValue);}bool enabled=true;float x=0,y=0,width=0,height=0,anchor=0,nextAnchor=0;anseronui::ScrollAnchor scrollAnchor; std::map<std::string,std::string> strings; std::map<std::string,double> numbers; std::set<std::string> declared; std::vector<ArkUI_NodeHandle> spans;std::vector<std::pair<std::string,std::string>> spanColors; ArkUI_GestureRecognizer *longPress=nullptr;ArkUI_NodeHandle mediaNode=nullptr; };
 std::map<ArkUI_NodeHandle,Node*> rendererNodes;
 #ifdef ANSERONUI_SCROLL_TRACE
 void removeScrollTrace(Node &n);
@@ -136,7 +137,7 @@ struct Surface { napi_env env; napi_ref event; napi_ref media;ArkUI_NodeContentH
 #ifdef ANSERONUI_SCROLL_TRACE
     removeScrollTrace(n);
 #endif
-    *n.alive=false;for(auto it=touches.begin();it!=touches.end();)if(it->second.target==id)it=touches.erase(it);else ++it;if(n.longPress){gestures->removeGestureFromNode(n.handle,n.longPress);gestures->dispose(n.longPress);}for(auto span:n.spans){rendererNodes.erase(span);api->removeChild(n.handle,span);api->disposeNode(span);}auto children=n.children;for(auto child:children)remove(child);detach(n);if(n.mediaNode){api->removeChild(n.handle,n.mediaNode);napi_value arg;napi_create_uint32(env,n.id,&arg);mediaCall("remove",1,&arg);}rendererNodes.erase(n.handle);if(n.custom.dispose)n.custom.dispose();else api->disposeNode(n.handle);if(n.container&&n.container!=n.handle&&!n.custom.dispose)api->disposeNode(n.container);nodes.erase(id);}
+    *n.alive=false;for(auto it=touches.begin();it!=touches.end();)if(it->second.target==id)it=touches.erase(it);else ++it;if(n.longPress){gestures->removeGestureFromNode(n.handle,n.longPress);gestures->dispose(n.longPress);}for(auto span:n.spans){rendererNodes.erase(span);api->removeChild(n.handle,span);api->disposeNode(span);}auto children=n.children;for(auto child:children)remove(child);detach(n);if(n.mediaNode){api->removeChild(n.handle,n.mediaNode);napi_value arg;napi_create_uint32(env,n.id,&arg);mediaCall("remove",1,&arg);}rendererNodes.erase(n.handle);rendererNodes.erase(n.datePicker);rendererNodes.erase(n.timePicker);if(n.custom.dispose)n.custom.dispose();else api->disposeNode(n.handle);if(n.container&&n.container!=n.handle&&!n.custom.dispose)api->disposeNode(n.container);nodes.erase(id);}
   ~Surface(){while(!nodes.empty())remove(nodes.begin()->first);OH_ArkUI_NodeContent_RemoveNode(content,root);api->disposeNode(root);napi_delete_reference(env,event);napi_delete_reference(env,media);}
 };
 struct Environment {
@@ -275,7 +276,7 @@ void bindScrollGesture(Node &node) {
 void eventReceiver(ArkUI_NodeEvent *event){
   // Plugin events carry plugin-owned userData, not a renderer Node.
   const auto kind=OH_ArkUI_NodeEvent_GetEventType(event);
-  if(kind!=NODE_ON_CLICK&&kind!=NODE_IMAGE_ON_COMPLETE&&kind!=NODE_IMAGE_ON_ERROR&&kind!=NODE_TOUCH_EVENT&&kind!=NODE_TEXT_INPUT_ON_CHANGE&&kind!=NODE_ON_FOCUS&&kind!=NODE_ON_BLUR&&kind!=NODE_TEXT_INPUT_ON_SUBMIT&&kind!=NODE_SCROLL_EVENT_ON_DID_SCROLL&&kind!=NODE_SCROLL_EVENT_ON_SCROLL_STOP&&kind!=NODE_SCROLL_EVENT_ON_SCROLL_START&&kind!=NODE_SCROLL_EVENT_ON_WILL_SCROLL)return;
+  if(kind!=NODE_ON_CLICK&&kind!=NODE_IMAGE_ON_COMPLETE&&kind!=NODE_IMAGE_ON_ERROR&&kind!=NODE_TOUCH_EVENT&&kind!=NODE_TEXT_INPUT_ON_CHANGE&&kind!=NODE_ON_FOCUS&&kind!=NODE_ON_BLUR&&kind!=NODE_TEXT_INPUT_ON_SUBMIT&&kind!=NODE_SCROLL_EVENT_ON_DID_SCROLL&&kind!=NODE_SCROLL_EVENT_ON_SCROLL_STOP&&kind!=NODE_SCROLL_EVENT_ON_SCROLL_START&&kind!=NODE_SCROLL_EVENT_ON_WILL_SCROLL&&kind!=NODE_DATE_PICKER_EVENT_ON_DATE_CHANGE&&kind!=NODE_TIME_PICKER_EVENT_ON_CHANGE)return;
   auto found=rendererNodes.find(OH_ArkUI_NodeEvent_GetNodeHandle(event));if(found==rendererNodes.end())return;auto *n=found->second;if(!n||n->updating||!n->surface->visible)return;if(kind==NODE_SCROLL_EVENT_ON_SCROLL_START){n->scrollAnchor.scrolling=true;
 #ifdef ANSERONUI_SCROLL_TRACE
     if(n->declared.count("scrollAnchorOffset"))OH_LOG_Print(LOG_APP,LOG_WARN,0,"AnseronScroll","start node=%{public}u",n->id);
@@ -288,6 +289,20 @@ void eventReceiver(ArkUI_NodeEvent *event){
     if(n->scrollAnchor.pending!=0)OH_LOG_Print(LOG_APP,LOG_WARN,0,"AnseronScroll","consume node=%{public}u delta=%{public}.3f",n->id,n->scrollAnchor.pending);
 #endif
     if(n->scrollAnchor.pending!=0){auto *data=OH_ArkUI_NodeEvent_GetNodeComponentEvent(event);if(data){data->data[1].f32+=n->scrollAnchor.consume();anchorTransform(*n);}}
+    return;
+  }
+  if(kind==NODE_DATE_PICKER_EVENT_ON_DATE_CHANGE||kind==NODE_TIME_PICKER_EVENT_ON_CHANGE){
+    if(n->kind!="Native"||!n->datePicker||!n->timePicker)return;
+    auto *data=OH_ArkUI_NodeEvent_GetNodeComponentEvent(event);if(!data)return;
+    int year=0,month=0,day=0,hour=0,minute=0;
+    if(std::sscanf(n->pickerValue.c_str(),"%d-%d-%d %d:%d",&year,&month,&day,&hour,&minute)!=5)return;
+    if(kind==NODE_DATE_PICKER_EVENT_ON_DATE_CHANGE){year=data->data[0].i32;month=data->data[1].i32+1;day=data->data[2].i32;}
+    else {hour=data->data[0].i32;minute=data->data[1].i32;}
+    const bool leap=(year%4==0&&year%100!=0)||year%400==0;const int daysInMonth[]={31,leap?29:28,31,30,31,30,31,31,30,31,30,31};
+    if(year<1||month<1||month>12||day<1||day>daysInMonth[month-1]||hour<0||hour>23||minute<0||minute>59)return;
+    char value[24],date[16],clock[8];std::snprintf(value,sizeof(value),"%04d-%02d-%02d %02d:%02d",year,month,day,hour,minute);std::snprintf(date,sizeof(date),"%04d-%02d-%02d",year,month,day);std::snprintf(clock,sizeof(clock),"%02d:%02d",hour,minute);n->pickerValue=value;
+    n->updating=true;text(n->datePicker,NODE_DATE_PICKER_SELECTED,date);text(n->timePicker,NODE_TIME_PICKER_SELECTED,clock);n->updating=false;
+    if(n->nativeEmit&&n->events.count("nativeComponent")){std::string encoded="\"";for(char c:n->pickerValue){if(c=='\\'||c=='\"')encoded.push_back('\\');encoded.push_back(c);}encoded+="\"";n->nativeEmit(encoded);}
     return;
   }
   if(kind==NODE_SCROLL_EVENT_ON_SCROLL_STOP){n->scrollAnchor.scrolling=false;flushAnchor(*n);
@@ -549,9 +564,18 @@ void apply(napi_env e,Surface &s,napi_value p){
       ArkUI_NodeType t=ARKUI_NODE_STACK;
       if(n->kind=="Text"||n->kind=="RichText")t=ARKUI_NODE_TEXT;else if(n->kind=="TextInput")t=ARKUI_NODE_TEXT_INPUT;else if(n->kind=="ScrollView")t=ARKUI_NODE_SCROLL;else if(n->kind=="Image")t=ARKUI_NODE_IMAGE;else if(n->kind!="Native")check(n->kind=="View"||n->kind=="Video","UNSUPPORTED_NODE");
       if(n->kind=="Native"){
-        std::string name=str(e,property(e,c,"nativeName"));auto factory=anseronui::factories().find(name);check(factory!=anseronui::factories().end(),"NATIVE_COMPONENT_UNREGISTERED");Node *raw=n.get();
-        n->custom=factory->second([raw,alive=n->alive](const std::string &bytes){if(!*alive)return;auto &surface=*raw->surface;if(!surface.visible||raw->updating||!raw->events.count("nativeComponent"))return;napi_env env=surface.env;napi_value p;napi_create_object(env,&p);put(env,p,"type",jsstr(env,"NativeEvent"));putnum(env,p,"nodeId",raw->id);putnum(env,p,"revision",surface.revision);put(env,p,"event",jsstr(env,"nativeComponent"));put(env,p,"value",jsstr(env,bytes));surface.notify(p);});
-        n->handle=n->custom.node;n->container=n->custom.content;check(n->handle,"NATIVE_CREATE_FAILED");
+        std::string name=str(e,property(e,c,"nativeName"));Node *raw=n.get();
+        auto emit=[raw,alive=n->alive](const std::string &bytes){if(!*alive)return;auto &surface=*raw->surface;if(!surface.visible||raw->updating||!raw->events.count("nativeComponent"))return;napi_env env=surface.env;napi_value p;napi_create_object(env,&p);put(env,p,"type",jsstr(env,"NativeEvent"));putnum(env,p,"nodeId",raw->id);putnum(env,p,"revision",surface.revision);put(env,p,"event",jsstr(env,"nativeComponent"));put(env,p,"value",jsstr(env,bytes));surface.notify(p);};
+        if(name=="AnseronUI.DateTimePicker"){
+          auto column=api->createNode(ARKUI_NODE_COLUMN);auto date=api->createNode(ARKUI_NODE_DATE_PICKER);auto time=api->createNode(ARKUI_NODE_TIME_PICKER);check(column&&date&&time,"DATE_TIME_PICKER_CREATE_FAILED");
+          check(api->addChild(column,date)==0&&api->addChild(column,time)==0,"DATE_TIME_PICKER_ATTACH_FAILED");ints(time,NODE_TIME_PICKER_USE_MILITARY_TIME,{1});
+          n->handle=column;n->container=nullptr;n->datePicker=date;n->timePicker=time;n->nativeEmit=emit;
+          rendererNodes[date]=raw;rendererNodes[time]=raw;api->registerNodeEvent(date,NODE_DATE_PICKER_EVENT_ON_DATE_CHANGE,0,raw);api->registerNodeEvent(time,NODE_TIME_PICKER_EVENT_ON_CHANGE,0,raw);
+          n->custom.node=column;n->custom.setProps=[date,time,raw,env=e](const std::string &bytes){auto props=parse(env,jsstr(env,bytes));std::string value=has(env,props,"value")?str(env,property(env,props,"value")):"";int y=0,m=0,d=0,h=0,minute=0;if(std::sscanf(value.c_str(),"%d-%d-%d %d:%d",&y,&m,&d,&h,&minute)!=5||m<1||m>12||d<1||d>31||h<0||h>23||minute<0||minute>59)throw std::runtime_error("INVALID_ARGUMENT");char dateValue[16],timeValue[8];std::snprintf(dateValue,sizeof(dateValue),"%04d-%d-%d",y,m,d);std::snprintf(timeValue,sizeof(timeValue),"%02d:%02d",h,minute);raw->updating=true;text(date,NODE_DATE_PICKER_SELECTED,dateValue);text(time,NODE_TIME_PICKER_SELECTED,timeValue);raw->updating=false;raw->pickerValue=value;int32_t enabled=has(env,props,"disabled")&&boolean(env,property(env,props,"disabled"))?0:1;ints(date,NODE_ENABLED,{enabled});ints(time,NODE_ENABLED,{enabled});};
+          n->custom.dispose=[column,date,time]{api->removeChild(column,date);api->removeChild(column,time);api->disposeNode(date);api->disposeNode(time);api->disposeNode(column);};
+        }else{
+          auto factory=anseronui::factories().find(name);check(factory!=anseronui::factories().end(),"NATIVE_COMPONENT_UNREGISTERED");n->nativeEmit=emit;n->custom=factory->second(emit);n->handle=n->custom.node;n->container=n->custom.content;check(n->handle,"NATIVE_CREATE_FAILED");
+        }
       }
       if(n->kind!="Native"){n->handle=api->createNode(t);n->container=n->handle;}check(n->handle,"NODE_CREATE_FAILED");
       if(n->kind=="Video"){napi_value arg;napi_create_uint32(e,id,&arg);auto frame=s.mediaCall("create",1,&arg);check(OH_ArkUI_GetNodeHandleFromNapiValue(e,frame,&n->mediaNode)==0&&n->mediaNode,"VIDEO_CREATE_FAILED");check(api->addChild(n->handle,n->mediaNode)==0,"VIDEO_ATTACH_FAILED");}

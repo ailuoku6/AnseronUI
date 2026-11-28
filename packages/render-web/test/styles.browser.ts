@@ -11,11 +11,12 @@ export async function verifyStyles(): Promise<void> {
   window.matchMedia = () => query;
   const root = document.createElement('div'); root.style.cssText = 'width:400px;height:400px'; document.body.append(root);
   let nativeUpdates = 0;
-  const renderer = new DOMRenderer(root, () => {}, { Test: () => ({ element:document.createElement('div'), setProps() { nativeUpdates++; } }) });
+  const nativeEvents: unknown[] = [];
+  const renderer = new DOMRenderer(root, event => nativeEvents.push(event), { Test: () => ({ element:document.createElement('div'), setProps() { nativeUpdates++; } }) });
   const base: RenderProps = { backgroundColor:'#ffffff', dmBackgroundColor:'#111111', borderColor:'#123456', dmBorderColor:'#abcdef', borderWidth:2, borderRadius:12, shadowColor:'#000000', dmShadowColor:'#ffffff', shadowOpacity:0.5, shadowRadius:8, shadowOffsetX:-2, shadowOffsetY:4 };
   const commands: RenderCommand[] = [];
-  const create = (nodeId:number, kind:'View'|'Text'|'RichText'|'TextInput'|'Native'|'Video'|'Image', props:RenderProps, parentId=0) => {
-    commands.push({ type:'CreateNode', nodeId, kind, ...(kind === 'Native' ? { nativeName:'Test' } : {}) }, { type:'SetProps', nodeId, props }, { type:'InsertChild',nodeId,parentId,index:parentId === 0 ? 0 : nodeId-2 }, { type:'SetFrame',nodeId,frame:{ x:20,y:20+(nodeId-1)*40,width:300,height:32 } });
+  const create = (nodeId:number, kind:'View'|'Text'|'RichText'|'TextInput'|'Native'|'Video'|'Image', props:RenderProps, parentId=0, nativeName='Test') => {
+    commands.push({ type:'CreateNode', nodeId, kind, ...(kind === 'Native' ? { nativeName } : {}) }, { type:'SetProps', nodeId, props }, { type:'InsertChild',nodeId,parentId,index:parentId === 0 ? 0 : nodeId-2 }, { type:'SetFrame',nodeId,frame:{ x:20,y:20+(nodeId-1)*40,width:300,height:32 } });
   };
   create(1,'View',base); create(2,'Text',{text:'Theme',color:'#112233',dmColor:'#ddeeff'},1);
   create(3,'RichText',{spans:JSON.stringify([{text:'tinted span',color:'#123456',dmColor:'#abcdef'},{text:'fallback',color:'#654321'}])},1);
@@ -33,6 +34,7 @@ export async function verifyStyles(): Promise<void> {
     const measured = await measureBrowserText(root)('Text','first\nsecond',16,200,{lineHeight:30});
     assert(measured.height === 60,'lineHeight must affect native text measurement');
     assert(getComputedStyle(card).backgroundColor === 'rgb(255, 255, 255)','light background');
+    assert(input.style.textAlign === '','default input alignment is inherited from browser styling');
     assert(card.style.boxShadow.includes('16px') && card.style.boxShadow.includes('0.5'),'shadow radius/opacity');
     input.value = 'local composition'; input.dispatchEvent(new CompositionEvent('compositionstart'));
     const video = renderer.getNode(6)! as HTMLVideoElement;
@@ -41,6 +43,8 @@ export async function verifyStyles(): Promise<void> {
     video.play = async () => { mediaCommands++; };
     const frame = card.getBoundingClientRect();
     dark = true; query.dispatchEvent(new Event('change'));
+    assert(image.getAttribute('src') === '/assets/theme-light.png','appearance refresh waits for the next frame');
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     assert(image.getAttribute('src') === '/assets/theme-dark.png','dark image source');
     assert(getComputedStyle(card).backgroundColor === 'rgb(17, 17, 17)','dark background');
     assert(getComputedStyle(card).borderColor === 'rgb(171, 205, 239)','dark border');
@@ -50,12 +54,14 @@ export async function verifyStyles(): Promise<void> {
     assert(input.style.getPropertyValue('--placeholder-color') === '#aaaaaa','dark placeholder');
     assert(card.style.boxShadow.includes('255, 255, 255'),'dark shadow color');
     assert(input.value === 'local composition','theme must preserve composing input');
+    assert(input.style.outlineStyle === 'none' && input.style.borderStyle === 'none' && input.style.boxShadow === 'none','text input suppresses browser focus decoration');
     assert(nativeUpdates === 1,'theme must not replay native props');
     assert(mediaCommands === 0,'theme must not replay media playback controls');
     assert(card.getBoundingClientRect().width === frame.width,'theme must not affect layout');
     renderer.apply(2,[{type:'SetProps',nodeId:1,props:{backgroundColor:'#eeeeee'}}]);
     assert(getComputedStyle(card).backgroundColor === 'rgb(238, 238, 238)' && card.style.boxShadow === 'none','removed dark/shadow reset');
     dark = false; query.dispatchEvent(new Event('change'));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     assert(image.getAttribute('src') === '/assets/theme-light.png','image returns to light source');
     assert(getComputedStyle(text).color === 'rgb(17, 34, 51)','light restored');
     assert(input.style.getPropertyValue('--placeholder-color') === '#666666','placeholder restored');
@@ -68,6 +74,7 @@ export async function verifyStyles(): Promise<void> {
     assert(card.style.backgroundColor === 'rgba(242, 245, 250, 0.8)','glass default translucent background: '+card.style.backgroundColor);
     assert(card.style.opacity === '0.88' && card.style.backdropFilter === 'blur(20px)','glass default opacity and background blur');
     dark = true; query.dispatchEvent(new Event('change'));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     assert(card.style.backgroundColor === 'rgba(32, 36, 43, 0.8)','glass dark fallback');
     renderer.apply(5,[{type:'SetProps',nodeId:1,props:{glassEffect:true,backgroundColor:'#123456',dmBackgroundColor:'#abcdef',opacity:0,backgroundBlurRadius:0}}]);
     assert(card.style.backgroundColor === 'rgb(171, 205, 239)' && card.style.opacity === '0' && card.style.backdropFilter === 'none','explicit dark background and zero values win');
@@ -93,6 +100,32 @@ export async function verifyStyles(): Promise<void> {
     assert(card.style.backdropFilter === 'blur(7px)','standalone blur can be re-enabled');
     renderer.apply(13,[{type:'SetProps',nodeId:1,props:{}}]);
     assert(card.style.backdropFilter === 'none' && card.style.getPropertyValue('-webkit-backdrop-filter') === 'none','removing standalone blur clears both CSS properties');
+    renderer.apply(14,[{type:'SetProps',nodeId:4,props:{value:'declared',textAlign:'right'}}]);
+    assert(input.style.textAlign === 'right','text input supports right alignment');
+    renderer.apply(15,[{type:'PatchProps',nodeId:4,set:{textAlign:'center'},unset:[]}]);
+    assert(input.style.textAlign === 'center','text input alignment updates after creation');
+    const pickerCommands: RenderCommand[] = [
+      {type:'CreateNode',nodeId:20,kind:'Native',nativeName:'AnseronUI.DateTimePicker'},
+      {type:'SetProps',nodeId:20,props:{nativeProps:JSON.stringify({value:'2026-11-28 09:05',disabled:true})}},
+      {type:'InsertChild',nodeId:20,parentId:0,index:1},
+      {type:'SetFrame',nodeId:20,frame:{x:0,y:0,width:300,height:48}},
+      {type:'BindEvent',nodeId:20,event:'nativeComponent',enabled:true},
+    ];
+    renderer.apply(16,pickerCommands);
+    const picker = renderer.getNode(20)! as HTMLInputElement;
+    assert(picker.type === 'datetime-local' && picker.value === '2026-11-28T09:05','web picker uses the shared local date-time value');
+    assert(picker.disabled,'web picker applies disabled state');
+    renderer.apply(17,[{type:'PatchProps',nodeId:20,set:{nativeProps:JSON.stringify({value:'2026-11-28 09:05',disabled:false})},unset:[]}]);
+    assert(!picker.disabled,'web picker updates disabled state');
+    assert(picker.style.width === '300px' && picker.style.height === '48px','web picker fills its assigned frame');
+    picker.value = '2026-11-29T10:15'; picker.dispatchEvent(new Event('change'));
+    await Promise.resolve();
+    assert(picker.value === '2026-11-29T10:15' && JSON.stringify(nativeEvents).includes('2026-11-29 10:15'),'web picker emits the shared local date-time value');
+    const pickerEventCount = nativeEvents.length;
+    renderer.apply(18,[{type:'RemoveNode',nodeId:20}]);
+    picker.value = '2026-11-30T11:25'; picker.dispatchEvent(new Event('change'));
+    await Promise.resolve();
+    assert(nativeEvents.length === pickerEventCount,'disposed web picker stops emitting events');
     renderer.dispose(); dark = true; query.dispatchEvent(new Event('change')); assert(root.children.length === 0,'disposed theme listener');
   } finally { renderer.dispose(); root.remove(); window.matchMedia = original; }
 }

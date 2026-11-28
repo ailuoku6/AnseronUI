@@ -51,6 +51,7 @@ class AnseronUIRenderView @JvmOverloads constructor(
     var onPageEvicted: (String) -> Unit = {}
     private var externallyVisible = true
     private var windowActive = true
+    private var appearanceRefreshQueued = false
     private val routes = mutableListOf<Route>()
     private fun snapshot(params: JSONObject): String {
         val encoded = params.toString()
@@ -110,7 +111,17 @@ class AnseronUIRenderView @JvmOverloads constructor(
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        routes.forEach { it.host?.environmentChanged() }
+        if (!appearanceRefreshQueued) {
+            appearanceRefreshQueued = true
+            post {
+                appearanceRefreshQueued = false
+                if (isDestroyed) return@post
+                routes.forEach { route ->
+                    route.host?.renderer?.appearanceChanged()
+                    route.host?.environmentChanged()
+                }
+            }
+        }
     }
 
     override fun onAttachedToWindow() {

@@ -19,6 +19,25 @@ type NodeRecord = {
   props?: RenderProps;
   anchorOffset?: number;
 };
+
+const dateTimePickerFactory = ({ document, emit }: { document: Document; emit(name: string, data?: unknown): void }) => {
+  const input = document.createElement("input");
+  input.type = "datetime-local";
+  input.style.width = "100%";
+  input.style.height = "100%";
+  input.style.boxSizing = "border-box";
+  const change = () => emit("change", input.value.replace("T", " "));
+  input.addEventListener("change", change);
+  return {
+    element: input,
+    setProps(props: Record<string, unknown>) {
+      input.disabled = props.disabled === true;
+      if (typeof props.value === "string") input.value = props.value.replace(" ", "T");
+    },
+    dispose() { input.removeEventListener("change", change); },
+  };
+};
+
 export type RendererEvent = { type: "Tap"; nodeId: number; revision: number } |
   { type: "InputChange"; nodeId: number; revision: number; value: string; inputRevision: number } |
   { type: "NativeEvent"; nodeId: number; targetId?: number; revision: number; event: "nativeComponent" | "longPress" | "backPress" | "focus" | "blur" | "submit" | "scroll" | "scrollEnd" | "layout" | "touchDown" | "touchMove" | "touchUp" | "touchCancel" | "spanClick" | "loadSuccess" | "loadFailure" | "playStateDidChanged" | "playTimeDidChanged" | "firstFrameDidDisplay"; value?: string; x?: number; y?: number; contentWidth?: number; contentHeight?: number; source?: string; state?: string; duration?: number; errorCode?: number; pageX?: number; pageY?: number; pointerId?: number; touches?: { x: number; y: number; pageX: number; pageY: number; pointerId: number }[] };
@@ -46,11 +65,17 @@ export class DOMRenderer {
   private pointers = new Map<number, { target: number; owner: number; clientX: number; clientY: number }>();
   private readonly pointerListeners: [string, EventListener][] = [];
   private readonly appearance?: MediaQueryList;
+  private appearanceFrame = 0;
   private readonly appearanceChanged = () => {
-    for (const record of this.records.values()) if (record.props) {
-      this.setProps(record, record.props, this.revision, true);
-      record.animation.setActive(this.pageActive); record.animation.commit();
-    }
+    if (this.appearanceFrame) return;
+    this.appearanceFrame = requestAnimationFrame(() => {
+      this.appearanceFrame = 0;
+      if (this.disposed) return;
+      for (const record of this.records.values()) if (record.props) {
+        this.setProps(record, record.props, this.revision, true);
+        record.animation.setActive(this.pageActive); record.animation.commit();
+      }
+    });
   };
 
   private sendPointer(name: "touchDown" | "touchMove" | "touchUp" | "touchCancel", event: PointerEvent): void {
@@ -139,6 +164,7 @@ export class DOMRenderer {
 
   clear(): void {
     this.topology.clear(); this.lastCommands = "";
+    if (this.appearanceFrame) cancelAnimationFrame(this.appearanceFrame); this.appearanceFrame = 0;
     clearTimeout(this.announcementTimer); this.announcementTimer = undefined;
     this.announcement = undefined;
     this.resumeVideos.clear();
@@ -208,7 +234,9 @@ export class DOMRenderer {
     if (command.type === "CreateNode") {
       let native: NativeViewInstance | undefined;
       if (command.kind === "Native") {
-        const factory = Object.prototype.hasOwnProperty.call(this.components, command.nativeName!) ? this.components[command.nativeName!] : undefined;
+        const factory = Object.prototype.hasOwnProperty.call(this.components, command.nativeName!)
+          ? this.components[command.nativeName!]
+          : command.nativeName === "AnseronUI.DateTimePicker" ? dateTimePickerFactory : undefined;
         if (!factory) throw new Error("UNREGISTERED_NATIVE_COMPONENT: " + command.nativeName);
         native = factory({ document: this.root.ownerDocument, emit: (name, data = null) => {
           // Queue to finish the commit/bind phase; ignore events from disposed instances.
@@ -483,6 +511,10 @@ export class DOMRenderer {
     }
     if (record.kind === "TextInput") {
       const input = element as HTMLInputElement;
+      input.style.outlineStyle = "none";
+      input.style.borderStyle = "none";
+      input.style.boxShadow = "none";
+      input.style.appearance = "none";
       if (!appearanceOnly) {
         if (affects("editable")) { input.disabled = props.editable === false; }
         if (affects("secureTextEntry")) { input.type = props.secureTextEntry === true ? "password" : "text"; }

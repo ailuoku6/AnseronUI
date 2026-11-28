@@ -29,6 +29,7 @@ build_files = []
 source_inputs = [
     ('App.swift', 'sourcecode.swift'),
     (framework_path('packages/render-ios/Sources/AnseronUIRenderIOS/Extensions.swift'), 'sourcecode.swift'),
+    (framework_path('packages/render-ios/Sources/AnseronUIRenderIOS/DateTimePicker.swift'), 'sourcecode.swift'),
     (framework_path('packages/render-ios/Sources/AnseronUIRenderIOS/StandardServices.swift'), 'sourcecode.swift'),
     (framework_path('packages/render-ios/Sources/AnseronUIRenderIOS/ApplicationServices.swift'), 'sourcecode.swift'),
     (framework_path('packages/render-ios/Sources/AnseronUIRenderIOS/RadioServices.swift'), 'sourcecode.swift'),

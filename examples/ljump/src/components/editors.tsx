@@ -1,5 +1,5 @@
-import { Button, DateTimePicker, Image, Text, TextInput, View, useServices, useState } from "@anseronui/ui";
-import type { Style, UIElement } from "@anseronui/ui";
+import { Button, DateTimePicker, Image, Text, TextInput, View, useRef, useServices, useState } from "@anseronui/ui";
+import type { NodeHandle, Style, UIElement } from "@anseronui/ui";
 
 const surface: Style = { position: "absolute", top: 24, right: 201, width: 350, padding: 20, flexDirection: "column", gap: 18, borderRadius: 16, backgroundColor: "#f5f5f7", dmBackgroundColor: "#28282b", borderWidth: 0.5, borderColor: "#0000001a", dmBorderColor: "#ffffff24", shadowColor: "#000000", shadowOpacity: 0.2, shadowRadius: 18, shadowOffsetY: 6 };
 const title: Style = { fontSize: 16, fontWeight: "bold", color: "#1d1d1f", dmColor: "#f5f5f7" };
@@ -23,9 +23,17 @@ export function GroupEditor(props: { name: string; color: string; priority: numb
   const [color, setColor] = useState(props.color);
   const [priority, setPriority] = useState(props.priority);
   const [confirmRemove, setConfirmRemove] = useState(false);
-  return <View testID="ljump-editor" style={surface}>
+  const [nameFocused, setNameFocused] = useState(false);
+  const nameInput = useRef<NodeHandle | null>(null);
+  const blurNameOnOutsidePress = (event: { target: number }) => {
+    if (nameInput.current && event.target !== nameInput.current.nodeId) {
+      void nameInput.current.blur();
+      setNameFocused(false);
+    }
+  };
+  return <View testID="ljump-editor" onTouchDownCapture={blurNameOnOutsidePress} style={surface}>
     <View style={row}><Text style={title}>{props.existing ? "工作组设置" : "新建工作组"}</Text><View style={{ flexGrow: 1 }} /><IconButton icon="close" label="取消编辑" onClick={props.onClose} /></View>
-    <View style={{ alignSelf: "stretch", flexDirection: "column", gap: 7 }}><Text style={label}>名称</Text><View style={input}><TextInput testID="ljump-group-name" accessibilityLabel="工作组名称" value={name} onChangeText={setName} placeholder="工作组名称" style={inputText} /></View></View>
+    <View style={{ alignSelf: "stretch", flexDirection: "column", gap: 7 }}><Text style={label}>名称</Text><View style={{ ...input, borderWidth: nameFocused ? 1.5 : 0.5, borderColor: nameFocused ? "#007aff" : "#00000026", dmBorderColor: nameFocused ? "#0a84ff" : "#ffffff29" }}><TextInput ref={nameInput} testID="ljump-group-name" accessibilityLabel="工作组名称" value={name} onChangeText={setName} onFocus={() => setNameFocused(true)} onBlur={() => setNameFocused(false)} placeholder="工作组名称" style={inputText} /></View></View>
     <View style={{ alignSelf: "stretch", flexDirection: "column", gap: 10 }}><Text style={label}>标记颜色</Text><View style={{ alignSelf: "stretch", flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
       {groupColors.map((item, index) => <View key={item} testID={`ljump-color:${index}`} accessibilityRole="button" accessibilityLabel={colorNames[index]} accessibilitySelected={color === item} onClick={() => setColor(item)}
         style={{ width: 34, height: 34, flexShrink: 0, borderRadius: 17, borderWidth: 1.5, borderColor: color === item ? item : "#00000000", alignItems: "center", justifyContent: "center" }}>
