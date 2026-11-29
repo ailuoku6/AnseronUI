@@ -41,6 +41,9 @@ export function verifyHarmonyScrollTrace(log) {
       const velocity = before.at(-1).travel - before.at(-2).travel;
       if (Math.abs(velocity) < 1) continue; // A naturally finishing fling may be idle next frame.
       const after = sample.frames.slice(anchor.index, anchor.index + 5);
+      // A later gesture can take over before this observation window closes.
+      // Only judge a correction when the trace has enough following frames.
+      if (after.length < 3) continue;
       const travel = after.filter(frame => Math.sign(velocity) * (frame.travel - before.at(-1).travel) > 0.5);
       assert.ok(travel.length >= 3, 'Anchor correction stopped an active native fling');
       continued++;
