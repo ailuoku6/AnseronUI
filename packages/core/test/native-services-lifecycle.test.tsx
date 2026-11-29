@@ -52,7 +52,7 @@ describe('service requests across component lifetimes', () => {
 const subscriptions: [string, (services: Services, receive: (value: any) => void, error: (error: Error) => void) => () => void, unknown][] = [
   ['appState', (s, receive, error) => s.appState.subscribe(receive, error), 'active'],
   ['network', (s, receive, error) => s.network.subscribe(receive, error), { connected: true, type: 'wifi' }],
-  ['window', (s, receive, error) => s.window.subscribe(receive, error), { width: 320, height: 480, scale: 2, safeArea: { top: 0, right: 0, bottom: 0, left: 0 } }],
+  ['window', (s, receive, error) => s.window.subscribe(receive, error), { width: 320, height: 480, scale: 2, safeArea: { top: 0, right: 0, bottom: 0, left: 0 }, hingeStatus: 'partiallyOpen', reservedRegions: [{ kind: 'division', active: true, x: 158, y: 0, width: 4, height: 480, margins: { top: 0, right: 0, bottom: 0, left: 0 } }] }],
   ['appearance', (s, receive, error) => s.appearance.subscribe(receive, error), 'dark'],
   ['keyboard', (s, receive, error) => s.keyboard.subscribe(receive, error), { visible: true, height: 260 }],
   ['location', (s, receive, error) => s.location.watchPosition(receive, error), { latitude: 1, longitude: 2, accuracy: 3, timestamp: 4 }],

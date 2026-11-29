@@ -114,6 +114,18 @@ npm run bench:render -- --baseline=/tmp/reference-before.json
 
 ## 真实 UI 回归
 
+### 三端 GitHub Actions 结果包
+
+手动运行 [Platform benchmarks 工作流](../../.github/workflows/platform-benchmarks.yml) 会并行执行 iOS Simulator、macOS AppKit 和 Android API 35 模拟器 suite，并分别上传 `benchmark-ios`、`benchmark-macos`、`benchmark-android` artifact。`benchmark-index` 提供本次提交与各 job 状态索引。所有平台 artifact 保留 30 天，包含测试报告、可用的原始结果及 runner/设备信息。
+
+macOS artifact 包含 `appkit-native.json` 的首屏、跳转和宿主阶段数据；Android artifact 包含 instrumentation XML/HTML 与虚拟列表甩动采样日志，可查看各轮帧数、空白帧、最长空白、锚点反向位移和实际滚动行数。iOS artifact 包含完整 `.xcresult`、XCTest 摘要和 `ios-uikit.json`。iOS 用例在固定的 5000 行可变高度列表上执行展开、上下滑动、跳转和头插，宿主侧用 `CADisplayLink` 保留原始帧间隔、有效 FPS、帧时间 p50/p95/p99/最大值及超预算帧数；用 `task_info(MACH_TASK_BASIC_INFO)` 每 250ms 采集应用进程 RSS，并报告最小/中位/峰值和全部样本。
+
+iOS capture 窗口从宿主页面显示后开始，由 XCUITest 完成相同操作后显式结束，60 秒自动停止作为失败兜底。采样包含滚动前后短暂空闲帧，报告应结合 `frameSampleCount` 和原始间隔解释。UIKit Simulator 的帧节奏和 RSS 只用于固定 runner 环境的回归，不代表实体 iPhone 的 GPU 或绝对内存占用。
+
+iOS benchmark 采用 `#if ANSERONUI_BENCHMARK` 条件编译。普通 Debug/Release 构建排除采集器、控制器采样入口和专用 XCUITest；仅给普通包添加运行时启动参数无法启用采样。仓库构建命令 `npm run build:ios -- --benchmark-virtual-list`（设备目标为 `build:ios-device`）才会定义此编译条件；完整采样测试使用 `npm run test:ci -- ios --benchmark-virtual-list`，它把同一条件传给 app 构建与 `xcodebuild test`。Platform benchmarks workflow 显式使用此参数，常规 Tests workflow 的 iOS suite 保持默认构建。iOS suite 还检查实际 Mach-O 符号，确保普通包排除采集器、benchmark 包包含采集器。
+
+这些 GitHub-hosted simulator/emulator 数据用于保留完整运行证据和同 runner 环境下的回归分析。它们不代表实体设备的绝对性能；GPU 采用模拟器实现，设备型号、系统镜像和负载也会影响数据。若要发布跨端性能结论，应在固定的实体设备和 release 配置上重复相同工作负载，并保持各端数据采集窗口一致。
+
 Web 用例支持 Linux 和 macOS，首次执行前安装 Playwright WebKit（`npx playwright install --with-deps webkit`）。AppKit 用例需要 macOS/Xcode：
 
 ```sh
@@ -126,4 +138,4 @@ WebKit 两种模式使用真实 DOM 文本测量和提交，验证展开、20 �
 
 AppKit 使用真实 AOT Core、NSView、文本与 AVPlayer，覆盖列表动态行高、定位/插入/resize、计时和媒体暂停恢复、保活与内存回收，生成 `appkit-native.json`。它记录首屏和跳转场景耗时及完整宿主指标，不将少量功能场景当作统计分位数。
 
-iOS/UIKit 与 Android View 可通过同一宿主检查接口在设备或模拟器上采样。Renderer README 说明各平台测试入口。容器测试和共享 Core 基准不能替代真实设备上的滚动流畅度测试。当前预算没有自动断言进程 RSS、GPU 时间或移动设备 FPS；`WasmRuntime.getMemoryStats()` 可读取 Business/Framework 线性内存容量（包括分配器空闲空间，不代表活对象大小）。稳定节点/缓存计数也不能证明不存在所有平台资源泄漏。
+iOS/UIKit 与 Android View 可通过同一宿主检查接口在设备或模拟器上采样。Renderer README 说明各平台测试入口。容器测试和共享 Core 基准不能替代真实设备上的滚动流畅度测试。iOS benchmark 已输出进程 RSS 和帧时间样本，但当前性能预算尚未对这些指标设置自动回归阈值；GPU 时间也没有采集。`WasmRuntime.getMemoryStats()` 可读取 Business/Framework 线性内存容量（包括分配器空闲空间，不代表活对象大小）。稳定节点/缓存计数也不能证明不存在所有平台资源泄漏。

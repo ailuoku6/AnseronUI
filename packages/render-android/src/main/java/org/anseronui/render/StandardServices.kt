@@ -130,6 +130,7 @@ internal class StandardServices(private val root: View, private val baseUrl: URL
         val inset = root.rootWindowInsets?.systemWindowInsetTop ?: 0
         return JSONObject().put("width", root.width / density).put("height", root.height / density).put("scale", density)
             .put("safeArea", JSONObject().put("top", inset / density).put("bottom", (root.rootWindowInsets?.systemWindowInsetBottom ?: 0) / density).put("left", (root.rootWindowInsets?.systemWindowInsetLeft ?: 0) / density).put("right", (root.rootWindowInsets?.systemWindowInsetRight ?: 0) / density))
+            .put("hingeStatus", "unknown").put("reservedRegions", org.json.JSONArray())
     }
     private fun appearance() = if (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES) "dark" else "light"
     private fun appState() = if (root.hasWindowFocus()) "active" else "background"

@@ -1,5 +1,20 @@
 import Foundation
 import UIKit
+import AnseronUICoreC
+
+@MainActor private final class IOSPageRoot: UIView {
+    var onMetricsChanged: (() -> Void)?
+
+    // The iOS 26 SDK introduced updateProperties. UIKit tracks reserved-region
+    // reads here and calls it again when those regions change.
+    #if compiler(>=6.2)
+    @available(iOS 26.0, *)
+    override func updateProperties() {
+        super.updateProperties()
+        if #available(iOS 27.1, *) { onMetricsChanged?() }
+    }
+    #endif
+}
 
 /// Embeddable page container. Call destroy() when its owner finishes using it.
 /// Removing it from a superview does not destroy the page, so it can be reparented.
@@ -36,6 +51,8 @@ import UIKit
     private var backTransitionID: UUID?
     private var backAnimationCompleted = false
     private var backInterception: Bool?
+    private var hingeInteraction: UIInteraction?
+    private var hingeStatus = "unknown"
     private lazy var backGesture: UIScreenEdgePanGestureRecognizer = {
         let gesture = UIScreenEdgePanGestureRecognizer(target: self, action: #selector(handleBackGesture(_:)))
         gesture.edges = .left
@@ -221,13 +238,15 @@ import UIKit
         guard let entry = routes.last else { return }
         self.page = entry.page
         if entry.root == nil {
-            let root = UIView(frame: bounds)
+            let root = IOSPageRoot(frame: bounds)
             root.clipsToBounds = true
+            root.onMetricsChanged = { [weak entry] in entry?.host?.windowMetricsChanged() }
             entry.root = root
         }
         if let root = entry.root { root.frame = bounds; addSubview(root) }
         if let color = entry.color { onPageBackgroundColor?(color) }
         synchronizeSize()
+        host?.updateHingeStatus(hingeStatus)
         host?.environmentChanged()
         updateVisibility()
         enforceRetention()
@@ -252,10 +271,37 @@ import UIKit
         synchronizeSize()
     }
 
+    public override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard !isDestroyed else { return }
+        if window == nil {
+            removeHingeInteraction()
+        } else {
+            installHingeInteractionIfAvailable()
+        }
+    }
+
+    private func installHingeInteractionIfAvailable() {
+        guard hingeInteraction == nil else { return }
+        hingeInteraction = AnseronUIObserveHinge(self) { [weak self] status in
+            guard let self else { return }
+            self.hingeStatus = status
+            self.host?.updateHingeStatus(status)
+        }
+    }
+
+    private func removeHingeInteraction() {
+        if let hingeInteraction { removeInteraction(hingeInteraction) }
+        hingeInteraction = nil
+        hingeStatus = "unknown"
+        host?.updateHingeStatus(hingeStatus)
+    }
+
     /// Terminal and idempotent. Create another container to load pages after destruction.
     public func destroy() {
         guard !isDestroyed else { return }
         isDestroyed = true
+        removeHingeInteraction()
         lifecycleObservers.forEach { NotificationCenter.default.removeObserver($0) }; lifecycleObservers.removeAll()
         resetBackPreview()
         retireAllPages()
@@ -360,6 +406,7 @@ import UIKit
         }
         entry.host = host
         entry.lastSize = size
+        host.updateHingeStatus(hingeStatus)
         host.setVisibility(externallyVisible && appActive)
         host.start(page: page, width: size.width, height: size.height)
     }

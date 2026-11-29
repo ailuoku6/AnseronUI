@@ -87,6 +87,13 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
 }
 
 @MainActor final class RenderViewTests: XCTestCase {
+    /// appearanceChanged queues a main-thread repaint after UIKit trait propagation.
+    /// Queue a barrier behind that repaint rather than sleeping for an arbitrary delay.
+    private func awaitAppearanceRefresh() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
     func testWorkerCoalescesPendingMotionWithoutCrossingGestureBoundaries() async throws {
         let entered = expectation(description: "worker blocked before startup")
         let processed = expectation(description: "all gesture input processed")
@@ -221,7 +228,7 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
         XCTAssertEqual(reenabled.layer.cornerRadius,16)
     }
 
-    func testGlassUsesAvailableSDKAndKeepsContentAcrossAppearanceChanges() throws {
+    func testGlassUsesAvailableSDKAndKeepsContentAcrossAppearanceChanges() async throws {
         let root = UIView()
         let renderer = IOSRenderer(root: root)
         defer { renderer.clear() }
@@ -248,6 +255,7 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
         }
         checkMaterial()
         renderer.appearanceChanged()
+        await awaitAppearanceRefresh()
         checkMaterial()
     }
 
@@ -349,7 +357,7 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
         await fulfillment(of: [stopped], timeout: 5)
         XCTAssertNil(renderer.view(for: 1))
     }
-    func testDarkStylesAndOuterShadowRepaintWithoutChangingInput() throws {
+    func testDarkStylesAndOuterShadowRepaintWithoutChangingInput() async throws {
         let root = UIView(frame:CGRect(x:0,y:0,width:320,height:480))
         let window = UIWindow(frame:root.frame)
         window.addSubview(root); window.isHidden = false
@@ -386,6 +394,9 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
         let frame = card.frame
         root.overrideUserInterfaceStyle = .dark
         renderer.appearanceChanged()
+        // The renderer must defer repainting until UIKit has propagated the new traits.
+        checkColor(card.backgroundColor,.white)
+        await awaitAppearanceRefresh()
         XCTAssertEqual(root.traitCollection.userInterfaceStyle,.dark)
         checkColor(card.backgroundColor,UIColor(white:17.0/255,alpha:1))
         checkColor(card.layer.shadowColor.map { UIColor(cgColor:$0) },.white)
@@ -395,10 +406,12 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
         XCTAssertEqual(card.frame,frame)
         root.overrideUserInterfaceStyle = .light
         renderer.appearanceChanged()
+        await awaitAppearanceRefresh()
         checkColor(card.backgroundColor,.white); checkColor(input.textColor,.black)
         try commit(2,[["type":"SetProps","nodeId":1,"props":["backgroundColor":"#eeeeee"]]])
         root.overrideUserInterfaceStyle = .dark
         renderer.appearanceChanged()
+        await awaitAppearanceRefresh()
         checkColor(card.backgroundColor,UIColor(white:238.0/255,alpha:1)); XCTAssertEqual(card.layer.shadowOpacity,0)
         try commit(3,[["type":"SetProps","nodeId":1,"props":["borderRadius":12,"overflow":"hidden"]]])
         XCTAssertTrue(card.clipsToBounds)
@@ -624,11 +637,55 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
         XCTAssertEqual(supported as? Bool, false)
         let first = try await call("events", "next", ["id": "metrics", "module": "window"])
         XCTAssertEqual((first as? [String: Any])?["width"] as? CGFloat, 320)
+        let firstMetrics = try await call("window", "getMetrics") as! [String: Any]
+        XCTAssertEqual(firstMetrics["hingeStatus"] as? String, "unknown")
+        XCTAssertNotNil(firstMetrics["reservedRegions"] as? [Any])
+        var windowUpdate: Any?
+        let windowStop = try services.invoke("events", "next", ["id": "fold-metrics", "module": "window"]) { result in
+            windowUpdate = try? result.get()
+        }
+        services.windowMetricsChanged()
+        XCTAssertEqual((windowUpdate as? [String: Any])?["hingeStatus"] as? String, "unknown")
+        windowStop?()
         var deliveries = 0
         let stop = try services.invoke("events", "next", ["id": "metrics", "module": "window"]) { _ in deliveries += 1 }
         stop?(); root.frame.size.width = 640; services.changed()
         XCTAssertEqual(deliveries, 0, "Cancelled observers cannot receive late values")
         XCTAssertThrowsError(try services.invoke("device", "missing", NSNull()) { _ in })
+    }
+
+    func testFoldWindowMetricsUpdatesWithoutResizeAndCancel() async throws {
+        let root = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        let services = StandardServices(root: root, baseURL: nil)
+        defer { services.dispose() }
+        var deliveries: [[String: Any]] = []
+        func receive(_ result: Result<Any, Error>) {
+            if case .success(let value) = result, let metrics = value as? [String: Any] {
+                deliveries.append(metrics)
+            } else { XCTFail("Expected window metrics") }
+        }
+        let args: [String: Any] = ["id": "fold", "module": "window"]
+        _ = try services.invoke("events", "next", args, receive)
+        XCTAssertEqual(deliveries.last?["hingeStatus"] as? String, "unknown")
+        XCTAssertEqual((deliveries.last?["reservedRegions"] as? [Any])?.count, 0)
+
+        _ = try services.invoke("events", "next", args, receive)
+        services.updateHingeStatus("partiallyOpen")
+        XCTAssertEqual(deliveries.count, 2)
+        XCTAssertEqual(deliveries.last?["hingeStatus"] as? String, "partiallyOpen")
+        XCTAssertEqual(deliveries.last?["width"] as? CGFloat, 320, "Posture updates do not require a resize")
+
+        _ = try services.invoke("events", "next", args, receive)
+        services.updateHingeStatus("partiallyOpen")
+        XCTAssertEqual(deliveries.count, 2, "Unchanged metrics are deduplicated")
+        services.updateHingeStatus("unknown")
+        XCTAssertEqual(deliveries.count, 3)
+        XCTAssertEqual(deliveries.last?["hingeStatus"] as? String, "unknown")
+
+        let stop = try services.invoke("events", "next", args, receive)
+        stop?()
+        services.updateHingeStatus("fullyOpen")
+        XCTAssertEqual(deliveries.count, 3, "Cancelled subscriptions ignore posture updates")
     }
 
     func testAnimationFramesCancellationAndDisposal() async throws {
@@ -675,7 +732,7 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
         renderer.clear(); XCTAssertEqual(outcomes,[false,true,false]); XCTAssertTrue(root.subviews.isEmpty)
     }
 
-    func testTextLineHeightAndDarkImageSource() throws {
+    func testTextLineHeightAndDarkImageSource() async throws {
         let root = UIView(); root.overrideUserInterfaceStyle = .light
         let renderer = IOSRenderer(root: root)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -696,8 +753,11 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
         let view = try XCTUnwrap(renderer.view(for: 1) as? UIImageView)
         XCTAssertEqual(view.image?.size.width, 8)
         root.overrideUserInterfaceStyle = .dark; renderer.appearanceChanged()
+        XCTAssertEqual(view.image?.size.width, 8, "Appearance changes repaint on the next main-queue turn")
+        await awaitAppearanceRefresh()
         XCTAssertEqual(view.image?.size.width, 12)
         root.overrideUserInterfaceStyle = .light; renderer.appearanceChanged()
+        await awaitAppearanceRefresh()
         XCTAssertEqual(view.image?.size.width, 8)
         let props = try JSONDecoder().decode(RenderProps.self, from: Data("{\"lineHeight\":30}".utf8))
         let measured = try renderer.measure(kind: "Text", text: "first\nsecond", fontSize: 16, maxWidth: 200, props: props)
@@ -710,6 +770,7 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
             ["type": "SetProps", "nodeId": 2, "props": ["text": "reset"]],
         ]]))
         root.overrideUserInterfaceStyle = .dark; renderer.appearanceChanged()
+        await awaitAppearanceRefresh()
         XCTAssertEqual(view.image?.size.width, 8)
         XCTAssertEqual((label.attributedText?.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.maximumLineHeight ?? 0, 0)
     }

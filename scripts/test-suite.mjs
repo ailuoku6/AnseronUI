@@ -8,7 +8,7 @@ import { suites, validateSuite } from './testing/suites.mjs';
 process.chdir(fileURLToPath(new URL('../', import.meta.url)));
 const name = process.argv[2] ?? 'unit';
 if (name === '--list') { console.log(Object.keys(suites).join('\n')); process.exit(0); }
-const steps = validateSuite(name);
+const steps = validateSuite(name, process.argv.slice(3));
 const directory = `.verification/tests/${name}`;
 await mkdir(directory, { recursive: true });
 const report = { suite: name, startedAt: new Date().toISOString(), platform: `${process.platform}-${process.arch}`, status: 'running', steps: steps.map(command => ({ command, status: 'not-run' })) };

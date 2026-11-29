@@ -7,6 +7,41 @@ final class SharedCoreUITests: XCTestCase {
         app.launch()
     }
 
+    #if ANSERONUI_BENCHMARK
+    func testVirtualListPerformanceCapture() {
+        let app = XCUIApplication()
+        app.launchArguments += ["--page", "virtual-list", "--benchmark-virtual-list"]
+        app.launch()
+
+        let firstRow = app.descendants(matching: .any)["list-row-0"].firstMatch
+        XCTAssertTrue(firstRow.waitForExistence(timeout: 25), "The benchmark list should mount its first row")
+        let scroll = app.scrollViews["variable-list"]
+        XCTAssertTrue(scroll.waitForExistence(timeout: 10), "The benchmark list scroll view should be accessible")
+        let expand = firstRow.buttons.firstMatch
+        XCTAssertTrue(expand.waitForExistence(timeout: 10), "The first list row should expose its expand button")
+        expand.tap()
+        for _ in 0..<3 { scroll.swipeUp() }
+        for _ in 0..<2 { scroll.swipeDown() }
+        let jump = app.buttons["list-jump"]
+        XCTAssertTrue(jump.waitForExistence(timeout: 10))
+        jump.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["list-row-4000"].firstMatch.waitForExistence(timeout: 15))
+        app.buttons["list-prepend"].tap()
+
+        let status = app.staticTexts["ios-benchmark-status"]
+        XCTAssertTrue(status.waitForExistence(timeout: 10))
+        status.tap()
+        let complete = app.staticTexts["ios-benchmark-status"]
+        let finished = NSPredicate(format: "label == %@", "iOS benchmark complete")
+        expectation(for: finished, evaluatedWith: complete)
+        waitForExpectations(timeout: 40)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "ios-virtual-list-benchmark-complete"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+    }
+    #endif
+
     func testAppearanceSourceAndLayout() {
         let app = XCUIApplication(); app.launchArguments += ["--page", "appearance"]; launch(app)
         let mode = app.staticTexts["appearance-mode"]

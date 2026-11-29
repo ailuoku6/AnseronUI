@@ -14,7 +14,28 @@ export interface HttpResponse { status: number; headers: Record<string, string>;
 export interface FileReference { id: string; name: string; size: number; mimeType: string }
 export interface Position { latitude: number; longitude: number; accuracy: number; timestamp: number }
 export interface NetworkStatus { connected: boolean; type: string }
-export interface WindowMetrics { width: number; height: number; scale: number; safeArea: { top: number; right: number; bottom: number; left: number } }
+export type HingeStatus = 'unknown' | 'closed' | 'partiallyOpen' | 'fullyOpen';
+export type ReservedRegionKind = 'unknown' | 'occlusion' | 'division';
+/** A system-reserved area in root-view coordinates and logical units. */
+export interface ReservedRegion {
+  kind: ReservedRegionKind;
+  active: boolean;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  margins: { top: number; right: number; bottom: number; left: number };
+}
+export interface WindowMetrics {
+  width: number;
+  height: number;
+  scale: number;
+  safeArea: { top: number; right: number; bottom: number; left: number };
+  /** Hinge posture when the platform reports it; otherwise `unknown`. */
+  hingeStatus: HingeStatus;
+  /** System occlusion/division regions; empty when unsupported or absent. */
+  reservedRegions: ReservedRegion[];
+}
 export interface KeyboardState { visible: boolean; height: number }
 export type PermissionName = 'location' | 'camera' | 'photos' | 'microphone' | 'notifications';
 export type PermissionStatus = 'granted' | 'denied' | 'prompt' | 'restricted' | 'limited' | 'unsupported';

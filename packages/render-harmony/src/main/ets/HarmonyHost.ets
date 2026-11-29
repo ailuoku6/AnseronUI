@@ -653,7 +653,7 @@ class HttpResponseValue {
 class AppInfo { name: string; applicationId: string; version: string; build: string; constructor(name: string, id: string, version: string, build: string) { this.name = name; this.applicationId = id; this.version = version; this.build = build; } }
 class DeviceInfo { platform: string = 'harmony'; model: string = deviceInfo.productModel; version: string = deviceInfo.osFullName; }
 class LocaleInfo { language: string = i18n.System.getSystemLanguage(); region: string = i18n.System.getSystemRegion(); timezone: string = i18n.getTimeZone().getID(); }
-class WindowMetrics { width: number; height: number; scale: number; safeArea: SafeArea = new SafeArea(); constructor(w: number, h: number, scale: number) { this.width = w; this.height = h; this.scale = scale; } }
+class WindowMetrics { width: number; height: number; scale: number; safeArea: SafeArea = new SafeArea(); hingeStatus: string = 'unknown'; reservedRegions: Array<Object> = []; constructor(w: number, h: number, scale: number) { this.width = w; this.height = h; this.scale = scale; } }
 
 class SafeArea { top: number = 0; right: number = 0; bottom: number = 0; left: number = 0; }
 

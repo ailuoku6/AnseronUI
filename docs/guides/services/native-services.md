@@ -33,7 +33,7 @@ const response = await services.http.request({
 | `haptics` | `impact(style?)`、`notification(type?)`、`selection()` | 设备触觉能力决定实际效果，Web 需 Vibration API，macOS 使用通用触觉反馈 |
 | `appState` | `get()`、`subscribe()` | active/background；Web 基于页面可见性 |
 | `network` | `getStatus()`、`subscribe()` | connected/type；联网状态不代表目标服务可达 |
-| `window` | `getMetrics()`、`subscribe()` | width/height/scale/safeArea，逻辑单位 |
+| `window` | `getMetrics()`、`subscribe()` | width/height/scale/safeArea、hingeStatus、reservedRegions；坐标和尺寸为逻辑单位 |
 | `appearance` | `get()`、`subscribe()` | light/dark |
 | `keyboard` | `dismiss()`、`subscribe()` | macOS 无软键盘事件；Web 根据 visualViewport 变化推测软键盘高度 |
 | `permissions` | `check(name)`、`request(name)` | location/camera/photos/microphone/notifications；返回 granted/denied/prompt/restricted/limited/unsupported |
@@ -42,6 +42,10 @@ const response = await services.http.request({
 | `files` | `pickDocument()`、`release(file)` | 取消返回 null；返回宿主拥有的文件引用 |
 | `transfers` | `download(taskId,url,headers?)`、`upload(taskId,url,file,headers?)`、`cancel(taskId)`、`subscribe()` | 上传为原始文件 POST；不是 multipart；进度 transferred/total 单位字节，total 为 0 表示未知 |
 | `capabilities` | `has(module,method?)` | 查询 API 是否可用；权限及硬件实际状态仍需单独检查 |
+
+`window` 指标包含 `hingeStatus`（`unknown`、`closed`、`partiallyOpen`、`fullyOpen`）和 `reservedRegions`。每个保留区域带有 `kind`（`occlusion` 或 `division`）、`active`、相对渲染根视图的 `x` / `y` / `width` / `height`，以及 `margins`。区域 frame 已包含 margins；布局时可用 `division` 把内容分到折缝两侧，用 `occlusion` 避开系统遮挡。
+
+iOS 在 iOS 27.1 及以上系统通过 UIKit 上报折叠状态和保留区域。其他系统版本及当前未实现设备折叠数据的平台返回 `hingeStatus: 'unknown'`、`reservedRegions: []`；页面仍应以窗口尺寸和安全区作自适应布局的基础。尺寸、姿态或保留区域改变时，`window.subscribe()` 会收到更新。
 
 Web 的方法可能需要用户操作、安全上下文或浏览器权限；异步桥接无法保证浏览器保留所有短暂用户激活状态。浏览器拒绝分享、剪贴板、文件选择、弹窗或打开窗口时，应引导用户通过宿主页面操作。macOS 的应用沙箱、相机、麦克风、定位权限与签名配置由应用负责。
 

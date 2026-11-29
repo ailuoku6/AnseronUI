@@ -28,7 +28,7 @@ export class BrowserNativeServices {
     probe.style.cssText = 'position:fixed;visibility:hidden;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
     this.root.append(probe); const style = w.getComputedStyle(probe);
     const safeArea = { top: parseFloat(style.paddingTop) || 0, right: parseFloat(style.paddingRight) || 0, bottom: parseFloat(style.paddingBottom) || 0, left: parseFloat(style.paddingLeft) || 0 }; probe.remove();
-    return { width: this.root.clientWidth, height: this.root.clientHeight, scale: w.devicePixelRatio, safeArea };
+    return { width: this.root.clientWidth, height: this.root.clientHeight, scale: w.devicePixelRatio, safeArea, hingeStatus: 'unknown' as const, reservedRegions: [] };
   }
   private network() { return { connected: this.nav.onLine, type: (this.nav as Navigator & { connection?: { effectiveType?: string } }).connection?.effectiveType ?? 'unknown' }; }
   private theme() { return this.win.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'; }

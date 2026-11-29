@@ -356,6 +356,8 @@ private final class CoreWorker {
         standardServices.changed()
         worker.send(["type": "Resize", "width": width, "height": height])
     }
+    func updateHingeStatus(_ status: String) { standardServices.updateHingeStatus(status) }
+    func windowMetricsChanged() { standardServices.windowMetricsChanged() }
 
     public func inspectRuntime(enabled: Bool = true, reset: Bool = false) {
         guard started && !destroyed else { return }

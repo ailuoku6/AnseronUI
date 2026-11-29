@@ -121,7 +121,7 @@ nodes = await expect('media-root', 'smoke-count', 'Count: 2');
 click(nodes, 'smoke-media');
 nodes = await expect('media-first-frame', 'media-first', 'displayed');
 assert.equal(nodes.get('media-image').text, 'asset://showcase.png');
-assert.equal(nodes.get('media-state').text, 'playing');
+nodes = await expect('media-playing', 'media-state', 'playing');
 nodes = await expect('media-progress', 'media-time', 'Duration:8000');
 const position = Number(nodes.get('media-time').text.match(/Time:(\d+)/)?.[1]);
 assert.ok(position > 0 && position <= 8000, 'Video progress must use milliseconds');

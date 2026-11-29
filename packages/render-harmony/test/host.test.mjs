@@ -71,7 +71,7 @@ test('worker-origin ref commands enter the ArkUI instance scope', async () => {
 test('window metrics combine system, cutout and navigation in logical units', () => {
   const { host } = fixture(); host.width = 400; host.height = 800;
   host.systemWindow = { getWindowAvoidArea(type) { return { topRect: { height: type === 1 ? 90 : 60 }, bottomRect: { height: type === 4 ? 40 : 0 }, leftRect: { width: 0 }, rightRect: { width: 0 } }; } };
-  assert.deepEqual(JSON.parse(JSON.stringify(host.metrics())), { width: 400, height: 800, scale: 2, safeArea: { top: 45, right: 0, bottom: 20, left: 0 } });
+  assert.deepEqual(JSON.parse(JSON.stringify(host.metrics())), { width: 400, height: 800, scale: 2, safeArea: { top: 45, right: 0, bottom: 20, left: 0 }, hingeStatus: 'unknown', reservedRegions: [] });
 });
 test('runtime inspection forwards Core statistics and resettable host counters', () => {
   const { host, sent } = fixture(); const reports = []; host.onRuntimeStats = values => reports.push(values);

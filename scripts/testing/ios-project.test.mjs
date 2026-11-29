@@ -18,6 +18,10 @@ test('iOS sample project generation works in a clean checkout and can be repeate
       assert.match(pbxproj, /"productType" = "com\.apple\.product-type\.application"/);
       assert.match(pbxproj, /"name" = "SharedCoreUITests"/);
       assert.match(pbxproj, /"name" = "RenderViewTests"/);
+      assert.match(pbxproj, /"SWIFT_ACTIVE_COMPILATION_CONDITIONS" = "DEBUG \$\(ANSERONUI_BENCHMARK\)"/);
+      assert.match(pbxproj, /"SWIFT_ACTIVE_COMPILATION_CONDITIONS" = "RELEASE \$\(ANSERONUI_BENCHMARK\)"/);
+      assert.match(pbxproj, /"SWIFT_ACTIVE_COMPILATION_CONDITIONS" = "\$\(ANSERONUI_BENCHMARK\)"/);
+      assert.doesNotMatch(pbxproj, /"ANSERONUI_BENCHMARK" = "ANSERONUI_BENCHMARK"/);
       const scheme = await readFile(join(project, 'xcshareddata/xcschemes/AnseronUIDemo.xcscheme'), 'utf8');
       assert.match(scheme, /BlueprintName="AnseronUIDemo"/);
       assert.match(scheme, /BlueprintName="SharedCoreUITests"/);

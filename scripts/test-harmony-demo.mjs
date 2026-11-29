@@ -105,6 +105,7 @@ click(measurement,'text-measure-toggle');
 measurement = await expect('text-measure-recollapsed','text-measure-toggle','展开文本');
 const recollapsedText = textFrame(measurement);
 assert.equal(recollapsedText[3]-recollapsedText[1],collapsedText[3]-collapsedText[1],'Collapse restores the two-line height');
+await reveal('component-increment');
 let buttons=await expect('main-buttons-initial','component-count','点击: 0');
 const frame=id=>buttons.get(id)?.bounds.match(/-?\d+/g).map(Number);
 for(let attempt=0;attempt<6;attempt++) {
@@ -167,7 +168,8 @@ await expect('main-composition-hook','composition-counter','Hook: 3 / double: 6'
 composition=snapshot('main-composition-before-hoc'); click(composition,'composition-hoc');
 await expect('main-composition-hoc','composition-hoc','');
 composition=snapshot('main-composition-before-parent'); click(composition,'composition-rerender');
-composition=await expect('main-composition-retained','composition-counter','Hook: 3 / double: 6');
+composition=await expect('main-composition-retained','composition-rerender','父组件更新: 1');
+assert.equal(composition.get('composition-counter')?.text,'Hook: 3 / double: 6','Custom Hook state survives parent rerender');
 assert.ok([...composition.values()].some(node=>node.text==='HOC: 1'),'HOC Hook state survives parent rerender');
 assert.ok([...composition.values()].some(node=>node.text==='父组件更新: 1'),'Parent rerender executed');
 assert.equal(composition.get('composition-child')?.text,'children slot');

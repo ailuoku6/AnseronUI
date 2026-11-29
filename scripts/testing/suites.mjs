@@ -1,3 +1,5 @@
+import { iosBenchmarkFlag } from '../ios-benchmark.mjs';
+
 const npm = (...names) => names.map(name => ['npm', 'run', name]);
 const node = (...args) => [process.execPath, ...args];
 export const browserSuites = ['extensions', 'layout', 'styles', 'routing', 'accessibility', 'accessibility-demo', 'virtual-list', 'timers', 'text-measurement'];
@@ -21,7 +23,11 @@ export const suites = {
   harmony: [...npm('prepare:compiler'), node('scripts/test-harmony-ci.mjs')],
 };
 
-export function validateSuite(name) {
+export function validateSuite(name, args = []) {
   if (!Object.hasOwn(suites, name)) throw new Error(`Unknown suite ${JSON.stringify(name)}. Choose: ${Object.keys(suites).join(', ')}`);
+  if (args.length) {
+    if (name !== 'ios' || args.length !== 1 || args[0] !== iosBenchmarkFlag) throw new Error(`Unsupported suite options: ${name} ${args.join(' ')}`);
+    return suites.ios.map(step => step.includes('scripts/test-ios.mjs') ? [...step, iosBenchmarkFlag] : [...step]);
+  }
   return suites[name];
 }

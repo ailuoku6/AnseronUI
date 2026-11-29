@@ -42,7 +42,7 @@ settings = {
     'CORE_LIBRARY': '$(SRCROOT)/../../../.verification/core-ios-device/entry.lib.a',
     'CORE_LIBRARY[sdk=iphonesimulator*]': '$(SRCROOT)/../../../.verification/core-ios-simulator/entry.lib.a',
 }
-configs = [add('XCBuildConfiguration', name=name, buildSettings={**settings, 'SWIFT_OPTIMIZATION_LEVEL': '-Onone' if name=='Debug' else '-O', 'ENABLE_TESTABILITY': 'YES' if name=='Debug' else 'NO', 'SWIFT_ACTIVE_COMPILATION_CONDITIONS': 'DEBUG' if name=='Debug' else 'RELEASE'}) for name in ['Debug', 'Release']]
+configs = [add('XCBuildConfiguration', name=name, buildSettings={**settings, 'SWIFT_OPTIMIZATION_LEVEL': '-Onone' if name=='Debug' else '-O', 'ENABLE_TESTABILITY': 'YES' if name=='Debug' else 'NO', 'SWIFT_ACTIVE_COMPILATION_CONDITIONS': ('DEBUG' if name=='Debug' else 'RELEASE') + ' $(ANSERONUI_BENCHMARK)'}) for name in ['Debug', 'Release']]
 config_list = add('XCConfigurationList', buildConfigurations=configs, defaultConfigurationIsVisible='0', defaultConfigurationName='Release')
 core_ref = add('PBXFileReference', lastKnownFileType='archive.ar', path='$(CORE_LIBRARY)', sourceTree='<absolute>')
 objects[group]['children'].append(core_ref)
@@ -59,7 +59,7 @@ objects[group]['children'].append(test_ref)
 test_product = add('PBXFileReference', explicitFileType='wrapper.cfbundle', path='SharedCoreUITests.xctest', sourceTree='BUILT_PRODUCTS_DIR')
 objects[products]['children'].append(test_product)
 test_sources = add('PBXSourcesBuildPhase', buildActionMask='2147483647', files=[add('PBXBuildFile', fileRef=test_ref)], runOnlyForDeploymentPostprocessing='0')
-test_settings = {'PRODUCT_NAME':'SharedCoreUITests', 'PRODUCT_BUNDLE_IDENTIFIER':'org.anseronui.demo.uitests', 'GENERATE_INFOPLIST_FILE':'YES', 'SDKROOT':'iphoneos', 'IPHONEOS_DEPLOYMENT_TARGET':'15.0', 'TARGETED_DEVICE_FAMILY':'1,2', 'SWIFT_VERSION':'5.0', 'TEST_TARGET_NAME':'AnseronUIDemo', 'CODE_SIGN_STYLE':'Automatic'}
+test_settings = {'PRODUCT_NAME':'SharedCoreUITests', 'PRODUCT_BUNDLE_IDENTIFIER':'org.anseronui.demo.uitests', 'GENERATE_INFOPLIST_FILE':'YES', 'SDKROOT':'iphoneos', 'IPHONEOS_DEPLOYMENT_TARGET':'15.0', 'TARGETED_DEVICE_FAMILY':'1,2', 'SWIFT_VERSION':'5.0', 'TEST_TARGET_NAME':'AnseronUIDemo', 'CODE_SIGN_STYLE':'Automatic', 'SWIFT_ACTIVE_COMPILATION_CONDITIONS':'$(ANSERONUI_BENCHMARK)'}
 test_configs = [add('XCBuildConfiguration', name=name, buildSettings=test_settings) for name in ['Debug','Release']]
 test_list = add('XCConfigurationList', buildConfigurations=test_configs, defaultConfigurationIsVisible='0', defaultConfigurationName='Release')
 dependency = add('PBXTargetDependency', target=target)

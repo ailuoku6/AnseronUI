@@ -8,6 +8,7 @@ import Photos
 import UserNotifications
 #if os(iOS)
 import UIKit
+import AnseronUICoreC
 import PhotosUI
 import UniformTypeIdentifiers
 #else
@@ -69,6 +70,7 @@ private final class ServiceStream {
     private var networkMonitor: NWPathMonitor?
     private var disposed = false
     #if os(iOS)
+    private var hingeStatus = "unknown"
     private var pickers: [UUID: ApplePicker] = [:]
     #endif
     private func failure(_ code: String) -> Error { ServiceFailure(code: code) }
@@ -110,12 +112,21 @@ private final class ServiceStream {
         #if os(iOS)
         let inset = root?.safeAreaInsets ?? .zero
         let scale = root?.window?.screen.scale ?? UIScreen.main.scale
+        let regions = root.flatMap { $0.window == nil ? nil : AnseronUIReservedRegions($0) } ?? []
+        let foldMetrics: [String: Any] = ["hingeStatus": hingeStatus, "reservedRegions": regions]
         #else
         let inset = root?.safeAreaInsets ?? NSEdgeInsetsZero
         let scale = root?.window?.backingScaleFactor ?? 1
+        let foldMetrics: [String: Any] = ["hingeStatus": "unknown", "reservedRegions": []]
         #endif
-        return ["width": root?.bounds.width ?? 0, "height": root?.bounds.height ?? 0, "scale": scale, "safeArea": ["top": inset.top, "right": inset.right, "bottom": inset.bottom, "left": inset.left]]
+        return ["width": root?.bounds.width ?? 0, "height": root?.bounds.height ?? 0, "scale": scale, "safeArea": ["top": inset.top, "right": inset.right, "bottom": inset.bottom, "left": inset.left]].merging(foldMetrics) { _, new in new }
     }
+    #if os(iOS)
+    func updateHingeStatus(_ status: String) {
+        hingeStatus = status
+        windowMetricsChanged()
+    }
+    #endif
     private func appState() -> String {
         #if os(iOS)
         return UIApplication.shared.applicationState == .active ? "active" : "background"
@@ -130,7 +141,8 @@ private final class ServiceStream {
         return root?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
         #endif
     }
-    func changed() { emit("window", metrics()); emit("appearance", appearance()) }
+    func windowMetricsChanged() { emit("window", metrics()) }
+    func changed() { windowMetricsChanged(); emit("appearance", appearance()) }
     private func emit(_ module: String, _ value: Any) {
         guard !disposed else { return }
         for stream in streams.values where stream.module == module { deliver(stream, value) }

@@ -27,6 +27,8 @@ iOS 自动选择可用 iPhone。用 `IOS_SIMULATOR_UDID` 指定设备。Android 
 
 iOS、Android、macOS 自动提供端口 5174 的 HTTP fixture。端口被占用时立即失败。Android 自动设置和释放 `adb reverse`。每条命令有超时；失败返回非零退出码。`.verification/tests/<suite>/` 保存逐步日志与 `results.json`，未执行步骤记录为 `not-run`。
 
+iOS 默认 suite 不编译 benchmark。使用 `npm run test:ci -- ios --benchmark-virtual-list` 显式编译并运行虚拟列表 FPS/帧时间/RSS 采样；相同参数会传给 app 构建与 XCTest 编译。两种模式均检查 app 的 Mach-O 符号，防止复用 DerivedData 时误包含或遗漏采集器。手动 Platform benchmarks 工作流开启此参数，常规 Tests 工作流保持默认模式。
+
 Harmony 虚拟列表专项使用真实 ArkUI 布局坐标检查反向滚动、惯性补偿、可见区域空白、头插和展开/收起。设备 suite 自动启用诊断并执行专项。单独运行：
 
 ```sh
@@ -38,6 +40,8 @@ npm run test:harmony:virtual-list -- <hdc-target>
 `.verification/harmony/virtual-list/` 保存布局 JSON、逐帧日志和 `results.json`。缺少逐帧样本、可见行额外位移超过 1 vp、视口空白超过 1 vp，或行高补偿中断惯性时，专项失败。诊断仅在设置此变量的 Debug 原生构建中启用。
 
 ## GitHub runner
+
+跨端性能结果通过手动触发的 [Platform benchmarks 工作流](../../.github/workflows/platform-benchmarks.yml)生成。它复用 `ios`、`macos`、`android` runtime suite，执行于 macOS 15 上的 iOS/macOS 环境和 API 35 Android x86_64 emulator；每个平台上传独立 artifact，另有包含 job 状态的 `benchmark-index`。性能报告的指标边界和 simulator/emulator 限制见[渲染链路性能验证](../diagnostics/performance.md#三端-github-actions-结果包)。此工作流补充普通测试工作流，不替代 `npm test` 或 `npm run test:ci -- <suite>`。
 
 共享测试、布局、Native Core、Wasm 和 WebKit 使用 `ubuntu-latest`。仅 iOS/UIKit 和 macOS/AppKit 使用 `macos-15`（Apple Silicon），分别依赖 Xcode 模拟器和 AppKit。全部套件在每次 push、PR 和手动运行时触发。Android 使用 `ubuntu-latest`、KVM 和 API 35 Google APIs 模拟器，每次 push、PR 和手动运行都会执行，无需仓库开关或自托管 runner。HarmonyOS 的设备执行需要自托管 runner：
 

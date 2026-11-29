@@ -4,6 +4,20 @@ import { BrowserHost } from '../src/reference-host.js';
 import { DOMRenderer } from '../src/renderer.js';
 import { WasmRuntime } from '../src/wasm-runtime.js';
 
+it('returns stable non-foldable window metrics on the Web host', async () => {
+  const probe = { style: { cssText: '', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px', paddingLeft: '0px' }, remove() {} };
+  const document = { defaultView: { navigator: {}, devicePixelRatio: 2, getComputedStyle: () => probe.style }, createElement: () => probe, title: '' };
+  const root = { ownerDocument: document, clientWidth: 390, clientHeight: 844, append() {} } as unknown as HTMLElement;
+  const native = new BrowserNativeServices(root);
+  try {
+    await expect(native.call('window', 'getMetrics', {}, new AbortController().signal)).resolves.toEqual({
+      width: 390, height: 844, scale: 2,
+      safeArea: { top: 0, right: 0, bottom: 0, left: 0 },
+      hingeStatus: 'unknown', reservedRegions: [],
+    });
+  } finally { native.dispose(); }
+});
+
 it('aborts an ordinary HTTP request when its service owner is disposed', async () => {
   const fetch = vi.fn((_url: string, options: RequestInit) => new Promise((_resolve, reject) => {
     options.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));

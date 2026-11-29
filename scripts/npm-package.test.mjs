@@ -45,7 +45,7 @@ test('packed SDK creates a portable app with all native templates and no private
       'scripts/templates/app/platforms/harmony/entry/src/main/ets/workability/WorkAbility.ets',
       'scripts/templates/app/platforms/harmony/entry/src/main/ets/ServiceSetup.ets',
       'scripts/templates/app/platforms/harmony/entry/src/main/cpp/types/libanseronui/Index.d.ts',
-      'scripts/native-plugins.mjs', 'scripts/macos-app.mjs', 'scripts/app-icons.mjs', 'scripts/web-app.mjs', 'scripts/web-runtime.mjs', 'scripts/templates/app/platforms/macos/App.swift',
+      'scripts/native-plugins.mjs', 'scripts/ios-benchmark.mjs', 'scripts/macos-app.mjs', 'scripts/app-icons.mjs', 'scripts/web-app.mjs', 'scripts/web-runtime.mjs', 'scripts/templates/app/platforms/macos/App.swift',
       'scripts/templates/app/assets/icons/app.png', 'scripts/templates/app/assets/icons/app-dark.png',
       'scripts/templates/app/assets/icons/app-tinted.png', 'scripts/templates/app/assets/icons/android-monochrome.xml',
       'packages/render-macos/Sources/AnseronUIRenderMacOS/Renderer.swift', 'packages/render-macos/Sources/AnseronUICoreC/module.modulemap',

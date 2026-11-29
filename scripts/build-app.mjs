@@ -7,9 +7,11 @@ import { buildMacOS, requireMacOS } from './macos-app.mjs';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { generateAppIcons, integrateIOSIcons, integrateAndroidIcons } from './app-icons.mjs';
+import { iosBenchmarkSettings } from './ios-benchmark.mjs';
 process.chdir(fileURLToPath(new URL('../', import.meta.url)));
 function run(command,args,env=process.env) { const r=spawnSync(command,args,{stdio:'inherit',env}); if(r.error)throw r.error; if(r.status!==0)process.exit(r.status??1); }
 const target = process.argv[2];
+const benchmarkSettings = iosBenchmarkSettings(process.argv.slice(3), target);
 const release = process.env.ANSERONUI_RELEASE_BUILD === '1';
 // Every ordinary platform build is a Debug build, including Web. Release is
 // the sole mode that omits the instrumentation and its generated code.
@@ -44,7 +46,7 @@ if (target === 'harmony') {
     const args = ['-project','examples/native/ios/AnseronUIDemo.xcodeproj','-scheme','AnseronUIDemo','-configuration','Release','-sdk','iphoneos','-derivedDataPath','.verification/ios-release/DerivedData','-archivePath',archive,'ARCHS=arm64'];
     if (team) args.push(`DEVELOPMENT_TEAM=${team}`,'CODE_SIGN_STYLE=Automatic','CODE_SIGNING_ALLOWED=YES','-allowProvisioningUpdates');
     else args.push('CODE_SIGNING_ALLOWED=NO');
-    args.push('archive'); run('xcodebuild',args);
+    args.push(...benchmarkSettings, 'archive'); run('xcodebuild',args);
     if (team) {
       const exportPath = '.verification/ios-release/export';
       mkdirSync(exportPath, { recursive: true });
@@ -52,7 +54,7 @@ if (target === 'harmony') {
       writeFileSync('.verification/ios-release/ExportOptions.plist', `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>method</key><string>${exportMethod}</string><key>teamID</key><string>${escapedTeam}</string><key>signingStyle</key><string>automatic</string></dict></plist>\n`);
       run('xcodebuild',['-exportArchive','-archivePath',archive,'-exportPath',exportPath,'-exportOptionsPlist','.verification/ios-release/ExportOptions.plist','-allowProvisioningUpdates']);
     }
-  } else run('xcodebuild',['-project','examples/native/ios/AnseronUIDemo.xcodeproj','-scheme','AnseronUIDemo','-configuration','Debug','-sdk',target==='ios'?'iphonesimulator':'iphoneos','-derivedDataPath',`.verification/${target==='ios'?'ios-app':'ios-device-app'}`,...(target === 'ios' ? ['CODE_SIGNING_ALLOWED=YES', 'CODE_SIGN_IDENTITY=-'] : ['CODE_SIGNING_ALLOWED=NO']),'ARCHS=arm64','build']);
+  } else run('xcodebuild',['-project','examples/native/ios/AnseronUIDemo.xcodeproj','-scheme','AnseronUIDemo','-configuration','Debug','-sdk',target==='ios'?'iphonesimulator':'iphoneos','-derivedDataPath',`.verification/${target==='ios'?'ios-app':'ios-device-app'}`,...(target === 'ios' ? ['CODE_SIGNING_ALLOWED=YES', 'CODE_SIGN_IDENTITY=-'] : ['CODE_SIGNING_ALLOWED=NO']),'ARCHS=arm64',...benchmarkSettings,'build']);
 } else if (target === 'android') {
   const { abi } = androidABI();
   run(process.execPath,['scripts/build-core.mjs','android', ...coreArgs]);
