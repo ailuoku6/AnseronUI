@@ -1,6 +1,28 @@
 # AnseronUI
 
-AnseronUI 用 TypeScript/TSX 编写共享页面，并将页面编译为 iOS、Android、Web、macOS 和 HarmonyOS 应用。页面共享布局、状态、交互和业务逻辑。各平台宿主提供原生视图和系统能力。
+**AnseronUI 是一个为 AI 编程而设计的跨端框架。** 用一份 TypeScript/TSX 共享页面布局、状态、交互和业务逻辑，覆盖 iOS、Android、Web、macOS 和 HarmonyOS。原生端将共享代码提前编译为机器码，Web 使用 JavaScript。各平台负责渲染控件和提供系统能力。
+
+[快速开始](docs/getting-started/quick-start.md) · [组件 API](docs/reference/components.md) · [AI 编程与 Lean 校验](docs/diagnostics/agent-tools.md)
+
+## 用 Lean 校验 AI 生成的代码
+
+新建应用自带 `AGENTS.md`、TSX 开发和调试指南。AI 可以用 `npx anseronui describe Button --json` 查询当前 SDK 的按钮属性，用 `npm run check -- --json` 定位类型和 TSX 错误。对于类型难以表达的业务规则，可以把要求写在函数旁边，交给 Lean 校验。
+
+例如，新应用的[首页计数器](scripts/templates/app/src/pages/home.tsx)要求每次恰好加一。
+
+```ts
+/**
+ * @domain 0 1000000
+ * @prove result > value && result === value + 1
+ */
+function increment(value: number): number {
+  return value + 1;
+}
+```
+
+[安装 Lean](docs/diagnostics/agent-tools.md#用-lean-验证页面和业务函数) 后，在应用目录运行 `npm run prove -- --page home`。工具从 TypeScript 语法树生成 Lean 代码，证明对 0 到 1,000,000 范围内的每个整数输入，返回值都满足 `@prove`。如果 AI 把实现改成 `value + 2`，类型检查仍会通过，Lean 校验会失败。
+
+Lean 校验可选，无需真机或模拟器。它还可以检查 [TSX 转换](docs/diagnostics/agent-tools.md#如何判断结果)、[状态更新](docs/diagnostics/agent-tools.md#页面状态)和[资源释放](docs/diagnostics/agent-tools.md#检查资源是否释放)。证明只覆盖支持的模型和声明的条件。用 `npm run verify` 检查点击、跳转和返回等交互，再到目标平台验证实际表现。
 
 ## 环境
 

@@ -124,7 +124,7 @@ Android SDK 用 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`，NDK 用 `ANDROID_NDK_ROO
 
 `schemaVersion: 2` 的 `sourceDirs`、`page.source` 和 `web` 路径都相对于应用目录。`app.framework` 固定为 `.anseronui/sdk`。CLI 会生成 `.anseronui/build.config.json`，不要手改这个中间文件。移动整个工程后，重新运行 `setup` 和构建，刷新工具链接。
 
-`npm run check` 检查 buildId、页面数组、重复 export 和源码是否存在。它不能代替 `typecheck`、AOT 构建和设备运行。
+`npm run check` 默认检查配置、页面入口、TypeScript、TSX 和部分共享运行环境限制。只检查配置时用 `npm run check -- --config-only`。用 `npm run typecheck` 检查整个应用的 tsconfig。原生 AOT 兼容性和设备行为仍需在目标平台验证。
 
 新增页面要导出 `definePage`，并写入 `pages`。应用标识已经写入宿主、Info.plist 和 Gradle。改 `name`、`applicationId` 或 `buildId` 时，要同步这些文件。
 

@@ -1,18 +1,64 @@
 # 页面检查与交互测试
 
+新建应用的 `AGENTS.md` 指向 TSX 开发和页面调试指南。让 AI 修改代码时，先说明哪些行为必须保持，再给出检查方法。例如，可以把下面的任务交给编程助手。
+
+> 把首页的「打开详情页」改成「查看详情」。先查询 Button 的属性，保留按钮的 testID、路由参数和计数规则。修改后检查首页并运行交互测试。报告失败项和未验证的部分。
+
 在已安装依赖的应用根目录执行命令。在框架仓库将 `npx anseronui` 换成 `npm run anseronui --`。
 
 ```sh
-npx anseronui describe TextInput --json
-npx anseronui check --page home --target ios --json
-npx anseronui simulate --page home
-npx anseronui simulate flows/home.flow.yaml
-npx anseronui verify --affected
+npx anseronui describe Button --json
+npx anseronui check --page home --json
+npx anseronui verify --page home
 ```
+
+要逐步查看交互过程，运行 `npx anseronui simulate flows/home.flow.yaml`。更多用法见[验证交互场景](#验证交互场景)。
 
 `describe` 读取当前 SDK 的公开类型。省略名称可列出导出。平台声明和契约示例用于选择 API，运行结果以对应版本的测试报告为准。
 
-`check` 默认检查配置、页面入口、TypeScript、TSX 和部分共享运行环境限制。用 `--file` 或 `--page` 限定入口，依赖仍参与检查。用 `--config-only` 保留原有配置检查。`typecheck` 继续检查整个应用的 tsconfig。静态分析无法覆盖所有 scriptc 限制，请构建并运行实际目标。退出码 0 表示通过，1 表示检查失败，2 表示用法或环境错误。
+`check` 默认检查配置、页面入口、TypeScript、TSX 和部分共享运行环境限制。用 `--target ios` 指定平台，用 `--file` 或 `--page` 限定入口，依赖仍参与检查。用 `--config-only` 保留原有配置检查。`typecheck` 继续检查整个应用的 tsconfig。静态分析无法覆盖所有 scriptc 限制，请构建并运行实际目标。退出码 0 表示通过，1 表示检查失败，2 表示用法或环境错误。
+
+## 验证交互场景
+
+在 flows 目录创建 .flow.yaml 或 .flow.json 文件。页面名与配置一致，交互目标使用唯一 testID。
+
+```yaml
+page: home
+steps:
+  - snapshot: {}
+  - tap: {testID: increment}
+  - expect: {testID: count, text: "计数: 1（返回后保留）"}
+  - diff: {}
+```
+
+用 `npx anseronui simulate --page home` 单独查看首页。
+
+`verify` 运行所有场景。`--page` 按页面过滤。`--affected` 根据 Git 工作区和依赖图选择场景，无法判断时执行全部。
+
+模拟器自动挂载，使用 JS 参考运行时和估算文字尺寸。它会执行应用代码，请只加载可信工程。用 width、height、params 设置初值。每步只能有一个操作。
+
+| 操作 | 参数 |
+| --- | --- |
+| tap、input、scroll、nativeEvent | testID 和对应的 value、x、y、event 等字段 |
+| resize、show、hide、back、unmount | resize 传 width 和 height，其他传空对象 |
+| advanceTime、settle | 毫秒数或空对象 |
+| resolve、reject | service 使用 module.method，传 result 或 error |
+| expect | testID 配合 exists、visible、text、value、props、frame，或全局 route、eventCount |
+| snapshot、diff、trace | 空对象。diff 对比最近一次 snapshot |
+
+services 字段可以按 module.method 提供固定返回值。模拟器会挂载目标页，保留被覆盖页面的状态，并在返回时恢复。eventCount 统计模拟器发送的交互次数。系统输入法、媒体、滚动惯性和原生设备功能需在目标平台复测。
+
+## 布局与无障碍诊断
+
+在 Debug 会话中使用 `inspect sessions` 获取页面 ID，然后查看问题和最近 20 个快照之间的几何差异。
+
+```sh
+npx anseronui inspect layout --pager PAGE --issues
+npx anseronui inspect accessibility --pager PAGE --issues
+npx anseronui inspect diff --pager PAGE --before 12 --after 13
+```
+
+遮挡、文本截断和点击面积属于启发式提示。结合面板问题列表、宿主实际像素和平台辅助功能检查。
 
 ## 用 Lean 验证页面和业务函数
 
@@ -25,6 +71,28 @@ npx anseronui prove --file src/pricing.ts --json
 ```
 
 新模板内置 `prove` 脚本。已有应用升级 SDK 后可直接用 `npx anseronui prove`。命令先跑静态检查，再对选择的文件及本地依赖生成证明。省略范围会扫描配置的页面和源码目录。整个过程不执行页面、网络请求或回调，无需设备。
+
+| 要验证的问题 | 在应用中怎么做 |
+| --- | --- |
+| 函数对指定范围内的所有输入都满足要求吗？ | 用 [`@domain` 和 `@prove`](#给业务逻辑写性质) 写出输入范围和返回条件，运行 `npm run prove` |
+| 连续操作后页面状态是否仍然合法？ | 给[页面状态](#页面状态)写 `@invariant`，运行 `npm run prove` |
+| 订阅、计时器等资源在退出时是否释放？ | 对含有[受支持资源](#检查资源是否释放)的代码单独运行 `npm run prove -- --memory --strict` |
+| 此次 TSX 转换是否保留组件结构？ | 运行 `npm run prove`，按[编译模式](#如何判断结果)查看结果 |
+| 已安装的 SDK 是否通过框架模型校验？ | 运行 `npm run prove -- --framework`，查看[模型假设与范围](#怎样判断证明覆盖范围) |
+
+### 用报告指导修复
+
+新建应用的[首页计数器](../getting-started/pages.md#首页)有一个 `increment` 函数。`@domain` 把输入限定为 0 到 1,000,000 之间的整数，包含两端。`@prove` 要求返回值比输入恰好多 1。
+
+在应用根目录运行以下命令，先检查退出码，再查看 JSON 报告。
+
+```sh
+npm run prove -- --page home --json
+```
+
+1. 在 `proofs` 中按 `name` 找到 `increment`。核对 `domain` 和 `claims` 是否仍符合需求，再看 `status`。即使 TSX 校验通过，也要单独确认业务条目存在且为 `verified`。
+2. 如果该项为 `failed`，按 `diagnostics` 中的文件、行号和错误码定位问题。可以保留注解，临时把 `return value + 1` 改成 `return value + 2`，再次运行命令。看到 `LEAN_FAILED` 后，把实现改回 `+ 1`。
+3. 在 `coverage` 中查看未覆盖的函数和模型假设。修复后重跑同一命令，再运行 `npm run verify` 检查按钮和路由。缺少 Lean 或遇到不支持的语法时，把对应项列为未验证。
 
 ### 检查资源是否释放
 
@@ -259,41 +327,3 @@ export function Quantity() {
 
 - TSX 校验依赖 TypeScript 解析、符号解析、描述符编码、模板解码和运行时 ABI。它只验证本次选择的文件。业务副作用、scriptc 后端和宿主画面仍需独立测试。
 - 框架定理要求渲染是纯计算、依赖边和变更记录完整。Promise 模型按原子任务执行，嵌套 thenable 会继续排入微任务，回调内部的重入行为仍需单独验证。它无法判定业务回调一定释放资源、宿主取消一定成功或所有异步任务最终完成。
-
-## 验证交互场景
-
-在 flows 目录创建 .flow.yaml 或 .flow.json 文件。页面名与配置一致，交互目标使用唯一 testID。
-
-```yaml
-page: home
-steps:
-  - snapshot: {}
-  - tap: {testID: increment}
-  - expect: {testID: count, text: "计数: 1（返回后保留）"}
-  - diff: {}
-```
-
-`verify` 运行所有场景。`--page` 按页面过滤。`--affected` 根据 Git 工作区和依赖图选择场景，无法判断时执行全部。
-
-模拟器自动挂载，使用 JS 参考运行时和估算文字尺寸。它会执行应用代码，请只加载可信工程。用 width、height、params 设置初值。每步只能有一个操作。
-
-| 操作 | 参数 |
-| --- | --- |
-| tap、input、scroll、nativeEvent | testID 和对应的 value、x、y、event 等字段 |
-| resize、show、hide、back、unmount | resize 传 width 和 height，其他传空对象 |
-| advanceTime、settle | 毫秒数或空对象 |
-| resolve、reject | service 使用 module.method，传 result 或 error |
-| expect | testID 配合 exists、visible、text、value、props、frame，或全局 route、eventCount |
-| snapshot、diff、trace | 空对象。diff 对比最近一次 snapshot |
-
-services 字段可以按 module.method 提供固定返回值。模拟器会挂载目标页，保留被覆盖页面的状态，并在返回时恢复。eventCount 统计模拟器发送的交互次数。系统输入法、媒体、滚动惯性和原生设备功能需在目标平台复测。
-
-在 Debug 会话中使用 `inspect sessions` 获取页面 ID，然后查看问题和最近 20 个快照之间的几何差异。
-
-```sh
-npx anseronui inspect layout --pager PAGE --issues
-npx anseronui inspect accessibility --pager PAGE --issues
-npx anseronui inspect diff --pager PAGE --before 12 --after 13
-```
-
-遮挡、文本截断和点击面积属于启发式提示。结合面板问题列表、宿主实际像素和平台辅助功能检查。

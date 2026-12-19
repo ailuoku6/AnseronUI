@@ -35,6 +35,8 @@ Web 使用 JavaScript 运行时。开发服务器会更新 TSX 页面。设备�
 
 ```text
 hello-app/
+├── AGENTS.md           # AI 编程助手的开发和调试指引
+├── flows/              # 交互测试
 ├── src/pages/          # 共享页面，先改这里
 ├── anseronui.config.json
 ├── platforms/          # iOS、Android、macOS、HarmonyOS 宿主
@@ -44,6 +46,10 @@ hello-app/
 ```
 
 首页是一个计数器，并有打开详情页的按钮。页面文件使用 `anseronui/ui`。
+
+## 校验首页
+
+在应用根目录运行 `npm run check` 检查配置、类型和 TSX。运行 `npm run verify`，在 JavaScript 参考运行时执行 `flows/home.flow.yaml`。它会点击「+1」、打开详情页、核对路由参数，再返回首页检查计数是否保留。
 
 ## 下一步
 

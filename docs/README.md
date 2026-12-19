@@ -2,8 +2,6 @@
 
 一个 AnseronUI 应用分成四部分：**页面**、**界面**、**能力**、**工程**。文档按这四部分排列。
 
-先读「学习」里的两篇。之后改哪一部分，就打开对应指南。查 API、构建命令、原理和排错时，用后面的参考。
-
 ## 学习
 
 按顺序读。
@@ -69,15 +67,17 @@
 
 Web 的构建命令在[构建与运行](reference/build.md)。
 
-## 排查
+## 测试与排查
 
 - [TS 错误堆栈](diagnostics/error-stacks.md)
 - [页面检查与交互测试](diagnostics/agent-tools.md)
+- [Lean 校验](diagnostics/agent-tools.md#用-lean-验证页面和业务函数) · [业务规则](diagnostics/agent-tools.md#给业务逻辑写性质) · [资源释放](diagnostics/agent-tools.md#检查资源是否释放)
 - [DevTools](diagnostics/devtools.md)
 - [性能验证](diagnostics/performance.md)
 
 ## 参与开发
 
 - [自动测试与 GitHub Actions](contributing/testing.md)：平台套件、覆盖范围和设备 runner。
+- [维护框架的 Lean 证明](contributing/testing.md#维护-lean-验证)
 
 修改框架、Renderer、CLI 或仓库示例时，从 [CONTRIBUTING.md](../CONTRIBUTING.md) 进入。设计记录在 [`internal/`](../internal/README.md)，不定义公开 API。
