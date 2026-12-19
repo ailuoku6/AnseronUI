@@ -26,6 +26,115 @@ npx anseronui prove --file src/pricing.ts --json
 
 新模板内置 `prove` 脚本。已有应用升级 SDK 后可直接用 `npx anseronui prove`。命令先跑静态检查，再对选择的文件及本地依赖生成证明。省略范围会扫描配置的页面和源码目录。整个过程不执行页面、网络请求或回调，无需设备。
 
+### 检查资源是否释放
+
+```sh
+npm run prove -- --memory
+npx anseronui prove --memory --strict --file src/useUpdates.ts --json
+```
+
+`--memory` 单独验证资源生命周期。普通 `prove` 继续验证 TSX 和业务性质。两种模式都能加 `--framework` 重验 SDK 模型。
+
+```ts
+import { useEffect, useServices } from 'anseronui/ui';
+
+export function useUpdates(enabled: boolean) {
+  const services = useServices();
+  useEffect(() => {
+    if (!enabled) return;
+    const stop = services.page.subscribe(() => {});
+    return stop;
+  }, [enabled]);
+}
+
+/** @resource close */
+declare function openChannel(): { close(): void };
+
+export async function send(input: Promise<void>) {
+  const channel = openChannel();
+  try {
+    await input;
+  } finally {
+    channel.close();
+  }
+}
+```
+
+- 自动识别框架定时器、订阅和 `watchPosition`。在内联 `useEffect` 或 `usePageEffect` 中返回清理函数。普通函数须在退出前释放。业务工厂返回无参释放函数时标 `@resource`，返回带释放方法的对象时标 `@resource 方法名`。这些声明是调用方依赖的契约。
+- 验证器按声明区分句柄，跟踪 `const` 别名、分支、提前返回、申请失败、显式抛错、无绑定的 `catch` 和 `finally`。直接等待 `Promise<T>` 参数会检查履行和拒绝两条路径。Lean 验证任意有限次完成生命周期后没有遗留句柄，或核实报告中指定的失败路径。
+- 查看 `proofs[].paths` 的行号与事件。反例的 `witness.index` 从 0 开始。`RESOURCE_LEAK` 表示退出仍持有，`WRONG_HANDLE` 表示取消了其他句柄，`DOUBLE_RELEASE` 和 `USE_AFTER_RELEASE` 表示释放后再次操作，`RESOURCE_ESCAPE` 表示句柄或捕获它的闭包离开作用域。即使宿主支持重复取消或页面销毁兜底，模型仍要求当前作用域恰好释放一次。
+- 反例或零份证书会使命令失败。未支持的循环、动态调用、跨回调转移或超过 128 条路径的分析会报告 `UNSUPPORTED_RESOURCE`。部分覆盖时默认告警，`--strict` 会失败。用 `coverage.resources` 查看已验证、反例和未支持数量。`complete` 仅针对识别出的资源作用域。
+- 分支采用保守近似，反例可能包含实际不可达的分支。模型信任 AST 提取、稳定的普通绑定、原子申请、不会抛错的释放和原生读取回调注册、Promise 最终结算及框架执行清理。它不检查任意第三方 API、无限等待、缓存增长、原生内存或实际 GC 回收。
+
+#### 跨回调和批量清理
+
+用 `useRef` 保存跨渲染的资源。在同一个组件的空依赖 Effect 中注册清理。异步操作恢复后，先检查组件仍然存活。
+
+```ts
+import { useEffect, useRef } from 'anseronui/ui';
+
+/** @resource */
+declare function watch(): () => void;
+
+export function useUpdatesAfter() {
+  const live = useRef(true);
+  const handles = useRef<Array<() => void>>([]);
+  useEffect(() => () => {
+    live.current = false;
+    for (const stop of handles.current) stop();
+    handles.current = [];
+  }, []);
+  return async (ready: Promise<void>) => {
+    await ready;
+    if (!live.current) return;
+    handles.current.push(watch());
+  };
+}
+```
+
+| 模型 | 支持的形式 | 重点诊断 |
+|---|---|---|
+| `ref` | 初始值为 null，直接替换前取消旧句柄，卸载时取消当前句柄 | `REF_OVERWRITE`、`MISSING_CLEANUP` |
+| `collection` | 数组 push、Set.add、Map.set。Map 写入前用 `if (map.current.has(key)) return`。清理时用 for-of 逐项释放，Map 遍历 values()，然后 clear() 或赋空数组 | `COLLECTION_RETAINED`、`MAP_OVERWRITE` |
+| 异步恢复 | 在最近一次 await 和注册之间检查 `if (!live.current) return`，卸载清理先置 false | `LATE_REGISTRATION` |
+| `recurring` | Effect 中声明局部计时器编号，首次调度与同步回调都将 setTimeout 结果写入同一变量，清理取消最新编号 | `POLL_NOT_CANCELLED` |
+| `capture` | 同文件模块变量、单例字段和容器写入的闭包，跟踪局部别名与间接捕获。支持 Effect 清理将同一单例字段置 null | `ROOT_CAPTURE` |
+
+按作用域查看 `proofs[].sites`，按模型查看 `coverage.resources.byModel`。同一个 ref 的多个注册点合并检查。集合模型假设每次注册产生独立句柄，写入和释放同步且不会重入。异步模型假设串行回调和一次挂载周期。传给未知函数的回调可能延迟执行。未覆盖所有事件调度、重挂载代际、复杂别名和所有跨模块根引用。引用图只描述当前写入所产生的路径。
+
+#### 所有权转移与缓存
+
+```ts
+/** @resource close */
+declare function openChannel(): { close(): void };
+
+/** @consumes close */
+function dispose(channel: { close(): void }) {
+  channel.close();
+}
+
+function run() {
+  const service = { channel: openChannel() };
+  dispose(service.channel);
+}
+
+/** @capacity 64 */
+const cache = new Map<string, string>();
+function remember(key: string, value: string) {
+  if (cache.size >= 64) return;
+  cache.set(key, value);
+}
+```
+
+- `@consumes` 接受一个释放函数。`@consumes close` 接受带 close 方法的对象。函数体可见时，检查它直接同步释放该参数。支持工厂返回、单个不可变字段的局部 Service 对象和直接移交。外部声明需要调用方确认契约。转移后原所有者不能再次释放。
+- `@capacity N` 适用于空的 const Map、Set 和数组。支持写入前达到上限就返回，或仅在小于上限时写入一项。数组检查 length。容量按条目数计算。无保护的插入按每次都能新增一项建模，报告 `CACHE_LIMIT` 时需核对键是否可能重复。动态别名和未知修改会阻止证明。
+
+#### 证明边界
+
+词法路径的 `Ownership.Matches` 证书核对声明槽位、别名、读取、释放和逃逸降为事件序列后的执行结果，适用于任意初始资源表。分支提取、声明解析以及其他模型的结构识别仍由 TypeScript 分析器负责。
+
+加 `--framework` 后，查看 `framework.nativeResources`。SDK 检查 Core、Web、C 传输层及 Android、iOS、macOS、HarmonyOS 的关键源码片段和顺序。Lean 证明抽象请求在完成、取消或销毁时只结算一次，并检查成功传输的缓冲区移交和释放。它依赖正常关闭和串行交付，不覆盖原生完整控制流、崩溃或第三方插件实现。
+
 ### 给业务逻辑写性质
 
 在顶层函数上写 JSDoc。下面的函数在任何合法库存和出库量下都不会返回负数，也不会增加库存。
@@ -138,7 +247,7 @@ export function Quantity() {
 
 ### 如何判断结果
 
-- `proofs` 为每个含 JSX 的文件及每个标注函数列出结果。只有 `verified` 代表通过。缺 Lean、零项证明、未支持语法、证明失败或静态检查错误都会导致非零退出。输出中的 `artifacts` 指向本次生成的 `App.lean`、描述符表、日志和报告。描述符表含源码内容，请按业务源码管理。
+- 普通模式的 `proofs` 为每个含 JSX 的文件及每个标注函数列出结果。只有 `verified` 代表通过。缺 Lean、零项证明、未支持语法、证明失败或静态检查错误都会导致非零退出。输出中的 `artifacts` 指向本次生成的 `App.lean`、描述符表、日志和报告。描述符表含源码内容，请按业务源码管理。
 - 业务证书的 `model` 区分 `function`、`async`、`reducer` 和 `page`。`theorem` 指向 `App.lean` 中的定理。`coverage.business.uncontractedDeclarations` 列出未单独声明契约的顶层具名函数声明。它不统计方法和箭头函数。
 - 每个含 JSX 的文件各有四条证书。根据 `mode` 区分默认编译 `default`、关闭优化 `plain`、启用调试 `devtools` 和调试时关闭优化 `devtools-plain`。失败时按文件名和模式查 `contexts.json`。
 - 验证器分别读取源码和 `lowerTSX` 的实际输出。它核对标签、key、属性、子节点、表达式上下文、运行时导入、调试名称、模板和动态槽位。Lean 先证明任意有限描述符树编译成栈指令后保持结果，再核对本次输出与这套编译规则一致。key 按 JSX ABI 单独传递，模板静态字段允许提前构造。

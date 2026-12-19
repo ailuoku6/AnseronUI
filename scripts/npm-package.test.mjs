@@ -38,7 +38,7 @@ test('packed SDK creates a portable app with all native templates and no private
       'docs/reference/typescript.md', 'docs/reference/components.md', 'docs/guides/ui/component-composition.md',
       'docs/guides/ui/interactions.md', 'docs/guides/navigation/timers.md', 'docs/guides/services/native-services.md', 'docs/guides/services/native-extensions.md',
       'docs/diagnostics/devtools.md', 'docs/diagnostics/performance.md', 'docs/platforms/harmonyos.md',
-      'formal/Replay.lean', 'formal/Compiler.lean', 'formal/Business.lean', 'scripts/agent/terms.mjs', 'scripts/agent/state-proof.mjs', 'formal/lean-toolchain', 'scripts/agent/prove.mjs',
+      'formal/Replay.lean', 'formal/Resources.lean', 'formal/Ownership.lean', 'scripts/agent/ownership.mjs', 'scripts/agent/native-ownership.mjs', 'scripts/agent/memory.mjs', 'formal/Compiler.lean', 'formal/Business.lean', 'scripts/agent/terms.mjs', 'scripts/agent/state-proof.mjs', 'formal/lean-toolchain', 'scripts/agent/prove.mjs',
       'scripts/anseronui.mjs', 'scripts/templates/app/gitignore', 'scripts/harmony-app.mjs', 'scripts/harmony-library.mjs',
       'packages/render-harmony/src/main/ets/HarmonyMedia.ets', 'packages/render-harmony/src/main/ets/HarmonyVideoSurface.ets',
       'packages/render-harmony/src/main/ets/HarmonyApplicationServices.ets', 'packages/render-harmony/src/main/ets/HarmonyRadioServices.ets',
@@ -154,6 +154,11 @@ test('packed SDK creates a portable app with all native templates and no private
       assert.equal(proofs.filter(p=>p.kind==='tsx'&&p.status==='verified').length,8);
       assert(proofs.some(p=>p.name==='increment'&&p.status==='verified'));
       cpSync(join(root,'scripts/testing/fixtures/business'),join(app,'business'),{recursive:true});
+      const memory = JSON.parse(run(process.execPath,[join(sdk,'scripts/anseronui.mjs'),'prove','--memory','--strict','--file','business/resources.ts','--json'],app,env));
+      assert(memory.coverage.resources.complete && memory.coverage.resources.checked === 6);
+      const owned = JSON.parse(run(process.execPath,[join(sdk,'scripts/anseronui.mjs'),'prove','--memory','--strict','--file','business/ownership.ts','--json'],app,env));
+      assert.equal(owned.coverage.resources.verified,9);
+      assert.equal(framework.nativeResources.contracts.length,11);
       const demo = JSON.parse(run(process.execPath,[join(sdk,'scripts/anseronui.mjs'),'prove','--file','business/orders.tsx','--json'],app,env));
       assert.equal(demo.proofs.filter(p=>p.kind==='property'&&p.status==='verified').length,14);
       assert(demo.proofs.some(p=>p.model==='page'&&p.events.includes('add.onClick')));

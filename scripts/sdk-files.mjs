@@ -12,7 +12,7 @@ const directories = [
 ];
 const files = [
   'formal/lean-toolchain', 'formal/contexts.json', 'scripts/testing/generate-replay.mjs',
-  ...['Business','Compiler','Replay','Expression','Protocol','Safety','Layout','Memory','Jobs','Discovery'].map(name => 'formal/'+name+'.lean'),
+  ...['Business','Compiler','Replay','Expression','Protocol','Safety','Layout','Memory','Resources','Ownership','Jobs','Discovery'].map(name => 'formal/'+name+'.lean'),
   'LICENSE', 'THIRD_PARTY_NOTICES.md',
   'docs/guides/project/app-icons.md', 'docs/guides/ui/styles.md', 'docs/guides/ui/virtual-list.md', 'docs/guides/navigation/page-lifecycle.md',
   'docs/reference/typescript.md', 'docs/reference/components.md', 'docs/guides/ui/component-composition.md', 'docs/guides/ui/interactions.md',

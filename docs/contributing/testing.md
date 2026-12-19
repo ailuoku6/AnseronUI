@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `npm test` | 类型、框架/协议/编译器、构建工具、CLI/插件/图标、DevTools、Harmony OS adapter、布局上游、npm 包、变异测试 | Node 24+、Python 3、C++ 工具链 |
 | `npm run test:ci -- consumer` | 候选包独立安装、旧项目升级、编译器安装、类型检查、流程模拟、Lean 证明、WebKit 交互 | Node 24+、npm 网络、Lean 4.33.1、WebKit、Linux 或 macOS |
-| `npm run test:ci -- formal` | AST 生成、协议和运行时定理、TSX 与业务证明、独立无设备回放 | Lean 4.33.1 和 Lake |
+| `npm run test:ci -- formal` | AST 生成、协议和运行时定理、TSX、业务和资源证明、独立无设备回放 | Lean 4.33.1 和 Lake |
 | `npm run test:ci -- layout` | 布局上游差分、Native library、WASI | C/C++、Zig、首次运行需网络 |
 | `npm run test:ci -- native` | 当前 Native Core、五类示例协议、错误堆栈、细粒度更新预算 | C/C++ 工具链 |
 | `npm run test:ci -- wasm` | 当前 Wasm Core、五类示例协议、DevTools、细粒度更新预算 | Zig |
@@ -119,6 +119,8 @@ Actions 上传 `test-*` artifacts。iOS 包含 `.xcresult`；Web 失败时包含
 | Hooks 与 Effect | 六类槽位顺序、数量、更新水位、依赖比较、清理和 setup 顺序、卸载及任意历史中的清理次数上界 | 单槽位抽象，Object.is 等价类和 setup 是否返回清理函数为输入。未证明用户回调内部逻辑及多组件重入 |
 | [VirtualList](../../formal/Layout.lean) | 前缀和单调、单行更新、Fenwick 查询、二进制提升搜索、可见行覆盖和空窗口 | 非负且能精确表示的定点值，正确的 Fenwick 区间和与足够的搜索位数。未证明位运算溢出、底层数组建树更新或浮点舍入 |
 | [JavaScript 堆与异常](../../formal/Memory.lean) | 分配、别名、原型查找、读写和删除、完整描述符重定义、NaN 和正负零比较、异常传播、finally 和定时器作用域恢复、清扫后查找保持 | 普通对象、无环原型、显式根及覆盖所有可达对象的标记。函数调用用参数建模。未覆盖 Proxy、特异对象、完整内建库和任意 JS 程序 |
+| [资源生命周期](../../formal/Resources.lean) | [分析器](../../scripts/agent/memory.mjs) 提取句柄操作。逐路径验证身份、释放和逃逸，归纳证明任意有限次完成生命周期后无残留。正反例见 `.verification/tests/formal/resources.json` | 依赖声明的资源契约和清理执行条件。堆模型另证切断根和外部入边后，内部环不可达且在精确标记下可清扫。未从 TS 推导完整堆图 |
+| [所有权](../../formal/Ownership.lean) | [业务示例](../../scripts/testing/fixtures/business/ownership.ts) 和[反例](../../scripts/testing/fixtures/business/ownership-leaks.ts) 覆盖 ref、集合、轮询、异步恢复、转移、根引用图和容量。CI 改写声明槽位与取消策略并要求 Lean 拒绝 | 词法资源片段证明投影语义保持。其他模型依赖结构提取。[原生契约](../../scripts/agent/native-ownership.mjs) 检查选定的源码片段和顺序，另验抽象模型。更新时核对各端实际操作及变异测试 |
 | [Promise 与任务](../../formal/Jobs.lean) | 首次结算、链式转发、读取 then 抛错、重复回调、微任务优先、取消、任意有限交错下结算不可逆、原子锁互斥 | Job 原子执行。嵌套 thenable 逐次排入微任务。未覆盖回调内部重入、宿主公平性、真实时间和完整事件循环。共享内存限顺序一致的 32 位读写、加法和比较交换 |
 | [脏节点与增量渲染](../../formal/Discovery.lean) | 最近 Provider、订阅表更新、任意有限依赖图的最小可达闭包、拓扑变化和增量与全量结果相等 | 渲染纯且深度有限。输入变更和依赖边已登记，队列通知所有后继并排空。未证明生产 TS 收集所有依赖、原生布局或像素结果 |
 | [业务函数与状态机](../../formal/Business.lean) | 取余符号、乘积边界、任意有限事件序列的不变量归纳。对[业务示例](../../scripts/testing/fixtures/business/orders.tsx)逐项生成证明，并验证错误版本会失败 | 信任 AST 提取、声明的输入域和不可变数据约定。循环和递归需要在展开预算内证明退出，异步输入按已结算的两种结果建模。未证明任意 TS、网络服务和宿主交互 |

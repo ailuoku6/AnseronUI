@@ -192,9 +192,25 @@ async function verify(mode) {
         const proof = invoke('prove', '--framework');
         assert(proof.ok && proof.proofs.every(p => p.status === 'verified'));
         assert.equal(proof.framework.status, 'verified');
+        assert.equal(proof.framework.nativeResources.contracts.length, 11);
         scenario.tsxProofs = proof.proofs.filter(p => p.kind === 'tsx').length;
         assert(scenario.tsxProofs > 0);
         if (!legacy) assert(proof.proofs.some(p => p.name === 'increment'));
+        step('resource ownership');
+        const resourceFile = join(app, 'ownership.ts');
+        writeFileSync(resourceFile, [
+          'import { useEffect, useTimers } from "anseronui/ui";',
+          '/** @capacity 4 */',
+          'const cache: string[] = [];',
+          'export function insert(x:string){ if (cache.length < 4) cache.push(x); }',
+          'export function useTick() { const timers = useTimers();',
+          '  useEffect(() => { const id = timers.setTimeout(() => {}, 100); return () => timers.clearTimeout(id); }, []);',
+          '}',
+        ].join('\n'));
+        const resources = invoke('prove', '--memory', '--strict', '--file', resourceFile);
+        assert(resources.ok && resources.coverage.resources.complete);
+        assert.equal(resources.coverage.resources.verified, 2);
+        scenario.resourceProofs = resources.coverage.resources.checked;
         scenario.proofs = proof.proofs.length;
         scenario.proof = 'verified';
       }

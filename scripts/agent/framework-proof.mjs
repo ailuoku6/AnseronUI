@@ -1,3 +1,4 @@
+import { nativeOwnership } from './native-ownership.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -22,6 +23,8 @@ export function frameworkProof(sdk) {
       'Safety',
       'Layout',
       'Memory',
+      'Resources',
+      'Ownership',
       'Jobs',
       'Discovery',
       'Business',
@@ -38,7 +41,9 @@ export function frameworkProof(sdk) {
     Layout:
       'monotonic measurement updatePrefix offsetCorrect searchInvariant searchCorrect visibleRows emptyWindow',
     Memory:
-      'fresh disjoint sharedBinding unwinding finallyPreserves finallyOverrides scopeRestored shadowing inherited readonly accessorReceiver aliasWrite nonconfigurable lookupAfterSweep nanComparison signedZero identity frozenData defineRejected temporalDeadZone',
+      'fresh disjoint sharedBinding unwinding finallyPreserves finallyOverrides scopeRestored shadowing inherited readonly accessorReceiver aliasWrite nonconfigurable lookupAfterSweep nanComparison signedZero identity frozenData defineRejected temporalDeadZone detachedUnreachable detachedCollected',
+    Ownership: 'preserves translation inductionRule cleanWith slot recurring collection releaseAll bounded unbounded separated fenced soleOwner transferred throughService delivered stale exactlyOnce retirement missingCancel',
+    Resources: 'compose doubleRelease afterRelease noEscape wrongHandle certify everyExit reject',
     Jobs: 'firstWins locked selfReject lateThen throwingGetter deferThen staleTicket tokenConsumed nestedThenable thenableOnce rejectionPropagation callbackThrows jobPriority cancelTimer flushGate hostFence stableSettle stableRegister stableFollow stableDeliver stableAssimilate stableResolve stableInvokeThen stableReaction stableJob stableTurn irreversible interleaving concurrentSettlement listenerOrder casResult atomicIsolation sharedSettlement lockHeld uniqueWinner',
     Discovery:
       'ownerGuards reuseGate providerGate saturation sound exactDiscovery untouched cleanStable discoveryComplete indexed structuralSeed topologyComplete drainInvariant queueComplete renderGate shadowProvider registerAll unregisterAll indexComplete notifyAll consumerDrain',
@@ -59,13 +64,21 @@ export function frameworkProof(sdk) {
         Compiler: 'Translation.',
         Business: 'Business.',
         Memory: 'JS.',
+        Resources: 'Resources.',
+        Ownership: 'Ownership.',
         Jobs: 'Jobs.',
         Discovery: 'Dirty.',
       }[module] ?? '';
     names.push(...theorems.map((n) => prefix + n));
   }
 
-  const audit = names.map((n) => '#print axioms ' + n).join('\n');
+  const contracts = nativeOwnership(load);
+  const statements = contracts.map(({claim},i) => {
+    const id = 'nativeContract' + i;
+    names.push(id);
+    return 'theorem '+id+' : '+claim;
+  });
+  const audit = [...statements,...names.map((n) => '#print axioms ' + n)].join('\n');
   // Check the installed package with lean alone, without writing .olean
   // files into the SDK or resolving Lake dependencies from the app.
   const source =
@@ -76,5 +89,5 @@ export function frameworkProof(sdk) {
     '\n' +
     audit +
     '\n';
-  return { source, names, audit };
+  return { source, names, audit, contracts };
 }

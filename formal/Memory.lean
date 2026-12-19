@@ -291,3 +291,32 @@ theorem temporalDeadZone (h : Heap) (err x : Value) (i : Nat) (unset : h.cells i
     readCell err i (assignCell h i x) = (assignCell h i x,.normal x) := by
   simp [readCell,unset,assignCell,replace]
 end JS
+
+namespace JS
+
+-- Internal references (including cycles) are unrestricted. Only incoming
+-- references from the retained heap and the explicit root set matter.
+structure Detached (h : Heap) (roots : List Nat) (owned : Nat → Prop) : Prop where
+  root : ∀ i ∈ roots, ¬ owned i
+  parent : ∀ i o p, ¬ owned i → h.objects i = some o → o.proto = some p → ¬ owned p
+  data : ∀ i o k p w e c, ¬ owned i → h.objects i = some o →
+    o.own k = some (.data (.ref p) w e c) → ¬ owned p
+  accessor : ∀ i o k a b e c f, ¬ owned i → h.objects i = some o →
+    o.own k = some (.accessor a b e c) → (a = some f ∨ b = some f) → ¬ owned f
+
+theorem detachedUnreachable {h : Heap} {roots : List Nat} {owned : Nat → Prop}
+    (cut : Detached h roots owned) {i : Nat} (live : Live h roots i) : ¬ owned i := by
+  induction live with
+  | root member => exact cut.root _ member
+  | parent _ obj proto ih => exact cut.parent _ _ _ ih obj proto
+  | data _ obj field ih => exact cut.data _ _ _ _ _ _ _ ih obj field
+  | function _ obj field ref ih => exact cut.accessor _ _ _ _ _ _ _ _ ih obj field ref
+
+theorem detachedCollected {h : Heap} {roots : List Nat} {owned : Nat → Prop}
+    (cut : Detached h roots owned) (marked : Nat → Bool)
+    (sound : ∀ i, marked i = true → Live h roots i) {i : Nat} (member : owned i) :
+    (sweep h marked).objects i = none := by
+  have unmarked : marked i ≠ true := fun m => detachedUnreachable cut (sound i m) member
+  simp [sweep, unmarked]
+
+end JS

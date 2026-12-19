@@ -113,11 +113,13 @@ try {
   parsed = parseArgs({ args, allowPositionals: true, options: {
     name: { type: 'string' }, 'application-id': { type: 'string' }, config: { type: 'string' },
     pager: { type: 'string' }, query: { type: 'string' }, q: { type: 'string' }, id: { type: 'string' }, server: { type: 'string' }, port: { type: 'string' }, host: { type: 'string' }, limit: { type: 'string' }, offset: { type: 'string' }, status: { type: 'string' }, level: { type: 'string' }, tag: { type: 'string' }, target: { type: 'string' }, key: { type: 'string' }, value: { type: 'string' },
-    framework: {type:'boolean'}, json: {type:'boolean'}, page:{type:'string'}, file:{type:'string'}, 'config-only':{type:'boolean'},
+    memory: {type:'boolean'}, strict: {type:'boolean'}, framework: {type:'boolean'}, json: {type:'boolean'}, page:{type:'string'}, file:{type:'string'}, 'config-only':{type:'boolean'},
     issues:{type:'boolean'}, before:{type:'string'}, after:{type:'string'}, affected:{type:'boolean'},
     device: { type: 'string' }, avd: { type: 'string' },
     package: { type: 'string' }, 'local-framework': { type: 'boolean' }, force: { type: 'boolean' }, 'no-build': { type: 'boolean' }, 'dry-run': { type: 'boolean' }, release: { type: 'boolean' }, signed: { type: 'boolean' },
   } });
+  if (parsed.values.memory && command!=='prove') throw Object.assign(Error('--memory requires prove'),{usage:true});
+  if (parsed.values.strict && !parsed.values.memory) throw Object.assign(Error('--strict requires prove --memory'),{usage:true});
   if (parsed.values.framework && command!=='prove') throw Object.assign(Error('--framework requires prove'),{usage:true});
   if (command === "version") console.log(json(join(frameworkRoot, "package.json")).version);
   else if (command === 'inspect') console.log(JSON.stringify(await (await import('./devtools-cli.mjs')).devtoolsCLI(parsed.positionals[0], parsed.values), null, 2));
@@ -169,7 +171,7 @@ try {
     console.log(`AnseronUI CLI
 
   create <directory> [--name AppName] [--application-id com.example.app] [--package specifier] [--local-framework] [--force]
-  setup | typecheck [--config path]\n  check [--config-only | --page name | --file path] [--target platform] [--config path] [--json]\n  prove [--framework] [--page name | --file path] [--config path] [--json]\n  describe [name] [--target platform] [--json]\n  simulate <flow.yaml|flow.json> | simulate --page name [--json]\n  verify [--page name | --affected] [--json]
+  setup | typecheck [--config path]\n  check [--config-only | --page name | --file path] [--target platform] [--config path] [--json]\n  prove [--framework] [--memory [--strict]] [--page name | --file path] [--config path] [--json]\n  describe [name] [--target platform] [--json]\n  simulate <flow.yaml|flow.json> | simulate --page name [--json]\n  verify [--page name | --affected] [--json]
   build <ios|ios-device|android|web|macos|harmony> [--release|--signed] [--config path]
   run ios [--device UUID-or-name] [--no-build] [--dry-run] [--config path]
   run android [--device serial | --avd name] [--no-build] [--dry-run] [--config path]

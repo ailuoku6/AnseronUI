@@ -19,7 +19,7 @@ if (process.argv[2] !== 'replay') {
   const { names, audit } = frameworkProof(process.cwd());
   const log = lake(
     ['env', 'lean', '-DwarningAsError=true', '--stdin'],
-    'import Safety\nimport Layout\nimport Compiler\nimport Jobs\nimport Discovery\nimport Business\n' +
+    'import Safety\nimport Layout\nimport Compiler\nimport Jobs\nimport Discovery\nimport Business\nimport Resources\nimport Ownership\n' +
       audit +
       '\n',
   );
@@ -118,6 +118,59 @@ if (process.argv[2] !== 'replay') {
   console.log(
     names.length + ' audited theorems and ' + reports.flatMap((r) => r.proofs).length + ' app certificates.',
   );
+  const resourceProof = (file, expected, strict = true) => {
+    const r = spawnSync(process.execPath, [
+      'scripts/anseronui.mjs', 'prove', '--memory', ...strict ? ['--strict'] : [], '--file', file, '--json',
+    ], { encoding: 'utf8', env });
+    assert.equal(r.status, expected, r.stdout + r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const good = resourceProof('scripts/testing/fixtures/business/resources.ts', 0);
+  assert(good.coverage.resources.complete && good.coverage.resources.checked === 6);
+  assert(good.proofs.every(p => p.status === 'verified'));
+  assert(good.proofs.some(p => p.paths.some(x => x.via.some(v => v.reason === 'rejected'))));
+  const leaks = resourceProof('scripts/testing/fixtures/business/leaks.ts', 1);
+  assert.equal(leaks.coverage.resources.counterexamples, 8);
+  assert.equal(leaks.coverage.resources.unsupported, 1);
+  assert.deepEqual(leaks.proofs.map(p => p.witness?.code), [
+    'RESOURCE_LEAK', 'WRONG_HANDLE', 'RESOURCE_ESCAPE', 'DOUBLE_RELEASE', 'USE_AFTER_RELEASE',
+    'RESOURCE_LEAK', 'RESOURCE_LEAK', 'RESOURCE_LEAK', undefined,
+  ]);
+  assert(leaks.diagnostics.some(d => d.message.includes('acquisition threw')));
+  assert(leaks.diagnostics.some(d => d.message.includes('rejected')));
+  const extended = resourceProof('scripts/testing/fixtures/business/ownership.ts', 0);
+  const risks = resourceProof('scripts/testing/fixtures/business/ownership-leaks.ts', 1);
+  assert(extended.coverage.resources.complete && extended.coverage.resources.verified === 9);
+  assert.equal(risks.coverage.resources.counterexamples, 8);
+  assert.deepEqual(risks.proofs.map(p=>p.witness?.code).sort(), [
+    'CACHE_LIMIT', 'COLLECTION_RETAINED', 'DOUBLE_RELEASE', 'LATE_REGISTRATION', 'MAP_OVERWRITE',
+    'POLL_NOT_CANCELLED', 'REF_OVERWRITE', 'ROOT_CAPTURE',
+  ]);
+  assert.equal(reports[1].framework.nativeResources.contracts.length, 11);
+  // Change the alias target only in the source program. The emitted event trace
+  // would be safe on its own, but cannot be a translation of this edited program.
+  assert(extended.proofs.some(p=>p.model==='capture'&&p.after.length<p.edges.length));
+  assert(extended.proofs.some(p=>p.fenced));
+  assert(extended.proofs.some(p=>p.model==='transfer'&&p.paths.some(path=>path.events.some(e=>e.service))));
+  const source = readFileSync(extended.artifacts + '/App.lean', 'utf8');
+  const changed = source.replace(/\.dispose \d+/, '.dispose 0');
+  assert.notEqual(changed, source);
+  assert.throws(() => lake(['env','lean','--stdin'], changed), /error:/);
+  assert.throws(() => lake(['env','lean','--stdin'], 'import Ownership\nexample : ∀ first tail, Ownership.deliveredCount ⟨true,false,true⟩ true (first :: tail) = 1 := Ownership.retirement _ (by decide)\n'), /error:/);
+  const partialFile = dir + '/Partial.ts';
+  writeFileSync(partialFile, [
+    '/** @resource */',
+    'declare function watch(): () => void;',
+    'function ok() { const stop = watch(); stop(); }',
+    'function loop(b: boolean) { while (b) { const stop = watch(); stop(); } }',
+  ].join('\n'));
+  const partial = resourceProof(partialFile, 0, false);
+  assert.equal(partial.coverage.resources.complete, false);
+  assert(partial.diagnostics.some(d => d.code === 'UNSUPPORTED_RESOURCE' && d.severity === 'warning'));
+  const strict = resourceProof(partialFile, 1);
+  assert(strict.diagnostics.some(d => d.code === 'UNSUPPORTED_RESOURCE' && d.severity === 'error'));
+  writeFileSync(dir + '/resources.json', JSON.stringify({good, leaks, extended, risks, partial, strict}, null, 2));
+  console.log('Lean checked resource lifetimes, failing paths and partial coverage.');
   // Change one executable path or contract per function. Check that the
   // exact same source files typecheck, then fail their own Lean obligations.
   const brokenFile = dir + '/Orders.tsx';

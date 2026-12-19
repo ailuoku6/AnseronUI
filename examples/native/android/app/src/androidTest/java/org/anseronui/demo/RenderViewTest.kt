@@ -24,6 +24,14 @@ import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(AndroidJUnit4::class)
 class RenderViewTest {
+    @Test fun onlyEmulatorSystemUiAnrAllowsWait() {
+        val focus = "mCurrentFocus=Window{973e68d u0 Application Not Responding: com.android.systemui}"
+        assertTrue(TestWindow.isSystemUiAnr("ranchu", focus))
+        assertFalse(TestWindow.isSystemUiAnr("ranchu", focus.replace("com.android.systemui", "org.anseronui.demo")))
+        assertFalse(TestWindow.isSystemUiAnr("ranchu", focus.replace("Application Not Responding", "Application Error")))
+        assertFalse(TestWindow.isSystemUiAnr("physical", focus))
+    }
+
     @Test fun fieldPatchPreservesNativeInputAndRestoresDefaults() = ui {
         val renderer = AndroidRenderer(FrameLayout(instrumentation.targetContext))
         renderer.applyJson("""{"type":"Commit","revision":1,"commands":[
@@ -929,6 +937,7 @@ class RenderViewTest {
             waitFor("latest viewport filled after scroll burst", 2000) { scroll.scrollY >= requested - scroll.height && coversViewport() }
             // Real touch movement followed by a held finger stops the fling at the
             // native position; verify every pixel of the viewport receives rows.
+            TestWindow.awaitFocus(activity)
             val point = IntArray(2); var x = 0f; var fromY = 0f; var toY = 0f
             ui { scroll.getLocationOnScreen(point); x = point[0] + scroll.width * 0.85f; fromY = point[1] + scroll.height * 0.8f; toY = point[1] + scroll.height * 0.2f }
             var down = SystemClock.uptimeMillis()
@@ -1070,6 +1079,7 @@ class RenderViewTest {
             view.onDiagnostic = { code, message -> errors.add("$code: $message") }
         }
         try {
+            TestWindow.awaitFocus(activity)
             val deadline = SystemClock.uptimeMillis() + 10000
             var mounted = false
             while (!mounted && SystemClock.uptimeMillis() < deadline) {

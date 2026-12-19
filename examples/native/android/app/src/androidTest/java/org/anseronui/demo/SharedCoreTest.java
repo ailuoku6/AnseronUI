@@ -45,6 +45,7 @@ public final class SharedCoreTest {
                 button.requestRectangleOnScreen(new android.graphics.Rect(0, 0, button.getWidth(), button.getHeight()), true);
             });
             Thread.sleep(500);
+            TestWindow.awaitFocus(activity);
             android.graphics.Rect button=visibleButtonBounds("component-increment");
             saveButtonScreenshot("shared-buttons-android-before.png");
             instrumentation.waitForIdleSync();
@@ -192,6 +193,7 @@ public final class SharedCoreTest {
             }
             Thread.sleep(300);
             float density = activity.getResources().getDisplayMetrics().density;
+            TestWindow.awaitFocus(activity);
             android.graphics.Rect before = bounds("floating-ball");
             final int[] initialScroll = {0};
             instrumentation.runOnMainSync(() -> initialScroll[0] = ((android.widget.ScrollView)findTag(activity.getWindow().getDecorView(), "component-scroll")).getScrollY());
@@ -225,6 +227,7 @@ public final class SharedCoreTest {
         } finally { instrumentation.runOnMainSync(() -> activity.finish()); }
     }
     private void assertVideoPixels() throws Exception {
+        TestWindow.awaitFocus(activity);
         final android.graphics.Rect bounds = new android.graphics.Rect();
         instrumentation.runOnMainSync(() -> {
             View video = findTag(activity.getWindow().getDecorView(), "component-video");

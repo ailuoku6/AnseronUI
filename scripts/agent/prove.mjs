@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { delimiter, join, relative } from 'node:path';
 import { lowerTSX } from '../../packages/ui-compiler/src/index.ts';
+import { memoryOwners } from './memory.mjs';
 import { properties } from './properties.mjs';
 import { translation } from './translation.mjs';
 
@@ -27,7 +28,7 @@ export function certificate({ src, out }) {
     ').reverse := by\n  apply certified\n  rfl'
   );
 }
-export function prove(base, program, files, sdk, app, framework = false) {
+export function prove(base, program, files, sdk, app, framework = false, memory = false, strict = false) {
   const formal = join(sdk, 'formal');
   const toolchain = readFileSync(join(formal, 'lean-toolchain'), 'utf8').trim();
   const result = {
@@ -75,14 +76,42 @@ export function prove(base, program, files, sdk, app, framework = false) {
         : {}),
     },
   };
+  if (memory) {
+    result.scope = 'Resource ownership at function exit or Effect cleanup. Other proof modes run separately.';
+    delete result.coverage.business;
+    delete result.coverage.compiler;
+    result.coverage.resources = {
+      strict,
+      model:
+        'Lexical handles, refs, collections, polling, ownership transfers, bounded caches and module root captures',
+      trusted:
+        'Typed AST extraction, stable plain bindings, settled Promise inputs, nonthrowing native get().then registration, atomic acquisition or failure, nonthrowing releases, eventual Effect cleanup declared factory and consumer contracts, standard containers, serialized callbacks and non-reentrant slot replacement',
+      arbitraryTypeScript: false,
+      heapOrNativeLeaks: false,
+      limitations:
+        'Only recognized calls. Conservative branches can include infeasible paths. Only lexical traces have a translation certificate. Other models trust structural extraction. No heap sizes or pending Promise lifetimes.',
+      unsupported: 0,
+      checked: 0,
+      verified: 0,
+      counterexamples: 0,
+      complete: false,
+    };
+  }
   const error = (file, line, message, code) => {
     result.ok = false;
     result.diagnostics.push({ stage: 'lean', severity: 'error', file, line, column: 1, message, code });
   };
   const body = [
-    readFileSync(join(formal, 'Compiler.lean'), 'utf8'),
-    readFileSync(join(formal, 'Business.lean'), 'utf8').replace(/^import Std\n/, ''),
-    'open Translation',
+    ...(memory
+      ? [
+          readFileSync(join(formal, 'Resources.lean'), 'utf8'),
+          readFileSync(join(formal, 'Ownership.lean'), 'utf8').replace(/^import Resources\n/, ''),
+        ]
+      : [
+          readFileSync(join(formal, 'Compiler.lean'), 'utf8'),
+          readFileSync(join(formal, 'Business.lean'), 'utf8').replace(/^import Std\n/, ''),
+          'open Translation',
+        ]),
     'set_option maxRecDepth 4096',
     'set_option maxHeartbeats 4000000',
   ];
@@ -101,6 +130,26 @@ export function prove(base, program, files, sdk, app, framework = false) {
   }
   for (const f of files) {
     const file = relative(app, f.fileName);
+    if (memory) {
+      for (const { statement, ...info } of memoryOwners(f, program.getTypeChecker(), sdk)) {
+        const meta = { kind: 'resource', file, ...info };
+        if (!statement) {
+          result.coverage.resources.unsupported++;
+          result.proofs.push({ ...meta, status: 'unsupported' });
+          result.diagnostics.push({
+            stage: 'lean',
+            severity: strict ? 'error' : 'warning',
+            file,
+            line: info.at ?? info.line,
+            column: 1,
+            message: info.reason,
+            code: 'UNSUPPORTED_RESOURCE',
+          });
+          if (strict) result.ok = false;
+        } else add({ ...meta, status: 'pending' }, statement);
+      }
+      continue;
+    }
     const unsupported = (kind, line, message, mode, name) => {
       result.proofs.push({ kind, file, mode, name, line, reason: message, status: 'unsupported' });
       error(file, line, message, 'UNSUPPORTED_PROOF');
@@ -158,7 +207,13 @@ export function prove(base, program, files, sdk, app, framework = false) {
       }
   }
   if (!locations.length) {
-    if (result.ok) error('', 1, 'No JSX or @prove contracts found', 'EMPTY_PROOF');
+    if (result.ok)
+      error(
+        '',
+        1,
+        memory ? 'No modeled resource owner found' : 'No JSX or @prove contracts found',
+        'EMPTY_PROOF',
+      );
     return result;
   }
   const root = join(app, '.verification', 'proofs');
@@ -192,7 +247,7 @@ export function prove(base, program, files, sdk, app, framework = false) {
   } else {
     if (framework) {
       try {
-        const { source, names } = frameworkProof(sdk);
+        const { source, names, contracts } = frameworkProof(sdk);
         writeFileSync(join(dir, 'Framework.lean'), source);
         const check = lean(['-DwarningAsError=true', join(dir, 'Framework.lean')]);
         const output = [check.stdout, check.stderr, check.error?.message].filter(Boolean).join('\n');
@@ -202,7 +257,14 @@ export function prove(base, program, files, sdk, app, framework = false) {
         result.framework = {
           status: 'verified',
           theorems: names.length,
-          scope: 'SDK rules, protocol models, ordinary objects, job queues and dependency closure',
+          nativeResources: {
+            contracts,
+            scope: 'SDK source anchors and abstract successful transfer, cancellation and teardown contracts',
+            trusted: 'Serial delivery, unique tokens, nonthrowing cleanup, successful transport and shutdown',
+            nativeControlFlowProved: false,
+          },
+          scope:
+            'SDK rules, protocol models, ordinary objects, resource ownership, job queues and dependency closure',
         };
       } catch (e) {
         result.framework.status = 'failed';
@@ -217,6 +279,21 @@ export function prove(base, program, files, sdk, app, framework = false) {
       const problem = messages.find((m) => +m[1] >= line && +m[1] < (locations[i + 1]?.line ?? Infinity));
       const valid = dependenciesAllowed(log, id);
       meta.status = problem || !valid ? 'failed' : 'verified';
+      if (meta.kind === 'resource' && meta.status === 'verified' && meta.witness) {
+        meta.status = 'counterexample';
+        const { code, id, index, line: at } = meta.witness;
+        const resource = meta.resources?.find((r) => r.id === id);
+        const where = resource
+          ? resource.api + ' #' + id + ' acquired at line ' + resource.line
+          : (meta.witness.detail ?? 'unowned handle');
+        const via = (meta.paths?.[index]?.via ?? []).map((v) => v.reason + ' at line ' + v.line);
+        error(
+          meta.file,
+          at,
+          [code, where, ...(meta.paths ? ['path ' + (index + 1)] : []), ...via].join(', '),
+          code,
+        );
+      }
       if (meta.status === 'failed')
         error(meta.file, meta.line, problem?.[2] || 'Missing or invalid proof. See lean.log', 'LEAN_FAILED');
     }
@@ -226,6 +303,18 @@ export function prove(base, program, files, sdk, app, framework = false) {
       for (const { meta } of locations)
         if (meta.status === 'verified' && !messages.length) meta.status = 'unavailable';
     }
+  }
+  if (memory) {
+    const coverage = result.coverage.resources;
+    coverage.counterexamples = result.proofs.filter((p) => p.status === 'counterexample').length;
+    coverage.verified = result.proofs.filter((p) => p.status === 'verified').length;
+    coverage.checked = coverage.verified + coverage.counterexamples;
+    coverage.byModel = {};
+    for (const proof of result.proofs) {
+      const totals = (coverage.byModel[proof.model ?? 'unsupported'] ??= {});
+      totals[proof.status] = (totals[proof.status] ?? 0) + 1;
+    }
+    coverage.complete = result.ok && coverage.unsupported === 0 && coverage.checked === result.proofs.length;
   }
   writeFileSync(join(dir, 'report.json'), JSON.stringify(result, null, 2));
   return result;
