@@ -1,4 +1,5 @@
-import ts from 'typescript';
+import * as factory from 'typescript/unstable/ast/factory';
+import * as ts from 'typescript/unstable/ast';
 import { requireProof as need } from './terms.mjs';
 
 // Every invocation of an updater is a separate transition. Quantifying over
@@ -48,7 +49,7 @@ export function pageUpdates(fn) {
   const initial = call.arguments[0];
   const type =
     call.typeArguments?.[0] ??
-    ts.factory.createKeywordTypeNode(
+    factory.createKeywordTypeNode(
       [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(initial.kind)
         ? ts.SyntaxKind.BooleanKeyword
         : ts.SyntaxKind.NumberKeyword,
@@ -57,7 +58,7 @@ export function pageUpdates(fn) {
   let captured = false;
   function detect(n) {
     if (ts.isIdentifier(n) && n.text === name) captured = true;
-    ts.forEachChild(n, detect);
+    n.forEachChild(detect);
   }
   function walk(n) {
     if (ts.isJsxSpreadAttribute(n)) need(false, 'spread page props');
@@ -120,7 +121,7 @@ export function pageUpdates(fn) {
         label: (id && ts.isStringLiteral(id) ? id.text : handlers.length) + '.' + attr.name.getText(),
       });
     }
-    ts.forEachChild(n, walk);
+    n.forEachChild(walk);
   }
   walk(render.expression);
   need(handlers.length, 'no setter events found');

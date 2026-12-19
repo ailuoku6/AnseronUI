@@ -8,7 +8,7 @@
  * ships.
  *
  * HISTORY. This began as a deliberately MECHANICAL PORT of the
- * typescript@5.9.3 checkPreflight (the adapter's design: swap the ts
+ * original checkPreflight (the adapter's design: swap the ts
  * import, keep every spelling), shipped alongside it for phases 2-3 with
  * the order-parity suite holding both lanes to identical diagnostics and
  * module order over the whole corpus. The phase-4 flip deleted the 5.9.3

@@ -10,7 +10,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, relative } from "node:path";
-import ts5 from "typescript";
+import typescript from "typescript/package.json" with { type: "json" };
+import { emitSource } from "../../packages/compiler/src/frontend/ts7/emit.js";
+import { API } from "typescript/unstable/sync";
 
 /** `// @tsc-jsx` in a directory program's main.ts head: Node cannot run
  * .tsx or .jsx modules, so the oracle runs TypeScript's own emit of the
@@ -28,28 +30,25 @@ export function wantsTscJsx(head: readonly string[]): boolean {
 export function tscJsxOracleEntry(file: string, cacheDir: string): string {
   const root = dirname(file);
   const files = listFiles(root);
-  const hash = createHash("sha256").update(ts5.version);
+  const hash = createHash("sha256").update(typescript.version);
   for (const path of files)
     hash.update("\0").update(relative(root, path)).update("\0").update(readFileSync(path));
   const dir = join(cacheDir, `jsx-oracle-${hash.digest("hex").slice(0, 16)}`);
   const entry = join(dir, "main.js");
   if (existsSync(entry)) return entry;
   const configPath = join(root, "tsconfig.json");
-  const config = existsSync(configPath)
-    ? ts5.parseJsonConfigFileContent(
-        ts5.readConfigFile(configPath, ts5.sys.readFile).config ?? {},
-        ts5.sys,
-        root,
-      ).options
-    : {};
-  const compilerOptions: ts5.CompilerOptions = {
-    target: ts5.ScriptTarget.ES2022,
-    module: ts5.ModuleKind.ESNext,
-    jsx: config.jsx,
+  const api = new API();
+  const config = (() => {
+    try { return existsSync(configPath) ? api.parseConfigFile(configPath).options : {}; }
+    finally { api.close(); }
+  })();
+  const compilerOptions = {
+    target: "es2022",
+    module: "esnext",
+    jsx: [undefined, "preserve", "react", "react-native", "react-jsx", "react-jsxdev"][Number(config.jsx)] ?? config.jsx,
     jsxFactory: config.jsxFactory,
     jsxFragmentFactory: config.jsxFragmentFactory,
     jsxImportSource: config.jsxImportSource,
-    reactNamespace: config.reactNamespace,
   };
   // Atomic publish: build beside the final directory, then rename it into
   // place; a concurrent suite that wins the rename leaves the same content.
@@ -59,10 +58,7 @@ export function tscJsxOracleEntry(file: string, cacheDir: string): string {
     const target = join(staging, relative(root, path));
     mkdirSync(dirname(target), { recursive: true });
     if (/\.(?:[cm]?ts|tsx|jsx?|[cm]js)$/.test(path) && !/\.d\.[cm]?ts$/.test(path)) {
-      const output = ts5.transpileModule(readFileSync(path, "utf8"), {
-        compilerOptions,
-        fileName: path,
-      }).outputText;
+      const output = emitSource(readFileSync(path, "utf8"), /[jt]sx$/.test(path) ? "tsx" : "ts", compilerOptions);
       writeFileSync(
         target
           .replace(/\.(?:ts|tsx|jsx)$/, ".js")

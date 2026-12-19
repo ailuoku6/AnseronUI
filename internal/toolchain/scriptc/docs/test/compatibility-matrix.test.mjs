@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import ts from "typescript";
+import { emitSource } from "../../packages/compiler/src/frontend/ts7/emit.ts";
 import {
   buildTree,
   expandableIds,
@@ -81,9 +81,7 @@ test("status counts cover API rows below the chapters", () => {
 async function loadMatrix() {
   const docs = new URL("../", import.meta.url);
   const source = await readFile(new URL("src/components/node-compatibility-matrix.tsx", docs), "utf8");
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-  });
+  const outputText = emitSource(source, "tsx", { jsx: "react-jsx", module: "esnext", target: "es2022" });
   const lib = pathToFileURL(fileURLToPath(new URL("src/lib/compatibility-tree.ts", docs))).href;
   const dir = new URL("node_modules/.cache/compatibility-matrix-test/", docs);
   await mkdir(dir, { recursive: true });

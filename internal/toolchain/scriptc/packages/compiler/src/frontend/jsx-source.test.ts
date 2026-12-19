@@ -1,4 +1,4 @@
-import ts5 from "typescript5";
+import { emitSource } from "./ts7/emit.js";
 import { afterAll, describe, expect, it } from "vitest";
 import { jsxEmitPlan, decodeEntities, jsxPragmas, jsxTextValue, lowerJsx } from "./jsx-source.js";
 import { closeSourceParser, parseSourceFile } from "./ts7/source-parser-node.js";
@@ -25,15 +25,12 @@ function evaluate(code: string): unknown {
 
 /** TypeScript's own classic-runtime emit of the snippet. */
 function typescriptEmit(source: string, factory?: string): string {
-  return ts5.transpileModule(source, {
-    fileName: "case.tsx",
-    compilerOptions: {
-      target: ts5.ScriptTarget.ES2022,
-      module: ts5.ModuleKind.ESNext,
-      jsx: ts5.JsxEmit.React,
+  return emitSource(source, "tsx", {
+      target: "es2022",
+      module: "esnext",
+      jsx: "react",
       ...(factory === undefined ? {} : { jsxFactory: factory, jsxFragmentFactory: "Fragment" }),
-    },
-  }).outputText;
+  });
 }
 
 function rewrite(source: string, factory?: string): string {
@@ -162,14 +159,11 @@ function named(value: unknown): unknown {
 }
 
 function typescriptAutomatic(source: string, development: boolean): string {
-  return ts5.transpileModule(source, {
-    fileName: "/case.tsx",
-    compilerOptions: {
-      target: ts5.ScriptTarget.ES2022,
-      module: ts5.ModuleKind.ESNext,
-      jsx: development ? ts5.JsxEmit.ReactJSXDev : ts5.JsxEmit.ReactJSX,
-    },
-  }).outputText;
+  return emitSource(source, "tsx", {
+      target: "es2022",
+      module: "esnext",
+      jsx: development ? "react-jsxdev" : "react-jsx",
+  }).replace(/"[^"\\]*(?:\\.[^"\\]*)*[\\/]input\.tsx"/g, '"/case.tsx"');
 }
 
 function rewriteAutomatic(source: string, development: boolean): string {

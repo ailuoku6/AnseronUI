@@ -6,7 +6,7 @@
  *
  * Not present, per the survey's MISSING list and the two-world design:
  * ts.Types (a comment-text census artifact, not an API), the parser and
- * transpile surface kept in TypeScript 5 islands, and the resolution/config
+ * emit helpers provided by the TS7 SDK and CLI, and the resolution/config
  * helpers replaced by scriptc and the TypeScript 7 host. */
 
 import type * as ts from "./adapter.js";

@@ -2,13 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import ts from 'typescript';
+import * as ts from 'typescript/unstable/ast';
+import { parseSource } from './agent/syntax.mjs';
 import { browserSuites, wasmBrowserSuites, suites } from './testing/suites.mjs';
 
 const root = resolve('.');
 const read = path => readFileSync(resolve(root, path), 'utf8');
-const parse = path => ts.createSourceFile(path, read(path), ts.ScriptTarget.Latest, true);
-const walk = (node, callback) => { callback(node); ts.forEachChild(node, child => walk(child, callback)); };
+const parse = path => parseSource(path, read(path)).file;
+const walk = (node, callback) => { callback(node); node.forEachChild(child => walk(child, callback)); };
 const files = dir => readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? files(`${dir}/${entry.name}`) : [`${dir}/${entry.name}`]);
 const testFiles = ['ui', 'core', 'ui-compiler'].flatMap(name => files(`packages/${name}/test`)).filter(path => /\.test\.tsx?$/.test(path));
 
@@ -16,8 +17,8 @@ function interfaceMethods(source, interfaceName) {
   const interfaces = new Map(source.statements.filter(ts.isInterfaceDeclaration).map(node => [node.name.text, node]));
   const visit = (members, prefix = '') => members.flatMap(member => {
     const name = member.name?.getText(source);
-    if (ts.isMethodSignature(member)) return [prefix + name];
-    if (!ts.isPropertySignature(member)) return [];
+    if (ts.isMethodSignatureDeclaration(member)) return [prefix + name];
+    if (!ts.isPropertySignatureDeclaration(member)) return [];
     if (member.type && ts.isTypeLiteralNode(member.type)) return visit(member.type.members, prefix + name + '.');
     if (member.type && ts.isTypeReferenceNode(member.type)) {
       const nested = interfaces.get(member.type.typeName.getText(source));

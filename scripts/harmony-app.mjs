@@ -6,15 +6,9 @@ import { generateNativePlugins } from './native-plugins.mjs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 export function readHarmonyJSON5(path) {
-  const ts = require('typescript');
   const source = readFileSync(path, 'utf8');
-  const parsed = ts.parseJsonText(path, source);
-  // DevEco JSON5 allows comments, trailing commas, single quotes and bare keys.
-  // Parse data only; never execute build profiles as JavaScript.
-  const errors = parsed.parseDiagnostics.filter(error => error.code !== 1327);
-  const result = ts.parseConfigFileTextToJson(path, source);
-  if (errors.length || (result.error && result.error.code !== 1327)) throw new Error(`Invalid Harmony JSON5: ${path}`);
-  return result.config;
+  try { return require('json5').parse(source); }
+  catch (cause) { throw new Error('Invalid Harmony JSON5: ' + path, { cause }); }
 }
 export function harmonyTools() {
   const studio = process.env.DEVECO_STUDIO_HOME ?? '/Applications/DevEco-Studio.app/Contents';

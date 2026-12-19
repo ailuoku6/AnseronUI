@@ -1,3 +1,4 @@
+import { createCompileProgram } from '../../packages/ui-compiler/src/program.ts';
 import { SimulationHost } from '../../packages/core/src/simulation-host.ts';
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
@@ -6,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import { parse } from 'yaml';
 import { setTimeout as schedule, clearTimeout as cancel } from '../../packages/ui/src/timers.ts';
-import ts from 'typescript';
+import * as ts from 'typescript/unstable/ast';
 
 function read(path) {
   const source = readFileSync(path, 'utf8');
@@ -34,10 +35,7 @@ function affected(app, pages, flows) {
     reverse = new Map();
   const known = new Set(pages.map((p) => p.name));
   for (const page of pages) {
-    const program = ts.createProgram([page.path], {
-      jsx: ts.JsxEmit.Preserve,
-      moduleResolution: ts.ModuleResolutionKind.Bundler,
-    });
+    const program = createCompileProgram([page.path], { module: 'esnext', moduleResolution: 'bundler' });
     let dynamic = false;
     function visit(node) {
       if (
@@ -51,10 +49,11 @@ function affected(app, pages, flows) {
           reverse.get(target.text).add(page.name);
         } else if (/router/i.test(node.expression.expression.getText())) dynamic = true;
       }
-      ts.forEachChild(node, visit);
+      node.forEachChild(visit);
     }
-    program.getTypeChecker();
-    for (const file of program.getSourceFiles()) {
+    let sources;
+    try { sources = program.getSourceFiles(); } finally { program.dispose(); }
+    for (const file of sources) {
       if (file.isDeclarationFile || file.fileName.includes('/node_modules/')) continue;
       covered.add(file.fileName);
       if (changed.has(file.fileName)) impacted.add(page.name);

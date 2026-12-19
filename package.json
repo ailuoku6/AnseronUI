@@ -29,9 +29,9 @@
     "test:layout:wasm": "node scripts/verify-layout.mjs --wasm",
     "test:layout:upstream": "vitest run --config scripts/flexily.vitest.config.ts",
     "bench:layout": "vitest bench --run --config scripts/flexily.bench.config.ts",
-    "typecheck:layout": "tsc --noEmit -p packages/layout/tsconfig.json",
+    "typecheck:layout": "node node_modules/typescript/bin/tsc --noEmit -p packages/layout/tsconfig.json",
     "pretypecheck:framework": "npm run lower:counter",
-    "typecheck:framework": "tsc --noEmit -p tsconfig.framework.json",
+    "typecheck:framework": "node node_modules/typescript/bin/tsc --noEmit -p tsconfig.framework.json",
     "test:framework": "vitest run --config scripts/framework.vitest.config.ts",
     "test:build": "node --test scripts/core-inputs.test.mjs scripts/lower-timers.test.mjs scripts/compiler-sdk.test.mjs scripts/testing/*.test.mjs scripts/feature-coverage.test.mjs",
     "test:tooling": "node --test scripts/anseronui.test.mjs scripts/native-plugins.test.mjs scripts/app-icons.test.mjs scripts/harmony-app.test.mjs",
@@ -87,7 +87,7 @@
     "test:harmony:device": "node scripts/test-harmony.mjs",
     "test:harmony:demo": "node scripts/test-harmony-demo.mjs",
     "test:harmony:virtual-list": "node scripts/test-harmony-virtual-list.mjs",
-    "build:devtools": "tsc -p packages/devtools/ui/tsconfig.json && vite build --config packages/devtools/ui/vite.config.ts",
+    "build:devtools": "node node_modules/typescript/bin/tsc -p packages/devtools/ui/tsconfig.json && vite build --config packages/devtools/ui/vite.config.ts",
     "dev:devtools": "npm run build:devtools && vite --config packages/devtools/test/fixture/vite.config.ts",
     "test:devtools": "node --import tsx --test packages/devtools/test/*.test.ts",
     "test:devtools:wasm": "node --import tsx packages/devtools/test/wasm-runtime.mjs",
@@ -110,7 +110,7 @@
     "@scriptc/runtime-darwin-arm64": "0.4.8",
     "@scriptc/runtime-wasm32-wasi": "0.4.8"
   },
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Create and build AnseronUI apps for iOS, Android, macOS, HarmonyOS and Web from shared TSX pages",
   "license": "MIT",
   "repository": {
@@ -138,11 +138,12 @@
   },
   "dependencies": {
     "@types/node": "24.10.0",
+    "json5": "2.2.3",
     "pngjs": "7.0.0",
     "pnpm": "11.21.0",
     "scriptc": "0.4.8",
     "tsx": "4.22.4",
-    "typescript": "5.9.3",
+    "typescript": "7.0.2",
     "vite": "8.3.6",
     "yaml": "2.8.3"
   },

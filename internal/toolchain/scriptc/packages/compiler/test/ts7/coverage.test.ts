@@ -1,7 +1,7 @@
 /* Census VALUE coverage: every runtime name the census uses must exist on
  * the adapter with the right typeof — enums as objects with the symbolic
  * keys the frontend reads, helpers and guards as functions. The deferred
- * list (the survey's MISSING dispositions that stay in the 5.9.3 islands)
+ * list (the survey's MISSING dispositions that use dedicated TS7 services)
  * is pinned too: if a later tsgo release grows one of them, this says so. */
 
 import { expect, test } from "vitest";
@@ -111,7 +111,7 @@ const ENUMS: [name: string, keys: string[]][] = [
 
 /* The survey's MISSING list that stays outside the adapter — the adapter
  * must NOT grow look-alikes without updating this list. Source parsing/transpilation remains
- * in the allowlisted TypeScript 5 islands; resolution and config parsing use
+ * in the TS7 SDK and CLI; resolution and config parsing use
  * scriptc's resolver and the TypeScript 7 host instead. */
 const DEFERRED = [
   "createSourceFile",

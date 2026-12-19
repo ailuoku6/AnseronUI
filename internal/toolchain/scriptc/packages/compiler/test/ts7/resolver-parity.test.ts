@@ -1,16 +1,12 @@
-/* The resolver parity sweep: scriptc's own resolver (frontend/resolve.ts —
- * the TS7 world's replacement for ts.resolveModuleName /
- * ts.resolveTypeReferenceDirective) must answer EXACTLY like 5.9.3 under
- * scriptc's fixed options, for every module specifier written anywhere in
- * the test tree — the whole differential corpus, the diagnostics fixtures,
- * and the npm/strictness/node-types fixture trees. Frontend-only and
- * program-free (a parse per file, fs probes per specifier), so the full
- * sweep stays cheap enough to run in the default lane. */
-
+// Compare ScriptC resolution with the TS7 CLI. The SDK has no standalone
+// resolveModuleName, so batch imports by directory and read --traceResolution.
+import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+import * as sdk from "typescript/unstable/ast";
+import { openProject } from "../../../../scripts/typescript.mjs";
 import { globSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import ts5 from "typescript5";
 import { expect, test } from "vitest";
 import {
   clearResolveCaches,
@@ -24,10 +20,10 @@ import {
 } from "../../src/frontend/resolve.js";
 import { packageShimFor } from "../../src/frontend/package-shims.js";
 import { isRelativeSpecifier } from "../../src/frontend/workspace-registry.js";
-import { options5 } from "./harness.js";
+
 
 const repoRoot = join(import.meta.dirname, "../../../..");
-const OPTS = options5();
+
 
 function belongsToProjectSweep(file: string): boolean {
   const portable = file.replaceAll("\\", "/");
@@ -69,35 +65,94 @@ test("the project sweep excludes package runtime trees on every path separator",
 /** All module specifiers of one file: import/export declarations, dynamic
  * import("lit"), require("lit") — the same shapes preflight edges. The walk
  * uses an EXPLICIT stack: the sweep sees the deep-nesting-preflight fixture
- * (a ~7000-term binary chain — 5.9.3's parser trampolines it, but a
+ * (a ~7000-term binary chain — TypeScript's parser trampolines it, but a
  * recursive forEachChild visit would overflow exactly like the compiler
  * walks this fixture exists to pin). */
-function specifiersOf(file: string): string[] {
-  const sf = ts5.createSourceFile(file, readFileSync(file, "utf8"), ts5.ScriptTarget.Latest, false);
+const tsc = join(dirname(createRequire(import.meta.url).resolve("typescript/package.json")), "bin/tsc");
+type Resolution = {
+  resolvedFileName: string;
+  isExternalLibraryImport: boolean;
+  packageId?: {name: string; version: string};
+};
+const portable = (file: string) => file.replaceAll("\\", "/");
+
+function traceImports(inputs: Map<string,string[]>, paths?: Record<string,string[]>) {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-reference-"));
+  const probes = new Map<string,string>();
+  const resolutions = new Map<string,Resolution>();
+  try {
+    let id = 0;
+    for (const [file, specs] of inputs) {
+      if (!specs.length) continue;
+      const probe = join(dirname(file), "__scriptc_resolve_" + process.pid + "_" + (++id) + ".ts");
+      writeFileSync(probe, specs.map(spec => "import " + JSON.stringify(spec) + ";").join("\n"), { flag: "wx" });
+      probes.set(portable(probe), file);
+    }
+    const config = join(dir, "tsconfig.json");
+    writeFileSync(config, JSON.stringify({files:[...probes.keys()], compilerOptions: {
+      allowJs:true, noEmit:true, noCheck:true, types:[], target:"esnext", module:"esnext",
+      moduleResolution:"bundler", resolveJsonModule:true, traceResolution:true, paths,
+    }}));
+    const result = spawnSync(process.execPath, [tsc, "-p", config], {encoding:"utf8",maxBuffer:128*1024*1024});
+    if (result.error) throw result.error;
+    if (result.signal || result.status === 1 && !result.stdout.includes("======== Resolving module"))
+      throw new Error(result.stderr + result.stdout.slice(-800));
+    const active = new Map<string,string>();
+    const observed = new Set<string>();
+    for (const line of result.stdout.split(/\r?\n/)) {
+      const from = /^======== Resolving module '(.+)' from '(.+)'\. ========/.exec(line);
+      if (from) { active.set(from[1]!, from[2]!); continue; }
+      const match = /^======== Module name '(.+?)' was (?:successfully resolved to '(.+?)'(?: with Package ID '(.+?)')?|not resolved)\. ========/.exec(line);
+      if (!match) continue;
+      const [,spec,path,pkg] = match;
+      const file = probes.get(active.get(spec!) ?? "");
+      if (!file) continue;
+      const key = file + "\0" + spec;
+      observed.add(key);
+      if (path) {
+        // A package ID may append peer dependencies after the first +.
+        const id = pkg?.split("+")[0]?.match(/^((?:@[^/]+\/)?[^/@]+).*@([^@]+)$/);
+        resolutions.set(key, {resolvedFileName:path, isExternalLibraryImport:path.includes("/node_modules/") || (!!pkg && !spec!.startsWith("#") && !isRelativeSpecifier(spec!)),
+          packageId:id ? { name:id[1]!, version:id[2]! } : undefined});
+      }
+      active.delete(spec!);
+    }
+    return (file:string,spec:string) => {
+      const key = file + "\0" + spec;
+      if (!observed.has(key)) throw new Error("Missing TS7 trace for " + file + " " + spec);
+      return resolutions.get(key) ?? null;
+    };
+  } finally {
+    for (const probe of probes.keys()) rmSync(probe, {force:true});
+    rmSync(dir,{recursive:true,force:true});
+  }
+}
+
+function specifiersOf(sf: sdk.SourceFile): string[] {
   const out = new Set<string>();
-  const stack: ts5.Node[] = [sf];
-  const children: ts5.Node[] = [];
+  const stack: sdk.Node[] = [sf];
+  const children: sdk.Node[] = [];
   while (stack.length > 0) {
     const n = stack.pop()!;
     if (
-      (ts5.isImportDeclaration(n) || ts5.isExportDeclaration(n)) &&
+      (sdk.isImportDeclaration(n) || sdk.isExportDeclaration(n)) &&
       n.moduleSpecifier !== undefined &&
-      ts5.isStringLiteral(n.moduleSpecifier)
+      sdk.isStringLiteral(n.moduleSpecifier)
     ) {
       out.add(n.moduleSpecifier.text);
-    } else if (ts5.isCallExpression(n)) {
+    } else if (sdk.isCallExpression(n)) {
       const arg = n.arguments[0];
-      const isImport = n.expression.kind === ts5.SyntaxKind.ImportKeyword;
+      const isImport = n.expression.kind === sdk.SyntaxKind.ImportKeyword;
       const isRequire =
-        ts5.isIdentifier(n.expression) &&
+        sdk.isIdentifier(n.expression) &&
         n.expression.text === "require" &&
         n.arguments.length === 1;
-      if ((isImport || isRequire) && arg !== undefined && ts5.isStringLiteralLike(arg)) {
+      if ((isImport || isRequire) && arg !== undefined && sdk.isStringLiteralLikeNode(arg)) {
         out.add(arg.text);
       }
     }
     children.length = 0;
-    ts5.forEachChild(n, (c) => {
+    n.forEachChild( (c) => {
       children.push(c);
     });
     for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]!);
@@ -112,66 +167,66 @@ test("relative and bare specifiers across the whole test tree resolve identicall
   let relative = 0;
   let bare = 0;
   const failures: string[] = [];
-  for (const file of files) {
-    for (const spec of specifiersOf(file)) {
-      const reference = ts5.resolveModuleName(spec, file, OPTS, ts5.sys).resolvedModule ?? null;
+  const session = openProject(files, { noLib:true, allowJs:true, noResolve:true, jsx:"preserve" });
+  const inputs = new Map<string,string[]>();
+  try {
+    for (const file of files) inputs.set(file, specifiersOf(session.program.getSourceFile(file)!));
+  } finally { session.close(); }
+  const lookup = traceImports(inputs);
+  for (const [file,specs] of inputs) {
+    for (const spec of specs) {
+      const reference = lookup(file, spec);
       // Bare '.' and '..' are the relative directory forms (SEMANTICS 362)
-      // — ts5 resolves them relative too, so they ride the relative arm.
+      // — TS7 resolves them relative too, so they ride the relative arm.
       if (isRelativeSpecifier(spec)) {
         relative++;
         const ours = resolveRelativeModule(file, spec);
         // The ONE deliberate relative-resolution delta: a PROJECT
         // declaration twin answers its runtime sibling (Node loads the
-        // JS; resolve.ts's projectDtsRuntimeSibling) where 5.9.3 answers
+        // JS; resolve.ts's projectDtsRuntimeSibling) where TypeScript answers
         // the .d.ts — parity holds over the sibling-mapped answer.
         const theirsRaw = reference?.resolvedFileName ?? null;
         const theirs =
           theirsRaw !== null ? (projectDtsRuntimeSibling(theirsRaw) ?? theirsRaw) : null;
         if (ours !== theirs) {
-          failures.push(`${file} '${spec}': ours=${ours} ts5=${theirs}`);
+          failures.push(`${file} '${spec}': ours=${ours} TS7=${theirs}`);
         }
         continue;
       }
       if (spec.startsWith("node:")) continue; // never a resolver question
-      // The ONE pinned 5.9.3 delta: "#/"-prefixed imports-field aliases.
-      // 5.9.3 refuses them outright; current Node (probed on v24.15.0) and
-      // the embedded tsgo both resolve them through "#/*" pattern keys, and
-      // the resolver follows Node — corpus 2124 pins the behavior
-      // differentially, so parity has nothing to check here.
-      if (spec.startsWith("#/")) continue;
       // A package scriptc implements itself (package-shims.ts) resolves
-      // to its built-in module by design; 5.9.3 answers the installed
+      // to its built-in module by design; TypeScript answers the installed
       // package.
       if (packageShimFor(file, spec) !== null) continue;
       bare++;
-      // PROJECT imports (#alias / self-name): ts5's NON-external answers
+      // PROJECT imports (#alias / self-name): TS7's NON-external answers
       // for bare specifiers are exactly the package.json-mediated
       // resolutions inside the project — resolveProjectImport must agree.
       // A package scriptc implements itself (package-shims.ts) answers its
-      // shim module where 5.9.3 answers the installed package, so only the
+      // shim module where TypeScript answers the installed package, so only the
       // external-library answer below is compared for it.
       const oursProj = resolveProjectImport(file, spec);
       const theirsProj =
         reference && !reference.isExternalLibraryImport ? reference.resolvedFileName : null;
       if (oursProj !== theirsProj && packageShimFor(file, spec) === null) {
-        failures.push(`${file} '${spec}' (project): ours=${oursProj} ts5=${theirsProj}`);
+        failures.push(`${file} '${spec}' (project): ours=${oursProj} TS7=${theirsProj}`);
       }
       const ours = resolveBareModule(file, spec);
       const theirs = reference && reference.isExternalLibraryImport ? reference : null;
       const oursFile = ours?.typesFile ?? null;
       const theirsFile = theirs?.resolvedFileName ?? null;
       if (oursFile !== theirsFile) {
-        failures.push(`${file} '${spec}': ours=${oursFile} ts5=${theirsFile}`);
+        failures.push(`${file} '${spec}': ours=${oursFile} TS7=${theirsFile}`);
         continue;
       }
       if (theirs !== null && ours !== null) {
         const theirName = theirs.packageId?.name;
         if (theirName !== undefined && ours.packageName !== theirName) {
-          failures.push(`${file} '${spec}': packageName ours=${ours.packageName} ts5=${theirName}`);
+          failures.push(`${file} '${spec}': packageName ours=${ours.packageName} TS7=${theirName}`);
         }
         if (ours.version !== theirs.packageId?.version) {
           failures.push(
-            `${file} '${spec}': version ours=${ours.version} ts5=${theirs.packageId?.version}`,
+            `${file} '${spec}': version ours=${ours.version} TS7=${theirs.packageId?.version}`,
           );
         }
       }
@@ -326,19 +381,20 @@ test("synthetic edge shapes: extension substitution, directories, exports maps, 
   ];
   const failures: string[] = [];
   clearResolveCaches();
+  const lookup = traceImports(new Map([[from, specs]]));
   for (const spec of specs) {
-    const reference = ts5.resolveModuleName(spec, from, OPTS, ts5.sys).resolvedModule ?? null;
+    const reference = lookup(from, spec);
     if (spec.startsWith("./")) {
       const ours = resolveRelativeModule(from, spec);
       const theirs = reference?.resolvedFileName ?? null;
-      if (ours !== theirs) failures.push(`'${spec}': ours=${ours} ts5=${theirs}`);
+      if (ours !== theirs) failures.push(`'${spec}': ours=${ours} TS7=${theirs}`);
       continue;
     }
     const ours = resolveBareModule(from, spec);
     const theirs = reference && reference.isExternalLibraryImport ? reference : null;
     if ((ours?.typesFile ?? null) !== (theirs?.resolvedFileName ?? null)) {
       failures.push(
-        `'${spec}': ours=${ours?.typesFile ?? null} ts5=${theirs?.resolvedFileName ?? null}`,
+        `'${spec}': ours=${ours?.typesFile ?? null} TS7=${theirs?.resolvedFileName ?? null}`,
       );
       continue;
     }
@@ -347,9 +403,9 @@ test("synthetic edge shapes: extension substitution, directories, exports maps, 
         theirs.packageId?.name ??
         (spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0]!);
       if (ours.packageName !== wantName)
-        failures.push(`'${spec}': packageName ours=${ours.packageName} ts5=${wantName}`);
+        failures.push(`'${spec}': packageName ours=${ours.packageName} TS7=${wantName}`);
       if (ours.version !== theirs.packageId?.version)
-        failures.push(`'${spec}': version ours=${ours.version} ts5=${theirs.packageId?.version}`);
+        failures.push(`'${spec}': version ours=${ours.version} TS7=${theirs.packageId?.version}`);
     }
   }
   rmSync(dir, { recursive: true, force: true });
@@ -421,13 +477,14 @@ test("synthetic project imports: the imports field and self-name exports", () =>
   ];
   const failures: string[] = [];
   clearResolveCaches();
+  const lookup = traceImports(new Map(froms.map(from => [from, specs])));
   for (const from of froms) {
     for (const spec of specs) {
-      const reference = ts5.resolveModuleName(spec, from, OPTS, ts5.sys).resolvedModule ?? null;
+      const reference = lookup(from, spec);
       const theirs =
         reference && !reference.isExternalLibraryImport ? reference.resolvedFileName : null;
       const ours = resolveProjectImport(from, spec);
-      if (ours !== theirs) failures.push(`${from} '${spec}': ours=${ours} ts5=${theirs}`);
+      if (ours !== theirs) failures.push(`${from} '${spec}': ours=${ours} TS7=${theirs}`);
     }
   }
   rmSync(dir, { recursive: true, force: true });
@@ -462,13 +519,11 @@ test("synthetic project paths use TypeScript's exact and best-pattern resolution
   expect(resolveProjectModule(from, join(dir, "src/exact.ts"))).toBe(
     join(dir, "src/exact.ts").replaceAll("\\", "/"),
   );
-  for (const spec of ["exact", "@app/value", "@app/special/value", "@app/missing"]) {
-    const reference = ts5.resolveModuleName(
-      spec,
-      from,
-      { ...OPTS, baseUrl: dir, paths: configured },
-      ts5.sys,
-    ).resolvedModule;
+  const specs = ["exact", "@app/value", "@app/special/value", "@app/missing"];
+  const lookup = traceImports(new Map([[from, specs]]), Object.fromEntries(
+    Object.entries(configured).map(([name, targets]) => [name, targets.map(target => join(dir, target))])));
+  for (const spec of specs) {
+    const reference = lookup(from, spec);
     expect(resolveProjectImport(from, spec), spec).toBe(reference?.resolvedFileName ?? null);
   }
   clearResolveCaches();
@@ -483,9 +538,13 @@ test("the 'node' type directive resolves identically from every fixture anchor",
     "/tmp/scriptc-nowhere/entry.ts",
   ];
   for (const anchor of anchors) {
-    const theirs =
-      ts5.resolveTypeReferenceDirective("node", anchor, { ...OPTS, typeRoots: [] }, ts5.sys)
-        .resolvedTypeReferenceDirective?.resolvedFileName ?? null;
+    const file = join(dirname(anchor), "__type_reference.ts");
+    const session = openProject([file], { noLib:true, types:["node"] }, { [file]:"export {};" });
+    let theirs;
+    try {
+      theirs = session.program.getSourceFileNames().find((name:string) =>
+        name.endsWith("/@types/node/index.d.ts")) ?? null;
+    } finally { session.close(); }
     const ours = resolveTypeDirective("node", anchor);
     expect(ours, anchor).toBe(theirs);
   }

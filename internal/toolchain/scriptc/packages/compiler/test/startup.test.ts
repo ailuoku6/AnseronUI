@@ -11,8 +11,7 @@ const prelude = `
   import assert from "node:assert/strict";
   import { createRequire } from "node:module";
   const require = createRequire(${JSON.stringify(compiler)});
-  const legacyParser = require.resolve("typescript5");
-  assert.equal(require.cache[legacyParser], undefined);
+  assert.equal(require("typescript/package.json").version, "7.0.2");
 `;
 
 function freshProcess(source: string, args: string[] = []): void {
@@ -31,7 +30,7 @@ function freshProcess(source: string, args: string[] = []): void {
   expect(result.stderr).toBe("");
 }
 
-test("ordinary compilation does not initialize the legacy parser", () => {
+test("ordinary compilation uses the pinned TS7 compiler", () => {
   const directory = mkdtempSync(
     join(process.platform === "win32" ? tmpdir() : "/tmp", "scriptc-startup-"),
   );
@@ -41,12 +40,10 @@ test("ordinary compilation does not initialize the legacy parser", () => {
     freshProcess(
       `
       const { compile } = await import(${JSON.stringify(compiler)});
-      assert.equal(require.cache[legacyParser], undefined, "compiler import loaded TypeScript 5");
       const result = await compile(process.argv[1], {
         outputKind: "llvm", outDir: process.argv[2], outPath: process.argv[3],
       });
       assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
-      assert.equal(require.cache[legacyParser], undefined, "ordinary compilation loaded TypeScript 5");
     `,
       [entry, directory, join(directory, "main.ll")],
     );
@@ -71,11 +68,9 @@ test.each([
     assert.equal(api.semanticallyEqualSource("entry.ts", "const n = 1;", "const n = 2;"), false);
   `,
   ],
-])("%s loads the legacy parser on first use", (_name, module, operation) => {
+])("%s uses the TS7 toolchain", (_name, module, operation) => {
   freshProcess(`
     const api = await import(${JSON.stringify(new URL(`../src/${module}`, import.meta.url).href)});
-    assert.equal(require.cache[legacyParser], undefined);
     ${operation}
-    assert.ok(require.cache[legacyParser], "the deferred parser was not loaded");
   `);
 });

@@ -236,7 +236,7 @@ test("typePatches: malformed keys, ranges, selectors and types are SC8004", () =
       commander: { declarations: { "A.b": "| undefined" } },
       "ms@^banana": { declarations: {} },
       "@types/node@*": { declarations: {} },
-      "typescript@5": { declarations: {} },
+      "typescript@7": { declarations: {} },
       "lib@^1.0.0": {
         declarations: {
           "1bad": "| undefined",
@@ -254,7 +254,7 @@ test("typePatches: malformed keys, ranges, selectors and types are SC8004", () =
     "package.json 'scriptc.typePatches.commander' must name a package and a version range",
     `package.json 'scriptc.typePatches.ms@^banana' has the version range "^banana", which is not a semver range`,
     "package.json 'scriptc.typePatches.@types/node@*' patches @types/node, whose declarations ship with scriptc or TypeScript",
-    "package.json 'scriptc.typePatches.typescript@5' patches typescript, whose declarations ship with scriptc or TypeScript",
+    "package.json 'scriptc.typePatches.typescript@7' patches typescript, whose declarations ship with scriptc or TypeScript",
     "package.json 'scriptc.typePatches.lib@^1.0.0.patches' is not a known type patch setting",
     "package.json 'scriptc.typePatches.lib@^1.0.0.declarations.1bad' is not a selector: it must start with a declared name, 'export=' or 'default'",
     "package.json 'scriptc.typePatches.lib@^1.0.0.declarations.A.b' must map to a type string, not 3",

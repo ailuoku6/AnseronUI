@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as ts from "../typescript.mjs";
 /* Rehome a branch's changes across a module split.
  *
  * A split moves whole declarations out of one module into new files, so git
@@ -25,7 +26,6 @@
  * leaves the work tree with the conflicts to resolve; see the message. */
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { confine } from "./confine.mjs";
@@ -220,11 +220,10 @@ try {
  * written through the result checkout's guard. Returns false,
  * leaving the file unchanged, when any conflict holds other code. */
 function resolveImportConflicts(checkout, path) {
-  const ts = createRequire(join(tools, "package.json"))("typescript");
   const text = checkout.read(path);
   const region = /^<<<<<<< [^\n]*\n([\s\S]*?)^=======\n([\s\S]*?)^>>>>>>> [^\n]*\n/gm;
   const imports = (side) => {
-    const sf = ts.createSourceFile("side.ts", side, ts.ScriptTarget.Latest, true);
+    const sf = ts.parse("side.ts", side);
     return sf.statements.every(ts.isImportDeclaration) ? sf.statements : null;
   };
   let ok = true;
@@ -280,7 +279,7 @@ function resolveImportConflicts(checkout, path) {
  * replaced. The split computes each file's imports from its references, so
  * this keeps a rehomed file's imports the ones the split would write. */
 function pruneUnusedImports(ts, text, names) {
-  const sf = ts.createSourceFile("file.ts", text, ts.ScriptTarget.Latest, true);
+  const sf = ts.parse("file.ts", text);
   const used = new Set();
   const visit = (node) => {
     if (ts.isImportDeclaration(node)) return;

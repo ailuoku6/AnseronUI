@@ -125,12 +125,15 @@ test('packed SDK creates a portable app with all native templates and no private
     assert.equal(sdkFingerprint(stagedSDK), sdkFingerprint(sdk));
     assert.doesNotMatch(readFileSync(join(sdk, 'scripts/prepare-compiler.mjs'), 'utf8'), /run\('git'|spawnSync\('git'/);
     assert.doesNotMatch(readFileSync(join(sdk, 'packages/render-web/src/reference-host.ts'), 'utf8'), /["']@anseronui\//);
-    // The TSX lowerer must still emit a known alias into the AOT staging tree.
-    assert.match(readFileSync(join(sdk, 'packages/ui-compiler/src/index.ts'), 'utf8'), /createStringLiteral\("@anseronui\/ui\/jsx-runtime"\)/);
     run(process.execPath, [join(sdk, 'scripts/anseronui.mjs'), 'check', '--config-only'], app);
     // Build the published schema-2 Web host offline using its actual package
     // exports and template. No scriptc compiler or Wasm artifact is needed.
-    for (const dependency of ['vite', 'tsx', 'typescript', 'yaml', '@types', 'pnpm', 'scriptc']) symlinkSync(join(root, 'node_modules', dependency), join(directory, 'package/node_modules', dependency), 'dir');
+    for (const dependency of ['vite', 'tsx', 'typescript', 'json5', 'yaml', '@types', 'pnpm', 'scriptc']) symlinkSync(join(root, 'node_modules', dependency), join(directory, 'package/node_modules', dependency), 'dir');
+    // Exercise the shipped lowerer and runtime alias with only TS7 on its compiler path.
+    const lowered = run(process.execPath, ['--import', 'tsx', '--input-type=module', '-e',
+      'import { lowerTSX } from "./packages/ui-compiler/src/index.ts"; console.log(lowerTSX("const page = <View/>").source)'], sdk);
+    assert.match(lowered, /from "@anseronui\/ui\/jsx-runtime"/);
+    assert.match(lowered, /__anseronuiJSX\(View/);
     mkdirSync(join(app, 'node_modules'), { recursive: true });
     symlinkSync(join(directory, 'package'), join(app, 'node_modules/anseronui'), 'dir');
     symlinkSync(join(root, 'node_modules/vite'), join(app, 'node_modules/vite'), 'dir');

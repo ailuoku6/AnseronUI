@@ -1,53 +1,48 @@
-import ts from 'typescript';
-import { printMapped } from '../packages/ui-compiler/src/source-map.ts';
+import * as ts from 'typescript/unstable/ast';
+import { createCompileProgram } from '../packages/ui-compiler/src/program.ts';
+import { emitMapped, originalSource } from '../packages/ui-compiler/src/source-map.ts';
 
 /** Bind only unshadowed global timer names. Never rewrite local/imported bindings. */
 export function lowerTimers(source, fileName, mapped) {
-  const file = ts.createSourceFile(fileName, source, ts.ScriptTarget.ES2022, true, ts.ScriptKind.TS);
-  const host = {
-    getSourceFile: name => name === fileName ? file : undefined,
-    getDefaultLibFileName: () => '', writeFile() {}, getCurrentDirectory: () => '',
-    getDirectories: () => [], fileExists: name => name === fileName,
-    readFile: name => name === fileName ? source : undefined,
-    getCanonicalFileName: name => name, useCaseSensitiveFileNames: () => true, getNewLine: () => '\n',
-  };
-  const program = ts.createProgram([fileName], { noLib: true, noResolve: true }, host);
-  const checker = program.getTypeChecker();
-  const names = new Map([['setTimeout', '__anseronuiSetTimeout'], ['clearTimeout', '__anseronuiClearTimeout']]);
-  // Avoid collisions with user identifiers, including unused local declarations.
-  for (const [name, value] of names) {
-    let alias = value;
-    while (new RegExp('\\b' + alias + '\\b').test(source)) alias += '_';
-    names.set(name, alias);
-  }
-  const used = new Set();
-  const transformed = ts.transform(file, [context => {
-    const f = context.factory;
-    const ref = name => { used.add(name); return f.createIdentifier(names.get(name)); };
+  if (!/\b(?:setTimeout|clearTimeout)\b/.test(source)) return mapped ?? source;
+  const program = createCompileProgram([fileName], { noLib: true, noResolve: true }, { [fileName]: source });
+  try {
+    const file = program.getSourceFile(fileName);
+    const checker = program.getTypeChecker();
+    const names = new Map([['setTimeout', '__anseronuiSetTimeout'], ['clearTimeout', '__anseronuiClearTimeout']]);
+    // Avoid collisions with user identifiers, including unused local declarations.
+    for (const [name, value] of names) {
+      let alias = value;
+      while (new RegExp('\\b' + alias + '\\b').test(source)) alias += '_';
+      names.set(name, alias);
+    }
+    const used = new Set();
+    let start = 0;
+    const parts = [];
+    const replace = (node, name, prefix = '') => {
+      used.add(name);
+      parts.push({ start, end: node.getStart(file) }, prefix + names.get(name));
+      start = node.end;
+    };
     const visit = node => {
       if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) &&
-          node.expression.text === 'globalThis' && !checker.getSymbolAtLocation(node.expression)?.declarations?.length && names.has(node.name.text)) return ref(node.name.text);
+          node.expression.text === 'globalThis' && !checker.getSymbolAtLocation(node.expression)?.declarations?.length && names.has(node.name.text)) return replace(node, node.name.text);
       if (ts.isShorthandPropertyAssignment(node) && names.has(node.name.text) && !checker.getShorthandAssignmentValueSymbol(node)) {
-        return f.createPropertyAssignment(node.name.text, ref(node.name.text));
+        return replace(node, node.name.text, node.name.text + ': ');
       }
       if (ts.isIdentifier(node) && names.has(node.text) && !checker.getSymbolAtLocation(node)) {
         const parent = node.parent;
         const propertyName = (ts.isPropertyAccessExpression(parent) && parent.name === node) ||
-          ((ts.isPropertyAssignment(parent) || ts.isMethodDeclaration(parent) || ts.isPropertySignature(parent)) && parent.name === node);
-        if (!propertyName) return ref(node.text);
+          ((ts.isPropertyAssignment(parent) || ts.isMethodDeclaration(parent) || ts.isPropertySignatureDeclaration(parent)) && parent.name === node);
+        if (!propertyName) return replace(node, node.text);
       }
-      return ts.visitEachChild(node, visit, context);
+      node.forEachChild(visit);
     };
-    return input => {
-      const output = ts.visitEachChild(input, visit, context);
-      if (!used.size) return output;
-      const binding = f.createImportDeclaration(undefined, f.createImportClause(false, undefined,
-        f.createNamedImports([...used].map(name => f.createImportSpecifier(false, f.createIdentifier(name), f.createIdentifier(names.get(name)))))),
-        f.createStringLiteral('@anseronui/ui'));
-      return f.updateSourceFile(output, [binding, ...output.statements]);
-    };
-  }]);
-  const output = mapped ? printMapped(transformed.transformed[0], mapped) : ts.createPrinter().printFile(transformed.transformed[0]);
-  transformed.dispose();
-  return output;
+    visit(file);
+    if (!used.size) return mapped ?? source;
+    const imports = [...used].map(name => name + ' as ' + names.get(name)).join(', ');
+    const output = emitMapped(mapped ?? originalSource(source, fileName),
+      ['import { ' + imports + ' } from "@anseronui/ui";\n', ...parts, { start, end: source.length }]);
+    return mapped ? output : output.source;
+  } finally { program.dispose(); }
 }

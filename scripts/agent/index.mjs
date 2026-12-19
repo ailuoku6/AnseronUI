@@ -1,30 +1,26 @@
-import ts from 'typescript';
-import { readFileSync, existsSync } from 'node:fs';
+import { SignatureKind, SymbolFlags, TypeFlags } from 'typescript/unstable/sync';
+import * as ts from 'typescript/unstable/ast';
+import { readFileSync, existsSync, globSync } from 'node:fs';
 import { dirname, resolve, relative, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { lowerTSX } from '../../packages/ui-compiler/src/index.ts';
+import { lowerTSX, createCompileProgram } from '../../packages/ui-compiler/src/index.ts';
 import { contracts } from './contracts.mjs';
 
 const sdk = resolve(fileURLToPath(new URL('../../', import.meta.url)));
 const ui = join(sdk, 'packages/ui/src/index.ts');
 const targets = ['ios', 'android', 'web', 'macos', 'harmony'];
 const settings = {
-  target: ts.ScriptTarget.ES2022,
-  module: ts.ModuleKind.ESNext,
-  moduleResolution: ts.ModuleResolutionKind.Bundler,
-  jsx: ts.JsxEmit.ReactJSX,
-  jsxImportSource: '@anseronui/ui',
-  skipLibCheck: true,
-  strict: true,
-  noEmit: true,
-  types: [],
+  module: 'esnext', moduleResolution: 'bundler', jsx: 'react-jsx', jsxImportSource: '@anseronui/ui', strict: true,
 };
 const usage = (message) => {
   throw Object.assign(new Error(message), { usage: true });
 };
 async function describe(name, target) {
-  const program = ts.createProgram([ui], settings),
-    checker = program.getTypeChecker();
+  const program = createCompileProgram([ui], settings);
+  try { return await describeProgram(program, name, target); } finally { program.dispose(); }
+}
+async function describeProgram(program, name, target) {
+  const checker = program.getTypeChecker();
   const file = program.getSourceFile(ui);
   const symbols = checker.getExportsOfModule(checker.getSymbolAtLocation(file));
   const exports = symbols.map((s) => s.name).sort();
@@ -33,21 +29,21 @@ async function describe(name, target) {
   if (!name) return { ...base, exports, components: Object.keys(contracts) };
   let s = symbols.find((s) => s.name === name);
   if (!s) usage('Unknown API ' + name);
-  if (s.flags & ts.SymbolFlags.Alias) s = checker.getAliasedSymbol(s);
+  if (s.flags & SymbolFlags.Alias) s = checker.getAliasedSymbol(s);
   const value = checker.getTypeOfSymbolAtLocation(s, file);
-  const signature = value.getCallSignatures()[0];
-  const props = signature?.parameters[0];
+  const signature = checker.getSignaturesOfType(value, SignatureKind.Call)[0];
+  const props = signature?.getParameters()[0];
   const type = props ? checker.getTypeOfSymbolAtLocation(props, file) : checker.getDeclaredTypeOfSymbol(s);
-  const docs = (x) => ts.displayPartsToString(x.getDocumentationComment(checker));
+  const docs = (x) => x.getDocumentationComment(checker);
   function fields(t, depth) {
-    return t.getProperties().map((p) => {
+    return checker.getPropertiesOfType(t).map((p) => {
       const v = checker.getTypeOfSymbolAtLocation(p, file);
       return {
         name: p.name,
-        required: !(p.flags & ts.SymbolFlags.Optional),
-        type: checker.typeToString(v, file, ts.TypeFormatFlags.NoTruncation),
+        required: !(p.flags & SymbolFlags.Optional),
+        type: checker.typeToString(v, file, 1),
         docs: docs(p),
-        ...(depth && !v.getCallSignatures().length && v.flags & ts.TypeFlags.Object
+        ...(depth && !checker.getSignaturesOfType(v, SignatureKind.Call).length && v.flags & TypeFlags.Object
           ? { members: fields(v, 0) }
           : {}),
       };
@@ -88,8 +84,8 @@ async function describe(name, target) {
     name,
     docs: docs(s),
     signature: signature
-      ? checker.signatureToString(signature, file, ts.TypeFormatFlags.NoTruncation)
-      : s.declarations[0].getText(),
+      ? checker.typeToString(value, file, 1)
+      : s.declarations[0].resolve().getText(),
     properties: fields(type, name === 'NativeServices' ? 1 : 0),
     contract: spec,
     platforms: (target ? [target] : targets).map((platform) => ({
@@ -129,8 +125,8 @@ function semantic(file, checker, report, target) {
         !d ||
         d.every(
           (x) =>
-            x.getSourceFile().isDeclarationFile &&
-            /lib\..*\.d\.ts|@types\/node/.test(x.getSourceFile().fileName),
+            x.resolve()?.getSourceFile().isDeclarationFile &&
+            /lib\..*\.d\.ts|@types\/node/.test(x.path),
         )
       )
         report(node, 'UNSUPPORTED_GLOBAL', node.text, globals[node.text]);
@@ -147,15 +143,15 @@ function semantic(file, checker, report, target) {
         'Node modules cannot run in shared Core',
         'Move this code into a native extension.',
       );
-    if (ts.isFunctionLike(node) && node.asteriskToken)
+    if (ts.isFunctionLikeDeclaration(node) && node.asteriskToken)
       report(node, 'GENERATOR', 'Generator functions are unsupported', 'Use an explicit loop.');
     if (ts.isCallExpression(node)) {
       const callee = node.expression;
-      const signature = checker.getResolvedSignature(node)?.declaration;
+      const signature = checker.getResolvedSignature(node)?.declaration?.resolve();
       const frameworkCall = signature?.getSourceFile().fileName.includes('/ui/src/');
       if (
         callee.kind === ts.SyntaxKind.ImportKeyword &&
-        (!node.arguments.length || !ts.isStringLiteralLike(node.arguments[0]))
+        (!node.arguments.length || !ts.isStringLiteral(node.arguments[0]) && !ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
       )
         report(node, 'DYNAMIC_IMPORT', 'Computed import path', 'Use a static import.');
       if (
@@ -166,9 +162,9 @@ function semantic(file, checker, report, target) {
       ) {
         const check = (n) => {
           if (
-            ts.isFunctionLike(n) ||
+            ts.isFunctionLikeDeclaration(n) ||
             ts.isBigIntLiteral(n) ||
-            checker.getTypeAtLocation(n).getCallSignatures().length
+            checker.getSignaturesOfType(checker.getTypeAtLocation(n), SignatureKind.Call).length
           )
             report(n, 'MODULE_JSON', 'Non-JSON argument', 'Pass JSON data. Return events separately.');
           else if (ts.isObjectLiteralExpression(n)) for (const p of n.properties) check(p.initializer ?? p);
@@ -203,10 +199,9 @@ function semantic(file, checker, report, target) {
       ts.isPropertyAssignment(node) &&
       ts.isIdentifier(node.name) &&
       node.name.text === 'glassEffect' &&
-      checker
-        .getContextualType(node.parent)
-        ?.getProperty('glassEffect')
-        ?.declarations?.some((d) => d.getSourceFile().fileName.includes('/ui/src/')) &&
+      checker.getContextualType(node.parent) &&
+      checker.getPropertyOfType(checker.getContextualType(node.parent), 'glassEffect')
+        ?.declarations.some((d) => d.path.includes('/ui/src/')) &&
       target &&
       !['ios', 'macos'].includes(target)
     )
@@ -224,7 +219,7 @@ function semantic(file, checker, report, target) {
       ['View', 'ScrollView'].includes(node.parent.openingElement.tagName.getText())
     )
       report(node, 'RAW_TEXT_OUTSIDE_TEXT', 'Raw text under a container', 'Wrap text in <Text>.');
-    ts.forEachChild(node, walk);
+    node.forEachChild(walk);
   };
   walk(file);
 }
@@ -252,33 +247,17 @@ export async function execute(command, arg, opts, { config, configPath }) {
   const roots = opts.file ? [resolve(opts.file)] : selected.map((p) => p.path);
   if (roots.some((p) => !existsSync(p))) usage('Missing source file');
   const configFile = join(app, 'tsconfig.json');
-  const raw = existsSync(configFile) ? ts.readConfigFile(configFile, ts.sys.readFile) : { config: {} };
-  if (raw.error) usage(ts.flattenDiagnosticMessageText(raw.error.messageText, ' '));
-  const parsed = ts.parseJsonConfigFileContent(raw.config, ts.sys, app, {}, configFile);
-  // Entry selection is driven by the page manifest rather than tsconfig include patterns.
-  parsed.errors = parsed.errors.filter((e) => ![18002, 18003].includes(e.code));
-  const options = {
-    ...settings,
-    ...parsed.options,
-    types: [],
-    noEmit: true,
-    paths: { ...parsed.options.paths },
-  };
+  const options = { ...settings, baseUrl: app, paths: {}, extends: existsSync(configFile) ? configFile : undefined };
   for (const prefix of ['anseronui/ui', '@anseronui/ui']) {
     options.paths[prefix] = [ui];
     options.paths[prefix + '/*'] = [join(sdk, 'packages/ui/src/*')];
   }
   if (!opts.page && !opts.file)
     for (const dir of config.sourceDirs ?? [])
-      roots.push(
-        ...ts.sys.readDirectory(
-          resolve(root, dir),
-          ['.tsx', '.ts'],
-          ['**/node_modules/**', ...(root === sdk && app === sdk ? ['**/main.ts', '**/vite.config.ts'] : [])],
-        ),
-      );
-  const program = ts.createProgram([...new Set(roots)], options),
-    checker = program.getTypeChecker();
+      roots.push(...globSync('**/*.{tsx,ts}', {
+        cwd: resolve(root, dir),
+        exclude: ['**/node_modules/**', ...(root === sdk && app === sdk ? ['**/main.ts', '**/vite.config.ts'] : [])],
+      }).map(file => resolve(root, dir, file)));
   const diagnostics = [];
   const local = (f) =>
     !f.isDeclarationFile &&
@@ -299,69 +278,69 @@ export async function execute(command, arg, opts, { config, configPath }) {
       docs: 'docs/reference/typescript.md',
     });
   };
-  for (const d of [...parsed.errors, ...ts.getPreEmitDiagnostics(program)])
-    if (!d.file || local(d.file))
-      add(
-        d.file,
-        d.start ?? 0,
-        'TS' + d.code,
-        ts.flattenDiagnosticMessageText(d.messageText, ' '),
-        'Check the declared type and imports.',
-        'typescript',
-      );
-  for (const f of program.getSourceFiles().filter(local)) {
-    const report = (n, ...args) => add(f, n.getStart(f), ...args.slice(0, 3), 'framework', args[3]);
-    semantic(f, checker, report, opts.target);
-    if (f.fileName.endsWith('.tsx'))
-      diagnostics.push(...lowerTSX(f.text, f.fileName, { program, optimize: false }).diagnostics);
-    const exports = checker.getSymbolAtLocation(f);
-    for (const p of pages.filter((p) => p.path === f.fileName)) {
-      const entry = exports && checker.getExportsOfModule(exports).find((x) => x.name === p.export);
-      if (!entry || !checker.getTypeOfSymbolAtLocation(entry, f).getProperty('component'))
-        add(
-          f,
-          0,
-          'INVALID_PAGE_EXPORT',
-          p.export + ' must export a page',
-          'Export the result of definePage().',
-        );
-      if (pages.some((q) => q !== p && p.name === q.name))
-        add(f, 0, 'DUPLICATE_PAGE', p.name, 'Use a unique page name.');
+  const program = createCompileProgram([...new Set(roots)], options);
+  try {
+    const checker = program.getTypeChecker();
+    const native = program.project.program;
+    for (const d of [...native.getConfigFileParsingDiagnostics(), ...native.getProgramDiagnostics(),
+      ...native.getGlobalDiagnostics(), ...native.getSyntacticDiagnostics(), ...native.getSemanticDiagnostics()]) {
+      const f = d.fileName && program.getSourceFile(d.fileName);
+      if (!f || local(f)) add(f, d.pos ?? 0, 'TS' + d.code, d.text, 'Check the declared type and imports.', 'typescript');
     }
-    for (const st of f.statements)
-      if (ts.isVariableStatement(st) && st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword))
-        for (const d of st.declarationList.declarations)
-          if (
-            d.initializer &&
-            ts.isCallExpression(d.initializer) &&
-            d.initializer.expression.getText() === 'definePage' &&
-            !pages.some((p) => p.path === f.fileName && p.export === d.name.getText())
-          )
-            report(
-              d,
-              'UNREGISTERED_PAGE',
-              d.name.getText(),
-              'Register this export in anseronui.config.json.',
-              'warning',
-            );
-  }
-  const result = {
-    ok: !diagnostics.some((d) => d.severity === 'error'),
-    stages: ['config', 'typescript', 'tsx', 'framework'],
-    target: opts.target ?? 'shared',
-    files: program
-      .getSourceFiles()
-      .filter(local)
-      .map((f) => relative(app, f.fileName)),
-    diagnostics,
-  };
-  if (command !== 'prove' || !result.ok) return result;
-  return (await import('./prove.mjs')).prove(
-    result,
-    program,
-    program.getSourceFiles().filter(local),
-    sdk,
-    app,
-    opts.framework,
-  );
+    for (const f of program.getSourceFiles().filter(local)) {
+      const report = (n, ...args) => add(f, n.getStart(f), ...args.slice(0, 3), 'framework', args[3]);
+      semantic(f, checker, report, opts.target);
+      if (f.fileName.endsWith('.tsx'))
+        diagnostics.push(...lowerTSX(f.text, f.fileName, { program, optimize: false }).diagnostics);
+      const exports = checker.getSymbolAtLocation(f);
+      for (const p of pages.filter((p) => p.path === f.fileName)) {
+        const entry = exports && checker.getExportsOfModule(exports).find((x) => x.name === p.export);
+        if (!entry || !checker.getPropertyOfType(checker.getTypeOfSymbolAtLocation(entry, f), 'component'))
+          add(
+            f,
+            0,
+            'INVALID_PAGE_EXPORT',
+            p.export + ' must export a page',
+            'Export the result of definePage().',
+          );
+        if (pages.some((q) => q !== p && p.name === q.name))
+          add(f, 0, 'DUPLICATE_PAGE', p.name, 'Use a unique page name.');
+      }
+      for (const st of f.statements)
+        if (ts.isVariableStatement(st) && st.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword))
+          for (const d of st.declarationList.declarations)
+            if (
+              d.initializer &&
+              ts.isCallExpression(d.initializer) &&
+              d.initializer.expression.getText() === 'definePage' &&
+              !pages.some((p) => p.path === f.fileName && p.export === d.name.getText())
+            )
+              report(
+                d,
+                'UNREGISTERED_PAGE',
+                d.name.getText(),
+                'Register this export in anseronui.config.json.',
+                'warning',
+              );
+    }
+    const result = {
+      ok: !diagnostics.some((d) => d.severity === 'error'),
+      stages: ['config', 'typescript', 'tsx', 'framework'],
+      target: opts.target ?? 'shared',
+      files: program
+        .getSourceFiles()
+        .filter(local)
+        .map((f) => relative(app, f.fileName)),
+      diagnostics,
+    };
+    if (command !== 'prove' || !result.ok) return result;
+    return (await import('./prove.mjs')).prove(
+      result,
+      program,
+      program.getSourceFiles().filter(local),
+      sdk,
+      app,
+      opts.framework,
+    );
+  } finally { program.dispose(); }
 }

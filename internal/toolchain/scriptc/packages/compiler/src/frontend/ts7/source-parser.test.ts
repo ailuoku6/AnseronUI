@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, expect, test } from "vitest";
-import ts5 from "typescript5";
+import { parseSDKSource } from "./sdk-source.js";
 import { Ts7Api } from "./rpc-api.js";
 import type { Ts7FileSystem } from "./rpc-filesystem.js";
 import { Ts7SourceParser, type Ts7SourceKind } from "./source-parser.js";
@@ -102,15 +102,9 @@ for (const { name, kind, source } of syntaxCases) {
   test(`standalone syntax preserves TypeScript source spans: ${name}`, () => {
     const { parser } = create();
     const file = parser.parse(name, source, kind);
-    const grammar =
-      kind === "ts"
-        ? ts5.ScriptKind.TS
-        : kind === "js"
-          ? ts5.ScriptKind.JS
-          : kind === "tsx"
-            ? ts5.ScriptKind.TSX
-            : ts5.ScriptKind.JSX;
-    const oracle = ts5.createSourceFile(name, source, ts5.ScriptTarget.Latest, true, grammar);
+    // The SDK removes an initial BOM from its text. Use one space of
+    // trivia so every UTF-16 position still indexes the original source.
+    const { file: oracle } = parseSDKSource(name, source.replace(/^\ufeff/, " "));
     expect(file.text).toBe(source);
     expect(file.isDeclarationFile).toBe(oracle.isDeclarationFile);
     expect(
@@ -188,26 +182,12 @@ test("JSDoc callable types cannot replace method body views", () => {
     ordinary() { return true; }
   }`;
   const file = parser.parse("methods.js", source, "js");
-  const oracle = ts5.createSourceFile(
-    "methods.js",
-    source,
-    ts5.ScriptTarget.Latest,
-    true,
-    ts5.ScriptKind.JS,
-  );
+  // Pin actual body text independently of the SDK's JSDoc body view.
   const native = file.statements.nodes[0]!;
-  const expected = oracle.statements[0]!;
-  if (!ts.isClassDeclaration(native) || !ts5.isClassDeclaration(expected))
-    throw new Error("expected class");
-  expect(
-    native.members.nodes.map((member) =>
-      member.body === undefined ? undefined : getTextOfNode(member.body),
-    ),
-  ).toEqual(
-    expected.members.map((member) =>
-      ts5.isMethodDeclaration(member) ? member.body?.getText() : undefined,
-    ),
-  );
+  if (!ts.isClassDeclaration(native)) throw new Error("expected class");
+  expect(native.members.nodes.map(member => getTextOfNode(member.body!))).toEqual([
+    '{ return "first"; }', "{ return 2; }", '{ return "third"; }', "{ return true; }",
+  ]);
   for (const member of native.members.nodes) {
     expect(member.body?.kind).toBe(ts.SyntaxKind.Block);
     expect(member.body?.parent).toBe(member);

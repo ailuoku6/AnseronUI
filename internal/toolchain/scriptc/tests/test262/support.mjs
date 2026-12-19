@@ -1,9 +1,9 @@
+import * as ts from "../../scripts/typescript.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { load, JSON_SCHEMA } from "js-yaml";
-import ts from "typescript";
 
 export const directory = fileURLToPath(new URL(".", import.meta.url));
 export const vendorRoot = join(directory, "vendor");
@@ -151,7 +151,7 @@ export function exclusion(source, meta, variant, islands = false) {
   if (meta.flags.some((flag) => flag.startsWith("CanBlock"))) return "host:agents";
   const unsupportedIncludes = meta.includes.filter((name) => !adaptedIncludes.has(name));
   if (unsupportedIncludes.length) return `harness-includes:${unsupportedIncludes.join(",")}`;
-  const sf = ts.createSourceFile("test.js", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const sf = ts.parse("test.js", source);
   let reason;
   const propertyHelper = meta.includes.includes("propertyHelper.js");
   const typedArrayHelper = meta.includes.includes("testTypedArray.js");
@@ -290,8 +290,18 @@ export function prepareIsland(source, asyncTest = false, marker = completion, in
 /** `host:script-environment` also covers ESM syntax; only a CommonJS-shaped
  * test can be replayed as a script inside its island. */
 export function scriptEnvironment(source) {
-  const sf = ts.createSourceFile("test.js", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-  return !ts.isExternalModule(sf);
+  const sf = ts.parse("test.js", source);
+  return !sf.externalModuleIndicator;
+}
+
+function normalizeDiagnostic(d) {
+  return { ...d, start: d.pos, length: d.end - d.pos, messageText: d.text };
+}
+
+function syntaxErrors(name, text) {
+  const session = ts.sourceProject(name, text);
+  try { return session.program.getSyntacticDiagnostics(session.source.fileName).map(normalizeDiagnostic); }
+  finally { session.close(); }
 }
 
 function parseDiagnostics(source, variant) {
@@ -299,16 +309,16 @@ function parseDiagnostics(source, variant) {
   const prepared = prepare(source, false, completion, variant);
   const sourceStart = prepared.indexOf(source);
   const sourceEnd = sourceStart + source.length;
-  const file = ts.createSourceFile(variant === "sloppy" ? "main.cjs" : "main.js", prepared, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
+  const diagnostics = syntaxErrors(variant === "sloppy" ? "main.cjs" : "main.js", prepared);
   const raw = variant === "sloppy"
-    ? ts.createSourceFile("test.js", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS).parseDiagnostics
+    ? syntaxErrors("test.js", source)
     : [];
-  return file.parseDiagnostics.filter((diagnostic) =>
+  return diagnostics.filter((diagnostic) =>
     diagnostic.start >= sourceStart && diagnostic.start < sourceEnd &&
     (variant === "strict" || raw.some((item) =>
       item.start === diagnostic.start - sourceStart &&
-      ts.flattenDiagnosticMessageText(item.messageText, "\n") ===
-        ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"))));
+      item.messageText ===
+        diagnostic.messageText)));
 }
 
 // TypeScript reports these JavaScript grammar and early errors in its semantic
@@ -541,20 +551,12 @@ export function earlyErrorDiagnostics(source, variant) {
   const end = start + source.length;
   const suffix = variant === "sloppy" ? "main.cjs" : "main.js";
   const fileName = join(directory, "__test262_parse__", suffix);
-  const isMain = (path) => path.replaceAll("\\", "/").endsWith(`/__test262_parse__/${suffix}`);
-  const options = {
-    allowJs: true, checkJs: true, noEmit: true, noLib: true, types: [],
-    strict: true, target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext,
-  };
-  const host = ts.createCompilerHost(options);
-  host.fileExists = isMain;
-  host.readFile = (path) => isMain(path) ? prepared : undefined;
-  host.getSourceFile = (path, languageVersion) =>
-    isMain(path) ? ts.createSourceFile(path, prepared, languageVersion, true) : undefined;
-  const program = ts.createProgram([fileName], options, host);
-  const file = program.getSourceFile(fileName);
-  if (!file) return [];
-  return program.getSemanticDiagnostics(file).filter((diagnostic) =>
+  const session = ts.sourceProject(fileName, prepared, { checkJs: true, strict: true, target: "esnext", module: "esnext" });
+  const file = session.source;
+  let diagnostics;
+  try { diagnostics = session.program.getSemanticDiagnostics(fileName); }
+  finally { session.close(); }
+  return diagnostics.map(normalizeDiagnostic).filter((diagnostic) =>
     earlyErrorCodes.has(diagnostic.code) && diagnostic.start >= start && diagnostic.start < end &&
     !(variant === "sloppy" && (diagnostic.code === 1214 || diagnostic.code === 1215)) &&
     (earlyErrorSites.get(diagnostic.code)?.(file, variant, diagnostic) ?? true));
@@ -607,7 +609,7 @@ export function matchesParseNegative(outcome, source, variant = "strict") {
     reported.code === "SC0001" &&
     reported.loc?.file?.endsWith(variant === "sloppy" ? "/main.cjs" : "/main.js") &&
     reported.loc.start === parsed.start &&
-    messageCore(reported.message) === messageCore(ts.flattenDiagnosticMessageText(parsed.messageText, "\n")));
+    messageCore(reported.message) === messageCore(parsed.messageText));
   return parseDiagnostics(source, variant).some(matches) || earlyErrorDiagnostics(source, variant).some(matches);
 }
 

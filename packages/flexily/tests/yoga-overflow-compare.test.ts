@@ -11,12 +11,10 @@ import { describe, test, expect, beforeAll } from "vitest"
 import * as Flexily from "../src/index.js"
 import initYoga, { type Yoga } from "yoga-wasm-web"
 import { readFileSync } from "node:fs"
-import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
+import { createRequire } from "node:module"
 
 let yoga: Yoga
-const __dirname = dirname(fileURLToPath(import.meta.url))
-const wasmPath = join(__dirname, "../node_modules/yoga-wasm-web/dist/yoga.wasm")
+const wasmPath = createRequire(import.meta.url).resolve("yoga-wasm-web/dist/yoga.wasm")
 
 beforeAll(async () => {
   const wasmBuffer = readFileSync(wasmPath)

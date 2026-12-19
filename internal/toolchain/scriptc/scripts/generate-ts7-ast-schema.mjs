@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { generateAstViews } from "./generate-ts7-ast-views.mjs";
 
 // The binary AST is an unstable TypeScript protocol. Generate its constants
-// from the installed, pinned package; never translate TypeScript 5 numbers.
+// from the installed, pinned package; keep SDK numeric values.
 const root = fileURLToPath(new URL("..", import.meta.url));
 const require = createRequire(join(root, "packages/compiler/package.json"));
 const packageRoot = dirname(require.resolve("typescript/package.json"));
@@ -20,7 +20,7 @@ const { NodeFlags } = require(join(packageRoot, "dist/enums/nodeFlags.js"));
 const { ModifierFlags } = require(join(packageRoot, "dist/enums/modifierFlags.js"));
 
 // The frontend's runtime enum surface is part of the same pinned protocol.
-// Emit real enum declarations so member types retain the TS7/TS5 fence and
+// Emit real enum declarations so member types retain nominal type checks and
 // reverse lookups keep the SDK's last-alias spelling.
 const enumNames = [
   "InternalSymbolName",

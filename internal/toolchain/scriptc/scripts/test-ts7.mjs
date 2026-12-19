@@ -23,17 +23,6 @@ if (process.argv.includes("--baselines-only")) {
   process.exit(0);
 }
 
-const ALLOWED_TYPESCRIPT5_IMPORTS = new Set([
-  "packages/compiler/src/frontend/comptime-node.ts",
-  "packages/compiler/src/frontend/jsx-source.test.ts",
-  "packages/compiler/src/frontend/ts7/world-check.ts",
-  "packages/compiler/src/frontend/ts7/source-parser.test.ts",
-  "packages/compiler/src/node-islands/effect-gate.ts",
-  "packages/compiler/src/library/semantic-source.ts",
-  "packages/compiler/test/ts7/harness.ts",
-  "packages/compiler/test/ts7/resolver-parity.test.ts",
-]);
-
 function sourceFilesUnder(dir) {
   const files = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -44,7 +33,7 @@ function sourceFilesUnder(dir) {
   return files;
 }
 
-const importPattern = /(?:from\s+|import\s*\()\s*["']typescript5["']/;
+const importPattern = /(?:from\s+|import\s*\()\s*["']typescript\d+(?:\/[^"']*)?["']/;
 const actualImports = new Set(
   [
     ...sourceFilesUnder(resolve(repoRoot, "packages/compiler/src")),
@@ -54,14 +43,8 @@ const actualImports = new Set(
     .map((path) => relative(repoRoot, path).replaceAll("\\", "/")),
 );
 
-const missing = [...ALLOWED_TYPESCRIPT5_IMPORTS].filter((path) => !actualImports.has(path));
-const unexpected = [...actualImports].filter((path) => !ALLOWED_TYPESCRIPT5_IMPORTS.has(path));
-if (missing.length > 0 || unexpected.length > 0) {
-  if (missing.length > 0)
-    console.error(`Stale TypeScript 5 island allowlist entries:\n${missing.join("\n")}`);
-  if (unexpected.length > 0)
-    console.error(`Unexpected TypeScript 5 imports:\n${unexpected.join("\n")}`);
-  process.exit(1);
+if (actualImports.size) {
+  throw new Error("Unexpected TypeScript aliases in " + [...actualImports].join(", "));
 }
 
 const compilerPackage = JSON.parse(

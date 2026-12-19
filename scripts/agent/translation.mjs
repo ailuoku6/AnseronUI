@@ -1,4 +1,6 @@
-import ts from 'typescript';
+import { SymbolFlags } from 'typescript/unstable/sync';
+import * as ts from 'typescript/unstable/ast';
+import { parseSource, syntaxChildren } from './syntax.mjs';
 
 // Decode both sides independently. Never run the app or splice source text into Lean.
 const jsx = (n) => ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n) || ts.isJsxFragment(n);
@@ -203,11 +205,11 @@ const hosts = new Set(['View', 'Text', 'TextInput', 'RichText', 'ScrollView']);
 function hostName(tag, checker) {
   if (!tag || !checker) return;
   let sym = checker.getSymbolAtLocation(tag);
-  if (sym?.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
+  if (sym?.flags & SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
   if (
     hosts.has(sym?.name) &&
     sym.declarations?.some((d) =>
-      d.getSourceFile().fileName.replaceAll('\\', '/').endsWith('/packages/ui/src/index.ts'),
+      d.path.replaceAll('\\', '/').endsWith('/packages/ui/src/index.ts'),
     )
   )
     return sym.name;
@@ -314,20 +316,9 @@ function programIR(file, target, checker, sites, devtools) {
       return walk(n.expression);
     // Include syntax tokens (operators, modifiers, omitted for-loop slots).
     // A printer may add statement terminators and trailing separators.
-    const kids = n.getChildren();
+    const kids = syntaxChildren(n);
     if (!kids.length) return [n.kind, n.getText()];
-    return [
-      n.kind,
-      ...kids
-        .filter(
-          (c, i) =>
-            !(
-              i === kids.length - 1 &&
-              (c.kind === ts.SyntaxKind.SemicolonToken || c.kind === ts.SyntaxKind.CommaToken)
-            ),
-        )
-        .map(walk),
-    ];
+    return [n.kind, ...kids.map(k => typeof k === 'string' ? ['tokens', k] : walk(k))];
   }
   const tree = statements.map(walk);
   requireShape(!plans.size, file, 'unused plan');
@@ -357,14 +348,8 @@ function encode(tree, intern) {
   return ops;
 }
 export function translation(file, output, optimized = false, checker, devtools = false) {
-  const target = ts.createSourceFile(
-    file.fileName + '.ts',
-    output,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.TS,
-  );
-  requireShape(!target.parseDiagnostics.length, target, 'lowered TS parse error');
+  const { file: target, diagnostics } = parseSource(file.fileName + '.ts', output);
+  requireShape(!diagnostics.length, target, 'lowered TS parse error');
   const sites = new Set();
   const source = programIR(file, false, optimized ? checker : undefined, sites, devtools);
   if (!source.count) return null;

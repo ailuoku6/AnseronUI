@@ -4,7 +4,7 @@
  * text, span — the full structured diagnostic) and module evaluation
  * order (baselines/order-parity/, one file per fixture).
  *
- * The baselines were recorded from the typescript@5.9.3 program.ts lane at
+ * The baselines were recorded from the original program.ts lane at
  * the phase-4 flip commit — the last commit where both frontends shipped —
  * after the phase-2/3 parity sweeps held the two lanes byte-identical over
  * this same entry set. So "matches the baseline" IS "matches 5.9.3",
@@ -12,7 +12,7 @@
  *
  * ── tsgo UPGRADE PLAYBOOK ────────────────────────────────────────────────
  * This suite (order-parity here; parity.test.ts / resolver-parity.test.ts /
- * facade.test.ts against the live typescript5 island) is the canary lane
+ * facade.test.ts against the pinned TS7 SDK) is the canary lane
  * for bumping the "typescript" (tsgo) dependency:
  *  1. Bump the pin in packages/compiler/package.json, pnpm install,
  *     pnpm build (world-check.ts must still refuse cross-world objects).

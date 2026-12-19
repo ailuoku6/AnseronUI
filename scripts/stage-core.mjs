@@ -2,7 +2,7 @@ import { debugBuildOptions, instrumentSource } from '../packages/devtools/instru
 import { readdir, readFile, writeFile, mkdir, rm } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { resolve, relative, dirname, join } from 'node:path';
-import ts from 'typescript';
+import { globSync } from 'node:fs';
 import { lowerTSX, createCompileProgram } from '../packages/ui-compiler/src/index.ts';
 import { originalSource, replaceMapped, sourceMapComment } from '../packages/ui-compiler/src/source-map.ts';
 import { coreSourceDirs, coreFingerprint, frameworkFingerprint, businessFingerprint } from './core-inputs.mjs';
@@ -48,7 +48,7 @@ function stagedPath(path) {
  return join('__external__', identity, relative(base, absolute));
 }
 for (const plugin of config.npmPlugins ?? []) aliases.set(plugin.name, stagedPath(plugin.entry));
-const compileProgram = mode === 'business' ? createCompileProgram(coreSourceDirs(config).flatMap(dir => ts.sys.readDirectory(resolve(root, dir), ['.ts', '.tsx'], ['**/node_modules/**'])), {
+const compileProgram = mode === 'business' ? createCompileProgram(coreSourceDirs(config).flatMap(dir => globSync('**/*.{ts,tsx}', { cwd: resolve(root, dir), exclude: ['**/node_modules/**'] }).map(file => resolve(root, dir, file))), {
  baseUrl: root, paths: { 'anseronui': ['packages/ui/src/index.ts'], 'anseronui/ui': ['packages/ui/src/index.ts'], '@anseronui/ui': ['packages/ui/src/index.ts'] }
 }) : undefined;
 const optimizationReports = [];
@@ -89,7 +89,8 @@ async function copy(path, outputPath = stagedPath(path)) {
  }
 }
 const sourceFingerprint = coreFingerprint(root, configPath);
-for(const dir of coreSourceDirs(mode === 'framework' ? { sourceDirs: [] } : config)) await copy(dir);
+try { for(const dir of coreSourceDirs(mode === 'framework' ? { sourceDirs: [] } : config)) await copy(dir); }
+finally { compileProgram?.dispose(); }
 const imports = config.pages.map((page, i) => `import { ${page.export} as page${i} } from './${stagedPath(page.source).replace(/\.tsx$/, '.js')}';`).join('\n');
 const entry = mode === 'framework' ? `export { version, execute, dispose } from './packages/core/src/kernel.js';\n` : `import { BusinessRuntime } from './packages/core/src/business-runtime.js';
 import { BusinessWire } from './packages/core/src/wire.js';

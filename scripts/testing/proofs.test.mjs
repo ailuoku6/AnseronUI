@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import ts from 'typescript';
+import { parseSource } from '../agent/syntax.mjs';
 import { checkReplay, generate } from './generate-replay.mjs';
 import { properties } from '../agent/properties.mjs';
 import { translation } from '../agent/translation.mjs';
 
-const source = (code) => ts.createSourceFile('view.tsx', code, ts.ScriptTarget.Latest, true);
+const source = (code) => parseSource('view.tsx', code).file;
 const mutate = (from, to) => generate((path) => readFileSync(path, 'utf8').replace(from, to));
 
 test('Replay is reproducible and sensitive to predicates, control flow and unsupported syntax', () => {
@@ -100,7 +100,7 @@ test('Actual compiler variants preserve aliases, nested operand counts, slots an
   const { register } = await import('tsx/esm/api');
   const unregister = register();
   try {
-    const { lowerTSX } = await import('../../packages/ui-compiler/src/index.ts');
+    const { lowerTSX, createCompileProgram } = await import('../../packages/ui-compiler/src/index.ts');
     const fileName = '/test/page.tsx',
       ui = '/test/packages/ui/src/index.ts';
     const sources = new Map([
@@ -110,41 +110,30 @@ test('Actual compiler variants preserve aliases, nested operand counts, slots an
         'import {View as Box, Text, definePage} from "./packages/ui/src/index"; function Page({n}:{n:number}){return <Box opacity={n} visible><Text>{n}</Text><Box/></Box>} definePage("home", Page);',
       ],
     ]);
-    const options = {
-      noLib: true,
-      moduleResolution: ts.ModuleResolutionKind.Node10,
-      jsx: ts.JsxEmit.Preserve,
-    };
-    const host = ts.createCompilerHost(options);
-    host.fileExists = (name) => sources.has(name);
-    host.directoryExists = () => true;
-    host.readFile = (name) => sources.get(name);
-    host.getSourceFile = (name) =>
-      sources.has(name)
-        ? ts.createSourceFile(name, sources.get(name), ts.ScriptTarget.Latest, true)
-        : undefined;
-    const program = ts.createProgram([fileName, ui], options, host);
-    const file = program.getSourceFile(fileName);
-    for (const optimize of [true, false])
-      for (const devtools of [true, false]) {
-        const result = lowerTSX(file.text, fileName, { program, optimize, devtools });
-        assert.equal(
-          result.optimizations.some((p) => p.mode === 'template'),
-          optimize,
-        );
-        const pair = (code) => translation(file, code, optimize, program.getTypeChecker(), devtools);
-        const { src, out } = pair(result.source);
-        assert.deepEqual(src, out);
-        assert.deepEqual(
-          src.map((op) => op[2]),
-          [0, 0, 2, 1],
-        );
-        if (optimize) {
-          assert.throws(() => pair(result.source.replace('input: 1', 'input: 0')), /slot order/);
-          assert.notDeepEqual(pair(result.source.replace('tag: "View"', 'tag: "Text"')).out, src);
+    const compilation = createCompileProgram([fileName, ui], { noLib: true, module: 'esnext', moduleResolution: 'bundler' }, Object.fromEntries(sources));
+    try {
+      const file = compilation.getSourceFile(fileName);
+      for (const optimize of [true, false])
+        for (const devtools of [true, false]) {
+          const result = lowerTSX(file.text, fileName, { program: compilation, optimize, devtools });
+          assert.equal(
+            result.optimizations.some((p) => p.mode === 'template'),
+            optimize,
+          );
+          const pair = (code) => translation(file, code, optimize, compilation.getTypeChecker(), devtools);
+          const { src, out } = pair(result.source);
+          assert.deepEqual(src, out);
+          assert.deepEqual(
+            src.map((op) => op[2]),
+            [0, 0, 2, 1],
+          );
+          if (optimize) {
+            assert.throws(() => pair(result.source.replace('input: 1', 'input: 0')), /slot order/);
+            assert.notDeepEqual(pair(result.source.replace('tag: "View"', 'tag: "Text"')).out, src);
+          }
+          if (devtools) assert.notDeepEqual(pair(result.source.replace('"Page"', '"Wrong"')).out, src);
         }
-        if (devtools) assert.notDeepEqual(pair(result.source.replace('"Page"', '"Wrong"')).out, src);
-      }
+    } finally { compilation.dispose(); }
   } finally {
     unregister();
   }

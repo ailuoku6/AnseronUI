@@ -48,14 +48,12 @@
  *
  * Everything else (calls of the package's own functions, IIFEs, `this`,
  * conditionals, loops, `try`, TypeScript's and Babel's interop helpers)
- * keeps the module eager. Only strings cross this TypeScript 5 parser
- * island. */
+ * keeps the module eager. The TS7 syntax session only receives source text. */
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { dirname, resolve } from "node:path";
-import type ts from "typescript5";
-
-const require = createRequire(import.meta.url);
+import * as ts from "typescript/unstable/ast";
+import { parseSDKSource } from "../frontend/ts7/sdk-source.js";
 
 /** Builtins whose loading has no effect (no warnings, no state). */
 const PURE_BUILTINS = new Set([
@@ -203,7 +201,6 @@ class Refusal extends Error {}
 /** The static effect gate over the module at `entry` and every file it
  * loads. */
 export function effectGate(entry: string): EffectGateResult {
-  const parser = require("typescript5") as typeof ts;
   const done = new Set<string>();
   const queue = [entry];
   while (queue.length > 0) {
@@ -211,7 +208,7 @@ export function effectGate(entry: string): EffectGateResult {
     if (done.has(file)) continue;
     done.add(file);
     try {
-      checkFile(parser, file, (next) => {
+      checkFile(ts, file, (next) => {
         if (!done.has(next)) queue.push(next);
       });
     } catch (e) {
@@ -226,13 +223,8 @@ function checkFile(parser: typeof ts, file: string, load: (file: string) => void
   const text = readFileSync(file, "utf8");
   if (file.endsWith(".json")) return;
   const esm = isEsm(file);
-  const sf = parser.createSourceFile(
-    file,
-    text,
-    parser.ScriptTarget.Latest,
-    true,
-    parser.ScriptKind.JS,
-  );
+  const { file: sf, valid } = parseSDKSource(file, text);
+  if (!valid) throw new Refusal("invalid JavaScript syntax");
   const SK = parser.SyntaxKind;
   const refuse = (node: ts.Node, what: string): never => {
     const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
@@ -242,7 +234,7 @@ function checkFile(parser: typeof ts, file: string, load: (file: string) => void
   /** Whether reading a class's static members can run code: it has a
    * static accessor, or extends a class other than one of this file's
    * plain classes or a global constructor. */
-  const runsOnRead = (c: ts.ClassLikeDeclaration): boolean =>
+  const runsOnRead = (c: ts.ClassDeclaration | ts.ClassExpression): boolean =>
     (c.heritageClauses ?? []).some(
       (h) =>
         h.token === SK.ExtendsKeyword &&
@@ -255,8 +247,7 @@ function checkFile(parser: typeof ts, file: string, load: (file: string) => void
     c.members.some(
       (m) =>
         (parser.isGetAccessorDeclaration(m) || parser.isSetAccessorDeclaration(m)) &&
-        parser.canHaveModifiers(m) &&
-        (parser.getModifiers(m) ?? []).some((x) => x.kind === SK.StaticKeyword),
+        "modifiers" in m && (m.modifiers ?? []).some((x) => x.kind === SK.StaticKeyword),
     );
 
   // Top-level bindings and what they hold. A class whose member reads can
@@ -309,7 +300,7 @@ function checkFile(parser: typeof ts, file: string, load: (file: string) => void
   function bindNames(name: ts.BindingName, kind: "module" | "value"): void {
     if (parser.isIdentifier(name)) locals.set(name.text, kind);
     else
-      for (const el of name.elements) if (!parser.isOmittedExpression(el)) bindNames(el.name, kind);
+      for (const el of name.elements) if (el.name) bindNames(el.name, kind);
   }
   function isRequireish(e: ts.Expression): boolean {
     while (parser.isPropertyAccessExpression(e) || parser.isParenthesizedExpression(e))
@@ -372,7 +363,7 @@ function checkFile(parser: typeof ts, file: string, load: (file: string) => void
     e.expression.text === "require" &&
     !locals.has("require") &&
     e.arguments.length === 1 &&
-    parser.isStringLiteralLike(e.arguments[0]!);
+    (parser.isStringLiteral(e.arguments[0]!) || parser.isNoSubstitutionTemplateLiteral(e.arguments[0]!));
 
   const pure = (e: ts.Expression): void => {
     switch (e.kind) {
@@ -410,6 +401,7 @@ function checkFile(parser: typeof ts, file: string, load: (file: string) => void
               primitive(p.name.expression, "a computed key");
             pure(p.initializer);
           } else if (parser.isShorthandPropertyAssignment(p)) {
+            if (!parser.isIdentifier(p.name)) return refuse(p, "invalid shorthand");
             pure(p.name);
           } else if (parser.isMethodDeclaration(p)) {
             if (parser.isComputedPropertyName(p.name))
@@ -572,19 +564,19 @@ function checkFile(parser: typeof ts, file: string, load: (file: string) => void
         primitiveConsts.add(d.name.text);
   }
 
-  function checkClass(c: ts.ClassLikeDeclaration): void {
-    const decorated = parser.canHaveDecorators(c) && (parser.getDecorators(c)?.length ?? 0) > 0;
+  function checkClass(c: ts.ClassDeclaration | ts.ClassExpression): void {
+    const decorated = "modifiers" in c && c.modifiers?.some(parser.isDecorator);
     if (decorated) refuse(c, "a decorated class");
     for (const h of c.heritageClauses ?? []) for (const t of h.types) pure(t.expression);
-    for (const m of c.members) {
+    for (const member of c.members) {
+      const m = member as ts.Node & { name?: ts.PropertyName; modifiers?: readonly ts.ModifierLike[] };
       if (parser.isClassStaticBlockDeclaration(m)) refuse(m, "a class static block");
-      if (parser.canHaveDecorators(m) && (parser.getDecorators(m)?.length ?? 0) > 0)
+      if ("modifiers" in m && m.modifiers?.some(parser.isDecorator))
         refuse(m, "a decorated class member");
-      if (m.name !== undefined && parser.isComputedPropertyName(m.name))
+      if ("name" in m && m.name !== undefined && parser.isComputedPropertyName(m.name))
         primitive(m.name.expression, "a computed key");
       const isStatic =
-        parser.canHaveModifiers(m) &&
-        (parser.getModifiers(m) ?? []).some((x) => x.kind === SK.StaticKeyword);
+        "modifiers" in m && (m.modifiers ?? []).some((x) => x.kind === SK.StaticKeyword);
       if (isStatic && parser.isPropertyDeclaration(m) && m.initializer !== undefined)
         pure(m.initializer);
     }
@@ -687,7 +679,7 @@ function checkFile(parser: typeof ts, file: string, load: (file: string) => void
             parser.isIdentifier(n) ||
             n.elements.every(
               (el) =>
-                parser.isOmittedExpression(el) ||
+                !el.name ||
                 (el.initializer === undefined &&
                   el.dotDotDotToken === undefined &&
                   noDefaults(el.name)),
@@ -696,7 +688,7 @@ function checkFile(parser: typeof ts, file: string, load: (file: string) => void
           const keys = (n: ts.BindingName): void => {
             if (parser.isIdentifier(n)) return;
             for (const el of n.elements) {
-              if (parser.isOmittedExpression(el)) continue;
+              if (!el.name) continue;
               if (el.propertyName !== undefined && parser.isComputedPropertyName(el.propertyName))
                 primitive(el.propertyName.expression, "a computed key");
               keys(el.name);
@@ -726,7 +718,7 @@ function checkFile(parser: typeof ts, file: string, load: (file: string) => void
           callee.name.text === "defineProperty" &&
           e.arguments.length === 3 &&
           definePropertyTarget(e.arguments[0]!) &&
-          parser.isStringLiteralLike(e.arguments[1]!)
+          (parser.isStringLiteral(e.arguments[1]!) || parser.isNoSubstitutionTemplateLiteral(e.arguments[1]!))
         ) {
           checkDescriptor(e.arguments[2]!);
           return;

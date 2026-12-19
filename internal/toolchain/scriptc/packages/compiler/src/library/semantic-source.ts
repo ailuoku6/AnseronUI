@@ -1,10 +1,8 @@
 import { InternalCompilerError } from "../errors.js";
 import { createHash } from "node:crypto";
-import { createRequire } from "node:module";
+import { parseSDKSource } from "../frontend/ts7/sdk-source.js";
 import { extname } from "node:path";
-import type ts from "typescript5";
-
-const require = createRequire(import.meta.url);
+import * as ts from "typescript/unstable/ast";
 
 interface SemanticToken {
   kind: "token" | "comment";
@@ -36,18 +34,12 @@ function semanticTokens(path: string, source: string): SemanticToken[] | null {
   // both syntax validity (including a shebang's byte-zero requirement) and
   // exact regular-expression spans, then keep the cheap scanner for trivia
   // equivalence and location mapping.
-  const parser = require("typescript5") as typeof ts;
-  const sourceFile = parser.createSourceFile(path, source, parser.ScriptTarget.Latest, true);
-  const parseDiagnostics = (
-    sourceFile as ts.SourceFile & {
-      parseDiagnostics: readonly ts.Diagnostic[];
-    }
-  ).parseDiagnostics;
-  if (parseDiagnostics.length > 0) return null;
+  const { file: sourceFile, valid } = parseSDKSource(path, source);
+  if (!valid) return null;
   const regexEnds = new Map<number, number>();
   const collectRegex = (node: ts.Node): void => {
-    if (parser.isRegularExpressionLiteral(node)) regexEnds.set(node.getStart(sourceFile), node.end);
-    parser.forEachChild(node, collectRegex);
+    if (ts.isRegularExpressionLiteral(node)) regexEnds.set(node.getStart(sourceFile), node.end);
+    node.forEachChild(collectRegex);
   };
   collectRegex(sourceFile);
 

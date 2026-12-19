@@ -4,7 +4,7 @@
  * strings and node:fs — no AST, checker, or enum objects from either
  * TypeScript world cross this module, so both lanes may share it.
  *
- * The contract is PARITY with typescript@5.9.3's answers under scriptc's
+ * The contract is PARITY with the pinned TS7 resolver's answers under scriptc's
  * fixed resolution options plus the active project's normalized `paths`
  * mappings (moduleResolution bundler, allowJs, checkJs, resolveJsonModule,
  * allowImportingTsExtensions — program.ts's COMPILER_OPTIONS): candidate
@@ -56,7 +56,7 @@ function realpathOr(path: string): string {
 /** TypeScript exposes resolved file names in its platform-independent path
  * spelling, including on Windows where node:path and node:fs use `\\`.
  * Keep native paths while probing, then normalize every resolver answer at
- * the boundary so TS5 and TS7 callers observe the same contract. */
+ * the boundary so all callers observe the same contract. */
 function normalizeResolvedPath(path: string): string {
   return path.replaceAll("\\", "/");
 }

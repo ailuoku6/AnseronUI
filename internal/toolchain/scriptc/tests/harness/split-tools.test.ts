@@ -1,3 +1,4 @@
+import * as ts from "../../scripts/typescript.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
@@ -12,7 +13,6 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
 import { afterEach, expect, test } from "vitest";
 
 // The repository root supplies typescript and oxfmt to the split tools.
@@ -53,18 +53,7 @@ function run(script: string, args: string[], repo: string): void {
 
 /** Type errors in the checkout's files. */
 function diagnostics(dir: string): string[] {
-  const parsed = ts.getParsedCommandLineOfConfigFile(
-    join(dir, "tsconfig.json"),
-    {},
-    {
-      ...ts.sys,
-      onUnRecoverableConfigFileDiagnostic: () => {},
-    },
-  );
-  const program = ts.createProgram(parsed!.fileNames, parsed!.options);
-  return ts
-    .getPreEmitDiagnostics(program)
-    .map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
+  return ts.diagnostics(ts.openProject([], {}, {}, false, join(dir, "tsconfig.json")));
 }
 
 test("split-methods keeps an import a staying method uses as a shorthand property", () => {

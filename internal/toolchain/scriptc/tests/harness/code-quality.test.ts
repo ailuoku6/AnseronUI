@@ -48,17 +48,17 @@ test("compiler import fences reject cross-layer and cross-parser imports", () =>
     ["packages/compiler/src/backend/probe.ts", "../frontend/program.js"],
     ["packages/compiler/src/backend/native/driver.ts", "../native-toolchain.js"],
     ["packages/compiler/src/backend/native/contracts.ts", "../../frontend/program.js"],
-    ["packages/compiler/src/backend/native/tool-identity.ts", "typescript5"],
+    ["packages/compiler/src/backend/native/tool-identity.ts", "typescript6"],
     ["packages/compiler/src/frontend/probe.ts", "../backend/llvm/emitter.js"],
     ["packages/compiler/src/frontend/lowering/probe.ts", "../../ir/validate.js"],
     ["packages/compiler/src/frontend/cjs-lexer.ts", "../ir/validate.js"],
-    ["packages/compiler/src/ir/probe.ts", "typescript5"],
-    ["packages/compiler/src/frontend/ts7/probe.ts", "typescript5/lib/typescript.js"],
+    ["packages/compiler/src/ir/probe.ts", "typescript6"],
+    ["packages/compiler/src/frontend/ts7/probe.ts", "typescript6/lib/typescript.js"],
     ["packages/compiler/src/frontend/npm.ts", "../backend/llvm/emitter.js"],
     ["packages/compiler/src/frontend/lowering/call-arguments.ts", "./lower-calls.js"],
     ["packages/compiler/src/frontend/lowering/call-signatures.ts", "../../ir/validate.js"],
     ["packages/compiler/src/frontend/lowering/generic-functions.ts", "../../backend/targets.js"],
-    ["packages/compiler/src/frontend/lowering/native-ffi.ts", "typescript5"],
+    ["packages/compiler/src/frontend/lowering/native-ffi.ts", "typescript6"],
     ["packages/compiler/src/frontend/lowering/containers/array-callbacks.ts", "./array-methods.js"],
     [
       "packages/compiler/src/frontend/lowering/containers/callback-arguments.ts",
@@ -68,11 +68,11 @@ test("compiler import fences reject cross-layer and cross-parser imports", () =>
       "packages/compiler/src/frontend/lowering/containers/indexed-objects.ts",
       "../../../backend/targets.js",
     ],
-    ["packages/compiler/src/frontend/lowering/containers/for-of.ts", "typescript5"],
+    ["packages/compiler/src/frontend/lowering/containers/for-of.ts", "typescript6"],
     ["packages/compiler/src/frontend/lowering/builtins/filesystem.ts", "./module-calls.js"],
     ["packages/compiler/src/frontend/lowering/builtins/arguments.ts", "../../../ir/validate.js"],
     ["packages/compiler/src/frontend/lowering/builtins/crypto.ts", "../../../backend/targets.js"],
-    ["packages/compiler/src/frontend/lowering/builtins/module-bindings.ts", "typescript5"],
+    ["packages/compiler/src/frontend/lowering/builtins/module-bindings.ts", "typescript6"],
   ] as const;
   for (const [name, specifier] of cases)
     source(work, name, `export { value } from "${specifier}";\n`);
@@ -120,7 +120,7 @@ test("IR imports and the explicit parser islands remain usable", () => {
     "frontend/npm-static-bundled-cjs.ts",
     "library/semantic-source.ts",
   ])
-    source(work, `packages/compiler/src/${name}`, 'export { value } from "typescript5";\n');
+    source(work, `packages/compiler/src/${name}`, 'export { value } from "typescript6";\n');
   const result = run("oxlint", work, ["--deny-warnings", "packages"]);
   expect(result.status, result.stdout + result.stderr).toBe(0);
 });

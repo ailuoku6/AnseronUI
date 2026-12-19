@@ -1,3 +1,4 @@
+import * as ts from "./typescript.mjs";
 import { createRequire } from "node:module";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -6,10 +7,9 @@ import { join } from "node:path";
  * The build-time parser reads declarations only; no parser joins the client. */
 export function generateAstViews(root, packageRoot, version, check) {
   const require = createRequire(join(root, "package.json"));
-  const ts = require("typescript");
   const read = (name) => readFileSync(join(packageRoot, "dist/ast", name), "utf8");
   const parse = (name, source = read(name)) =>
-    ts.createSourceFile(name, source, ts.ScriptTarget.Latest, true);
+    ts.parse(name, source);
   const generated = parse("ast.generated.d.ts");
   const header = [
     `// Generated from typescript@${version} by scripts/generate-ts7-ast-schema.mjs.`,
@@ -67,7 +67,7 @@ export function generateAstViews(root, packageRoot, version, check) {
       if (name === "SyntaxList" && key === "children") type = "NodeArray<Node>";
       // A declaration's modifiers are a modifier list, with their flags.
       if (key === "modifiers") type = type.replace("NodeArray<", "ModifierArray<");
-      if (member.questionToken) type += " | undefined";
+      if (member.postfixToken?.kind === ts.SyntaxKind.QuestionToken) type += " | undefined";
       fields.set(key, `  readonly ${key}: ${type};`);
     }
     return fields;

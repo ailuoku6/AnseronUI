@@ -179,7 +179,7 @@ export function setupStandalone(configPath, { prepareCompiler = false } = {}) {
     throw new Error(`Missing dependency ${name}; reinstall app dependencies with optional dependencies enabled.`);
   }
   // Resolve actual dependency locations, including nested node_modules trees.
-  const dependencyPaths = ['typescript', 'tsx', 'vite', 'yaml', 'scriptc', 'pnpm', 'pngjs', '@types/node',
+  const dependencyPaths = ['typescript', 'json5', 'tsx', 'vite', 'yaml', 'scriptc', 'pnpm', 'pngjs', '@types/node',
     `@scriptc/llvm-${toolchainHost}`, `@scriptc/runtime-${toolchainHost}`, '@scriptc/runtime-wasm32-wasi']
     .flatMap(name => {
       try { return [[name, dependencyDirectory(name)]]; }

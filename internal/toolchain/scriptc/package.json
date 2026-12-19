@@ -52,7 +52,7 @@
     "smol-toml": "1.7.1",
     "three": "0.186.1",
     "tsx": "^4.19.0",
-    "typescript": "5.9.3",
+    "typescript": "7.0.2",
     "vercel": "58.1.0",
     "vitest": "^3.0.0"
   }

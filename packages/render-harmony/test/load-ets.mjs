@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { createRequire } from 'node:module';
-import ts from 'typescript';
+import { transpile } from '../../../scripts/testing/transpile.ts';
 
 // Execute the shipped ArkTS service logic against explicitly supplied OS adapters.
 // Actual ArkTS compatibility is verified separately by the API 21 HAP build.
@@ -12,7 +12,7 @@ export function loadETS(name, mocks = {}, globals = {}) {
     if (cache.has(path)) return cache.get(path).exports;
     const module = { exports: {} }; cache.set(path, module);
     const source = readFileSync(path, 'utf8');
-    const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, esModuleInterop: true } });
+    const outputText = transpile(source);
     const localRequire = specifier => {
       if (Object.hasOwn(mocks, specifier)) return mocks[specifier];
       if (specifier.startsWith('.')) return load(resolve(dirname(path), specifier + '.ets'));

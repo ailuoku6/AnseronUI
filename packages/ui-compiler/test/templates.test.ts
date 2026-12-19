@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import ts from 'typescript';
+import { transpile } from '../../../scripts/testing/transpile.js';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -12,10 +12,10 @@ function compile(source: string, optimize = true, devtools = false) {
   const dir = mkdtempSync(join(tmpdir(), 'anseronui-template-')), file = join(dir, 'page.tsx');
   writeFileSync(file, source);
   try {
-    const program = createCompileProgram([file], { baseUrl: resolve('.'), paths: { '@anseronui/ui': ['packages/ui/src/index.ts'] } });
+    using program = createCompileProgram([file], { baseUrl: resolve('.'), paths: { '@anseronui/ui': ['packages/ui/src/index.ts'] } });
     const result = lowerTSX(source, file, { program, optimize, devtools });
     expect(result.diagnostics).toEqual([]);
-    const js = ts.transpileModule(result.source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
+    const js = transpile(result.source);
     const exports: { [key: string]: any } = {};
     new Function('require', 'exports', js)((name: string) => name.endsWith('jsx-runtime') ? jsx : ui, exports);
     return { ...result, exports };

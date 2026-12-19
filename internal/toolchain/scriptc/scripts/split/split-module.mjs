@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as ts from "../typescript.mjs";
 /* Split a large TypeScript module into files by a manifest of top-level
  * declaration names, as a pure move.
  *
@@ -38,8 +39,7 @@
  * so the same manifest applies to an edited copy of the module. */
 import { readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, posix } from "node:path";
-import { createRequire } from "node:module";
-import { confine, confineHost } from "./confine.mjs";
+import { confine } from "./confine.mjs";
 import { formatFiles } from "./format.mjs";
 
 const [command, configPath, ...flags] = process.argv.slice(2);
@@ -58,13 +58,11 @@ const configFiles = confine(dirname(resolve(configPath)));
 // The manifest path is relative to the config file.
 config.manifest = resolve(dirname(resolve(configPath)), flag("--manifest") ?? config.manifest);
 const toolsDir = resolve(flag("--tools") ?? config.repo ?? process.cwd());
-const require = createRequire(join(toolsDir, "package.json"));
-const ts = require("typescript");
 const modulePath = join(repo, config.module);
 const moduleDir = dirname(modulePath);
 
 function parse(text, path = modulePath) {
-  return ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  return ts.parse(path, text);
 }
 
 /* ── extract ─────────────────────────────────────────────────────────── */
@@ -154,23 +152,9 @@ function inTypePosition(node) {
  * each declaration's references (local names and import bindings), each
  * marked type-only when every reference sits in a type position. */
 function analyze(text) {
-  const sf = parse(text);
-  const host = confineHost(ts.createCompilerHost({}), checkout);
-  const tsconfigPath = join(repo, config.tsconfig);
-  checkout.check(tsconfigPath);
-  const tsconfig = ts.getParsedCommandLineOfConfigFile(
-    tsconfigPath,
-    {},
-    { ...confineHost(ts.sys, checkout), onUnRecoverableConfigFileDiagnostic: () => {} },
-  );
-  const options = { ...tsconfig.options, noEmit: true };
-  const realGet = host.getSourceFile;
-  host.getSourceFile = (fileName, lang, ...rest) =>
-    resolve(fileName) === modulePath ? sf : realGet.call(host, fileName, lang, ...rest);
-  const program = ts.createProgram([modulePath], options, host);
-  const checker = program.getTypeChecker();
-  const source = program.getSourceFile(modulePath);
-
+  checkout.check(join(repo, config.tsconfig));
+  const { source, checker, close } = ts.sourceProject(modulePath, text);
+  try {
   const imports = new Map(); // binding name -> { decl, spec, kind, typeOnly }
   const statements = [];
   for (const st of source.statements) {
@@ -237,7 +221,7 @@ function analyze(text) {
           let sym = checker.getSymbolAtLocation(node);
           if (ts.isShorthandPropertyAssignment(parent))
             sym = checker.getShorthandAssignmentValueSymbol(parent);
-          const decl = sym?.declarations?.[0];
+          const decl = sym?.declarations?.[0]?.resolve();
           if (decl && decl.getSourceFile() === source) {
             const typePos = inTypePosition(node);
             let target;
@@ -271,6 +255,7 @@ function analyze(text) {
     s.refs = refs;
   }
   return { source, statements, imports };
+  } finally { close(); }
 }
 
 /* ── plan ────────────────────────────────────────────────────────────── */

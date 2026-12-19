@@ -1,5 +1,3 @@
-import ts from "typescript";
-
 /** Build-time provenance only. Never included in the application runtime. */
 export interface MappedSource {
   source: string;
@@ -20,53 +18,22 @@ function lineStarts(text: string): number[] {
   return starts;
 }
 
-/** The pinned TypeScript printer can emit maps without erasing TypeScript types. */
-export function printMapped(file: ts.SourceFile, input: MappedSource): MappedSource {
-  // These printer APIs are internal in TS 5.9; keep this adapter isolated and tested.
-  const api = ts as unknown as {
-    createTextWriter(newline: string): { getText(): string };
-    createSourceMapGenerator(host: object, file: string, root: string, directory: string, options: object): { toJSON(): { mappings: string } };
-  };
-  const writer = api.createTextWriter("\n");
-  const map = api.createSourceMapGenerator({ getCurrentDirectory: () => "", getCanonicalFileName: (x: string) => x }, file.fileName, "", "", {});
-  const printer = ts.createPrinter({ newLine: ts.NewLineKind.LineFeed }) as ts.Printer & { writeFile(file: ts.SourceFile, writer: unknown, map: unknown): void };
-  printer.writeFile(file, writer, map);
-  const source = writer.getText();
-  const starts = lineStarts(source), previousStarts = lineStarts(input.source);
-  const offsets = new Array<number>(source.length).fill(-1);
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  let sourceIndex = 0, sourceLine = 0, sourceColumn = 0;
-  for (const [line, encoded] of map.toJSON().mappings.split(";").entries()) {
-    let column = 0;
-    const segments: Array<[number, number]> = [];
-    for (const segment of encoded.split(",")) {
-      if (!segment) continue;
-      const values: number[] = [];
-      let value = 0, shift = 0;
-      for (const char of segment) {
-        const digit = alphabet.indexOf(char);
-        if (digit < 0) throw new Error("Invalid printer source map");
-        value += (digit & 31) * 2 ** shift;
-        if (digit & 32) shift += 5;
-        else { values.push(value & 1 ? -(value >>> 1) : value >>> 1); value = 0; shift = 0; }
-      }
-      column += values[0];
-      let original = -1;
-      if (values.length >= 4) {
-        sourceIndex += values[1]; sourceLine += values[2]; sourceColumn += values[3];
-        if (sourceIndex === 0) original = input.offsets[(previousStarts[sourceLine] ?? input.source.length) + sourceColumn] ?? -1;
-      }
-      segments.push([column, original]);
-    }
-    const start = starts[line];
-    if (start === undefined) continue;
-    for (let i = 0; i < segments.length; i++) {
-      const [column, original] = segments[i];
-      const end = i + 1 < segments.length ? start + segments[i + 1][0] : (starts[line + 1] ?? source.length);
-      offsets.fill(original, start + column, end);
+/** Generated punctuation has no origin. Copied ranges retain exact UTF-16 positions. */
+export type Fragment = string | { start: number; end: number } | Fragment[];
+export function emitMapped(input: MappedSource, fragment: Fragment): MappedSource {
+  const offsets: number[] = [], chunks: string[] = [];
+  function emit(part: Fragment): void {
+    if (Array.isArray(part)) part.forEach(emit);
+    else if (typeof part === 'string') {
+      chunks.push(part);
+      for (let i = 0; i < part.length; i++) offsets.push(-1);
+    } else {
+      chunks.push(input.source.slice(part.start, part.end));
+      for (let i = part.start; i < part.end; i++) offsets.push(input.offsets[i]);
     }
   }
-  return { ...input, source, offsets };
+  emit(fragment);
+  return { ...input, source: chunks.join(''), offsets };
 }
 
 /** Apply explicit edits, retaining unchanged provenance and marking inserted code as generated. */

@@ -4,7 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { contracts } from '../agent/contracts.mjs';
 import { matrix, platforms, evidence, source } from './contracts.mjs';
-import ts from 'typescript';
+import * as ts from 'typescript/unstable/ast';
+import { parseSource } from '../agent/syntax.mjs';
 const cli = (...args) => {
   const run = spawnSync(process.execPath, ['scripts/anseronui.mjs', ...args, '--json'], { encoding: 'utf8' });
   assert.equal(run.status, 0, run.stdout + run.stderr);
@@ -12,12 +13,7 @@ const cli = (...args) => {
 };
 test('API catalogue covers component exports and registered contract IDs are unique', () => {
   const { exports, components } = cli('describe');
-  const f = ts.createSourceFile(
-    'ui.ts',
-    readFileSync('packages/ui/src/index.ts', 'utf8'),
-    ts.ScriptTarget.Latest,
-    true,
-  );
+  const { file: f } = parseSource('ui.ts', readFileSync('packages/ui/src/index.ts', 'utf8'));
   for (const s of f.statements)
     if (
       ts.isFunctionDeclaration(s) &&

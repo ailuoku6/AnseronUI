@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import * as ts from "../typescript.mjs";
 /* Move a group of LlEmitter fields into a feature's state object, as a
  * deterministic rewrite (the same config gives the same result on any
  * version of the tree, which the rehoming tool relies on).
@@ -25,7 +26,6 @@
  * setup function); the tool appends the interface and key to it. */
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { createRequire } from "node:module";
 import { confine } from "./confine.mjs";
 import { formatFiles } from "./format.mjs";
 
@@ -38,8 +38,6 @@ const flag = (name) => {
 };
 const repo = resolve(flag("--repo") ?? process.cwd());
 const toolsDir = resolve(flag("--tools") ?? process.cwd());
-const require = createRequire(join(toolsDir, "package.json"));
-const ts = require("typescript");
 const modulePath = join(repo, config.module);
 const dir = join(repo, config.dir);
 // Every read and write stays inside the checkout, or for the templates, the
@@ -49,7 +47,7 @@ const checkout = confine(repo);
 // Adds an import line after the file's first block of imports (up to a
 // blank line or other code).
 const addImport = (text, line) => {
-  const sf = ts.createSourceFile("x.ts", text, ts.ScriptTarget.Latest, true);
+  const sf = ts.parse("x.ts", text);
   let last;
   for (const s of sf.statements) {
     if (!ts.isImportDeclaration(s)) break;
@@ -74,7 +72,7 @@ for (const [file, template] of Object.entries(config.create ?? {})) {
 }
 let moduleText = checkout.read(modulePath);
 for (const group of config.groups) {
-  const sf = ts.createSourceFile(modulePath, moduleText, ts.ScriptTarget.Latest, true);
+  const sf = ts.parse(modulePath, moduleText);
   const cls = sf.statements.find((s) => ts.isClassDeclaration(s) && s.name?.text === config.class);
   if (!cls) throw new Error(`no class ${config.class}`);
   const wanted = new Set(group.fields);

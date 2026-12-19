@@ -61,8 +61,8 @@
           {
             "patterns": [
               {
-                "group": ["typescript5", "typescript5/**"],
-                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
+                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
+                "message": "Use the pinned TypeScript 7 SDK.",
               },
             ],
           },
@@ -85,8 +85,8 @@
                 "message": "frontend must not import IR validation; use the shared builtin and intrinsic signatures.",
               },
               {
-                "group": ["typescript5", "typescript5/**"],
-                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
+                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
+                "message": "Use the pinned TypeScript 7 SDK.",
               },
             ],
           },
@@ -105,8 +105,8 @@
                 "message": "backend must not import frontend; use the IR interface.",
               },
               {
-                "group": ["typescript5", "typescript5/**"],
-                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
+                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
+                "message": "Use the pinned TypeScript 7 SDK.",
               },
             ],
           },
@@ -130,8 +130,8 @@
                 "message": "backend must not import frontend; use the IR interface.",
               },
               {
-                "group": ["typescript5", "typescript5/**"],
-                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
+                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
+                "message": "Use the pinned TypeScript 7 SDK.",
               },
             ],
           },
@@ -167,8 +167,8 @@
                 "message": "frontend must not import IR validation; use the shared builtin and intrinsic signatures.",
               },
               {
-                "group": ["typescript5", "typescript5/**"],
-                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
+                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
+                "message": "Use the pinned TypeScript 7 SDK.",
               },
             ],
           },
@@ -196,8 +196,8 @@
                 "message": "frontend must not import IR validation; use the shared builtin and intrinsic signatures.",
               },
               {
-                "group": ["typescript5", "typescript5/**"],
-                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
+                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
+                "message": "Use the pinned TypeScript 7 SDK.",
               },
             ],
           },
@@ -225,8 +225,8 @@
                 "message": "frontend must not import IR validation; use the shared builtin and intrinsic signatures.",
               },
               {
-                "group": ["typescript5", "typescript5/**"],
-                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
+                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
+                "message": "Use the pinned TypeScript 7 SDK.",
               },
             ],
           },
@@ -234,7 +234,7 @@
       },
     },
     {
-      // Only strings and offsets cross these TypeScript 5 parser islands.
+      // Only strings and offsets cross the SDK parser boundary.
       "files": [
         "packages/compiler/src/frontend/npm.ts",
         "packages/compiler/src/frontend/cjs-lexer.ts",

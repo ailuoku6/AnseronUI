@@ -588,7 +588,7 @@ class JsxRewriter {
     }
     if (development) {
       if (key === undefined) this.emit(", void 0");
-      const { line, column } = lineAndColumn(this.text, node.pos);
+      const { line, column } = lineAndColumn(this.text, node.getStart(this.sf));
       this.fileNameLocal ??= this.uniqueName("_jsxFileName");
       this.emit(
         `, ${isStatic}, { fileName: ${this.fileNameLocal}, lineNumber: ${line}, columnNumber: ${column} }, `,

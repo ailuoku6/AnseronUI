@@ -5,7 +5,7 @@ import type { IrReader, IrWriter } from "./codec.js";
 
 /** A digest of the coders below: an encoding written with other coders is
  * refused instead of misread, also after a change that keeps IR_VERSION. */
-export const IR_CODEC_LAYOUT = "38fbaf504aaf737f";
+export const IR_CODEC_LAYOUT = "a876086c3baf9b8a";
 
 /** Writes `mod` field by field (codec.ts describes the bytes). */
 export function encodeIrModule(w: IrWriter, mod: IrModule): void {
@@ -27,7 +27,7 @@ export function decodeIrFunction(r: IrReader): IrFunction {
 const KEYS0: readonly string[] = ["irVersion","sourceFile","functions","classes","globals","records","unions","entry","workers","declBoundary","inferredFactFiles","declOrigins","lifetimeRegions","foreignElementKeys","recordLinks","threadSlotKeys","bytesHeadersMutable","freezableArrays","sloppyDynWrites","untypedIntegrity","commonJsEntry","nodeIsland","ffiImports","lib","contracts","int32ArrayCandidates","wasmModules","wasmUntranslated","wasmCustomSections"];
 const KEYS1: readonly string[] = ["name","sourceName","displayName","ownsPrototype","params","returnType","locals","captures","classCaptures","body","loc","jsEntry","tier","speculativeDispatch","fastRead","plainLoops","async","generator","asyncCacheGlobal","asyncCycleCacheGlobal"];
 const KEYS2: readonly string[] = ["libnode","nodeVersion","modules"];
-const KEYS3: readonly string[] = ["profileName","prefix","initSymbol","sinkRegisterSymbol","collectSymbol","resultResetSymbol","threadInstances","callbackRegisterSymbol","callbacks","exports","trapOverlays","identity"];
+const KEYS3: readonly string[] = ["asyncEmbedding","profileName","prefix","initSymbol","sinkRegisterSymbol","collectSymbol","resultResetSymbol","threadInstances","callbackRegisterSymbol","callbacks","exports","trapOverlays","identity"];
 const KEYS4: readonly string[] = ["int32Fields","int32Params","int32Returns","int32Locals","int32Elements","noThrow","acyclic","immortalGlobals","programLifetime","inlineArrays"];
 const KEYS5: readonly string[] = ["kind","elem","optionalElements"];
 const KEYS6: readonly string[] = ["kind"];
@@ -233,8 +233,8 @@ const KEYS205: readonly string[] = ["test","body"];
 const KEYS206: readonly string[] = ["field","globalId"];
 const KEYS207: readonly string[] = ["field","wellKnown"];
 const KEYS208: readonly string[] = ["tag","values"];
-const KEYS209: readonly string[] = ["context"];
-const KEYS210: readonly string[] = ["callback"];
+const KEYS209: readonly string[] = ["callback"];
+const KEYS210: readonly string[] = ["context"];
 const KEYS211: readonly string[] = ["callback"];
 const KEYS212: readonly string[] = ["arg","what"];
 const KEYS213: readonly string[] = ["key","value"];
@@ -651,6 +651,11 @@ function decT11(r: IrReader): NonNullable<IrModule["ffiImports"]> {
 
 function encIrLibSection(w: IrWriter, v: IrLibSection): void {
   w.keys(Object.keys(v), KEYS3);
+  if (v.asyncEmbedding === undefined) w.byte(0);
+  else {
+    w.byte(1);
+    w.bool(v.asyncEmbedding);
+  }
   w.str(v.profileName);
   w.str(v.prefix);
   w.str(v.initSymbol);
@@ -685,19 +690,20 @@ function encIrLibSection(w: IrWriter, v: IrLibSection): void {
   }
 }
 function decIrLibSection(r: IrReader): IrLibSection {
-  const f0 = r.str();
+  const f0 = r.tag(2, "IrModule.lib.asyncEmbedding") === 0 ? undefined : r.bool();
   const f1 = r.str();
   const f2 = r.str();
   const f3 = r.str();
-  const f4 = r.tag(2, "IrModule.lib.collectSymbol") === 0 ? null : r.str();
-  const f5 = r.tag(2, "IrModule.lib.resultResetSymbol") === 0 ? null : r.str();
-  const f6 = r.bool();
-  const f7 = r.tag(2, "IrModule.lib.callbackRegisterSymbol") === 0 ? undefined : r.str();
-  const f8 = r.tag(2, "IrModule.lib.callbacks") === 0 ? undefined : decT31(r);
-  const f9 = decT32(r);
-  const f10 = decT33(r);
-  const f11 = r.tag(2, "IrModule.lib.identity") === 0 ? undefined : decIrLibIdentity(r);
-  const o: IrLibSection = { profileName: f0, prefix: f1, initSymbol: f2, sinkRegisterSymbol: f3, collectSymbol: f4, resultResetSymbol: f5, threadInstances: f6, ...(f7 !== undefined ? { callbackRegisterSymbol: f7 } : {}), ...(f8 !== undefined ? { callbacks: f8 } : {}), exports: f9, trapOverlays: f10, ...(f11 !== undefined ? { identity: f11 } : {}) };
+  const f4 = r.str();
+  const f5 = r.tag(2, "IrModule.lib.collectSymbol") === 0 ? null : r.str();
+  const f6 = r.tag(2, "IrModule.lib.resultResetSymbol") === 0 ? null : r.str();
+  const f7 = r.bool();
+  const f8 = r.tag(2, "IrModule.lib.callbackRegisterSymbol") === 0 ? undefined : r.str();
+  const f9 = r.tag(2, "IrModule.lib.callbacks") === 0 ? undefined : decT31(r);
+  const f10 = decT32(r);
+  const f11 = decT33(r);
+  const f12 = r.tag(2, "IrModule.lib.identity") === 0 ? undefined : decIrLibIdentity(r);
+  const o: IrLibSection = { ...(f0 !== undefined ? { asyncEmbedding: f0 } : {}), profileName: f1, prefix: f2, initSymbol: f3, sinkRegisterSymbol: f4, collectSymbol: f5, resultResetSymbol: f6, threadInstances: f7, ...(f8 !== undefined ? { callbackRegisterSymbol: f8 } : {}), ...(f9 !== undefined ? { callbacks: f9 } : {}), exports: f10, trapOverlays: f11, ...(f12 !== undefined ? { identity: f12 } : {}) };
   return o;
 }
 
@@ -4773,14 +4779,14 @@ function encIrFfiParam(w: IrWriter, v: IrFfiParam): void {
     w.str(v);
     return;
   }
-  if (typeof v === "object" && "context" in v) {
+  if (typeof v === "object" && "callback" in v && "id" in (v as { callback: object }).callback) {
     w.length(1);
-    encIrFfiContextParam(w, v as Extract<IrFfiParam, { context: unknown }>);
+    encIrFfiCallbackParam(w, v as Extract<IrFfiParam, { callback: { id: unknown } }>);
     return;
   }
-  if (typeof v === "object" && "callback" in v && "id" in (v as { callback: object }).callback) {
+  if (typeof v === "object" && "context" in v) {
     w.length(2);
-    encIrFfiCallbackParam(w, v as Extract<IrFfiParam, { callback: { id: unknown } }>);
+    encIrFfiContextParam(w, v as Extract<IrFfiParam, { context: unknown }>);
     return;
   }
   if (typeof v === "object" && "callback" in v && "release" in (v as { callback: object }).callback) {
@@ -4795,9 +4801,9 @@ function decIrFfiParam(r: IrReader): IrFfiParam {
     case 0:
       return r.str() as IrFfiParam;
     case 1:
-      return decIrFfiContextParam(r) as IrFfiParam;
-    case 2:
       return decIrFfiCallbackParam(r) as IrFfiParam;
+    case 2:
+      return decIrFfiContextParam(r) as IrFfiParam;
     case 3:
       return decIrFfiReleaseParam(r) as IrFfiParam;
   }
@@ -5003,23 +5009,23 @@ function decT78(r: IrReader): NonNullable<NonNullable<IrUnionDiscriminant["cases
   return o;
 }
 
-function encIrFfiContextParam(w: IrWriter, v: IrFfiContextParam): void {
-  w.keys(Object.keys(v), KEYS209);
-  w.str(v.context);
-}
-function decIrFfiContextParam(r: IrReader): IrFfiContextParam {
-  const f0 = r.str();
-  const o: IrFfiContextParam = { context: f0 };
-  return o;
-}
-
 function encIrFfiCallbackParam(w: IrWriter, v: IrFfiCallbackParam): void {
-  w.keys(Object.keys(v), KEYS210);
+  w.keys(Object.keys(v), KEYS209);
   encT88(w, v.callback);
 }
 function decIrFfiCallbackParam(r: IrReader): IrFfiCallbackParam {
   const f0 = decT88(r);
   const o: IrFfiCallbackParam = { callback: f0 };
+  return o;
+}
+
+function encIrFfiContextParam(w: IrWriter, v: IrFfiContextParam): void {
+  w.keys(Object.keys(v), KEYS210);
+  w.str(v.context);
+}
+function decIrFfiContextParam(r: IrReader): IrFfiContextParam {
+  const f0 = r.str();
+  const o: IrFfiContextParam = { context: f0 };
   return o;
 }
 

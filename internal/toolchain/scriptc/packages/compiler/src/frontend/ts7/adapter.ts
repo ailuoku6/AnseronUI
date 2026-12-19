@@ -1,5 +1,5 @@
 /* The frontend's ts.* surface uses scriptc's concrete native AST, semantic
- * objects and session lifecycle over the pinned TypeScript 7 protocol. It
+ * objects and session lifecycle over the pinned TypeScript 7 protocol.
  * Lowering modules use a namespace import to retain both values and types:
  *
  *     import * as ts from "./ts7/adapter.js";   // path per file
@@ -9,13 +9,10 @@
  *
  * Parser/checker services are injected by the client. Node convenience
  * constructors live in program-adapter.ts and are never re-exported here.
- * Syntax helpers use the native source parser; remaining TypeScript 5
- * transforms accept source strings and return world-neutral results.
- * scripts/test-ts7.mjs owns their exact import allowlist and world-check.ts
- * prevents their ASTs from entering this frontend.
+ * Syntax helpers use the native source parser. Compile-time evaluation
+ * uses isolated TS7 emit. The SDK AST stays separate from the adapter.
  *
  * APIs replaced by dedicated services:
- *   - ts.transpileModule — lower-comptime keeps 5.9.3 (island).
  *   - ts.resolveModuleName / ts.resolveTypeReferenceDirective — replaced by
  *     resolve.ts, the one resolver shared by the TypeScript 7 program graph
  *     and lowering.

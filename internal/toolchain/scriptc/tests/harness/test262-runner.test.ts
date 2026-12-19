@@ -1,5 +1,5 @@
+import * as ts from "../../scripts/typescript.mjs";
 import { join } from "node:path";
-import ts from "typescript";
 import { expect, test } from "vitest";
 import { boundedRun } from "../test262/execute.js";
 import {
@@ -138,26 +138,26 @@ test("a lifted script-environment variant keeps the script shape inside its isla
 
 test("the harness declares each name once and exports every name the island prelude reads", () => {
   const file = join(directory, "harness.ts");
-  const program = ts.createProgram([file], {
+  const { program, checker, close } = ts.openProject([file], {
     noEmit: true,
     strict: true,
-    target: ts.ScriptTarget.ES2022,
-    module: ts.ModuleKind.NodeNext,
-    moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    target: "es2022",
+    module: "nodenext",
+    moduleResolution: "nodenext",
     allowImportingTsExtensions: true,
   });
   const sf = program.getSourceFile(file)!;
   // Duplicate identifier, redeclared block-scoped variable or export, and
   // duplicate function implementation: each fails every executable variant.
   const duplicates = program
-    .getSemanticDiagnostics(sf)
+    .getSemanticDiagnostics(file)
     .filter((d) => [2300, 2323, 2393, 2451].includes(d.code))
-    .map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
+    .map((d) => d.text);
   expect(duplicates).toEqual([]);
-  const checker = program.getTypeChecker();
   const exported = new Set(
     checker.getExportsOfModule(checker.getSymbolAtLocation(sf)!).map((symbol) => symbol.name),
   );
+  close();
   const prelude = prepareIsland(source("description: names"), true, "MARK", [], true);
   const read = [...prelude.matchAll(/(?<![./\w])harness\.([A-Za-z_$][\w$]*)/g)].map(
     (match) => match[1]!,

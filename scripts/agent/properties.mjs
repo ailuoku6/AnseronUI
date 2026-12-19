@@ -1,4 +1,6 @@
-import ts from 'typescript';
+import { SymbolFlags } from 'typescript/unstable/sync';
+import * as ts from 'typescript/unstable/ast';
+import { parseSource } from './syntax.mjs';
 import {
   and,
   array,
@@ -24,10 +26,10 @@ import {
 import { pageUpdates } from './state-proof.mjs';
 
 function expression(text) {
-  const file = ts.createSourceFile('condition.ts', '(' + text + '\n)', ts.ScriptTarget.Latest, true);
+  const { file, diagnostics } = parseSource('condition.ts', '(' + text + '\n)');
   const [st] = file.statements;
   need(
-    !file.parseDiagnostics.length &&
+    !diagnostics.length &&
       file.statements.length === 1 &&
       ts.isExpressionStatement(st) &&
       ts.isParenthesizedExpression(st.expression),
@@ -38,6 +40,7 @@ function expression(text) {
 const tagsOf = (n) =>
   ts
     .getJSDocTags(n)
+    .map(t => ({ tagName: t.tagName, comment: ts.getTextOfJSDocComment(t.comment) }))
     .filter((t) =>
       ['prove', 'domain', 'invariant', 'initial', 'unroll', 'length', 'requires'].includes(t.tagName.text),
     );
@@ -143,8 +146,8 @@ function compile(fn, tags, checker) {
   function resolve(id, match) {
     const sym = checker?.getSymbolAtLocation(id);
     if (sym) {
-      const target = sym.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(sym) : sym;
-      const decl = target.declarations?.filter(match) ?? [];
+      const target = sym.flags & SymbolFlags.Alias ? checker.getAliasedSymbol(sym) : sym;
+      const decl = target.declarations?.map(d => d.resolve()).filter(d => d && match(d)) ?? [];
       if (
         decl.length === 1 &&
         !decl[0].getSourceFile().isDeclarationFile &&
@@ -180,7 +183,7 @@ function compile(fn, tags, checker) {
           need(
             checker
               .getSymbolAtLocation(t.typeName)
-              ?.declarations?.every((d) => d.getSourceFile().hasNoDefaultLib),
+              ?.declarations?.every((d) => /\/lib\.[^/]+\.d\.ts$/.test(d.path) && d.resolve()?.getSourceFile().isDeclarationFile),
             'expected standard ' + name,
           );
         if (name === 'Promise' && t.typeArguments?.length === 1) {
@@ -207,7 +210,7 @@ function compile(fn, tags, checker) {
         return record(
           t.members.map((m) => {
             need(
-              ts.isPropertySignature(m) &&
+              ts.isPropertySignatureDeclaration(m) &&
                 !m.questionToken &&
                 ts.isIdentifier(m.name) &&
                 m.name.text !== '__proto__',
@@ -378,7 +381,7 @@ function compile(fn, tags, checker) {
           const callback = delayed || ts.isArrowFunction(node);
           if (callback && ts.isIdentifier(node))
             need(!f.mutable.has(node.text), 'mutable callback capture ' + node.text);
-          ts.forEachChild(node, (child) => rejectCapture(child, callback));
+          node.forEachChild((child) => rejectCapture(child, callback));
         }
         rejectCapture(e);
       }
@@ -680,7 +683,7 @@ export function properties(file, checker) {
       }
       return;
     }
-    ts.forEachChild(n, inspect);
+    n.forEachChild(inspect);
   }
   inspect(file);
   return results;

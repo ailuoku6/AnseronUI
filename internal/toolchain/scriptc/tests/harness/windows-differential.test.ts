@@ -50,7 +50,8 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import ts5 from "typescript";
+import { emitSource } from "../../packages/compiler/src/frontend/ts7/emit.js";
+import typescript from "typescript/package.json" with { type: "json" };
 import { compile } from "@scriptc/compiler";
 import { requiresLibnode } from "./libnode.js";
 import { tscJsxOracleEntry, wantsTscJsx } from "./jsx-oracle.js";
@@ -240,12 +241,9 @@ function decOracleName(file: string): string {
  * the local path to ship. */
 function decOraclePath(file: string): string {
   const src = readFileSync(file, "utf8");
-  const out = ts5.transpileModule(src, {
-    compilerOptions: { target: ts5.ScriptTarget.ES2022, module: ts5.ModuleKind.ESNext },
-    fileName: file,
-  }).outputText;
+  const out = emitSource(src, "ts", { target: "es2022", module: "esnext" });
   const key = createHash("sha256")
-    .update(ts5.version)
+    .update(typescript.version)
     .update("\0")
     .update(src)
     .digest("hex")

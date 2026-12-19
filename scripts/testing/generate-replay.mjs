@@ -1,17 +1,18 @@
-import ts from 'typescript';
+import { relative } from 'node:path';
+import * as ts from 'typescript/unstable/ast';
+import { parseSource, syntaxChildren } from '../agent/syntax.mjs';
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const read = (path) => readFileSync(path, 'utf8');
-const printer = ts.createPrinter({ removeComments: true });
-const print = (n) => printer.printNode(ts.EmitHint.Unspecified, n, n.getSourceFile());
+const print = (n) => n.getText().replace(/\s+/g, ' ');
 function find(root, match) {
   const hits = [];
   function walk(n) {
     if (match(n)) hits.push(n);
-    ts.forEachChild(n, walk);
+    n.forEachChild(walk);
   }
   walk(root);
   return hits;
@@ -117,7 +118,7 @@ function guardedReads(n, scope, reads, known = new Set()) {
     }
     if (op === '&&' || op === '||') facts(n.left);
     guardedReads(n.right, scope, reads, next);
-  } else ts.forEachChild(n, (c) => guardedReads(c, scope, reads, known));
+  } else n.forEachChild((c) => guardedReads(c, scope, reads, known));
 }
 
 function decode(n, scope, reads) {
@@ -161,8 +162,8 @@ export function generate(load = read) {
     owners = new Map();
   function source(file, cls) {
     const path = 'packages/' + file + '.ts';
-    const unit = ts.createSourceFile(path, load(path), ts.ScriptTarget.Latest, true);
-    assert.equal(unit.parseDiagnostics.length, 0, path);
+    const { file: unit, diagnostics } = parseSource(path, load(path));
+    assert.equal(diagnostics.length, 0, path);
     const members = cls
       ? only(
           unit.statements.filter((n) => ts.isClassDeclaration(n) && n.name?.text === cls),
@@ -197,7 +198,7 @@ export function generate(load = read) {
     assert.equal(type, 'Bool', name);
     holes.set(n, name);
     lines.push(
-      '-- ' + n.getSourceFile().fileName + ' / ' + print(n).replace(/\s+/g, ' '),
+      '-- ' + relative(process.cwd(), n.getSourceFile().fileName).replaceAll('\\\\', '/') + ' / ' + print(n).replace(/\s+/g, ' '),
       'def ' + name + ' ' + params.join(' ') + ' : Bool :=',
       '  ' + term,
       '',
@@ -885,8 +886,8 @@ export function generate(load = read) {
     )
       return [n.kind, '"@anseronui/ui"'];
     if (holes.has(n)) return ['rule', holes.get(n)];
-    const children = n.getChildren();
-    return [n.kind, children.length ? children.map(skeleton) : n.getText()];
+    const children = syntaxChildren(n);
+    return [n.kind, children.length ? children.map(c => typeof c === 'string' ? c : skeleton(c)) : n.getText()];
   }
   for (const [key, n] of owners)
     contexts[key] = createHash('sha256')

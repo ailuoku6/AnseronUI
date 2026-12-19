@@ -1,6 +1,6 @@
+import * as ts from "./typescript.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,13 +12,11 @@ import { fileURLToPath } from "node:url";
 // index of the arm a runtime test picks. The byte format is in codec.ts.
 // `--check` fails when the file is stale.
 const root = fileURLToPath(new URL("..", import.meta.url));
-const require = createRequire(join(root, "package.json"));
-const ts = require("typescript");
 const irPath = join(root, "packages/compiler/src/ir/ir.ts");
 const target = join(root, "packages/compiler/src/ir/codec.generated.ts");
 
-const program = ts.createProgram([irPath], { strict: true, target: ts.ScriptTarget.ES2022 });
-const checker = program.getTypeChecker();
+const { program, checker, close } = ts.openProject([irPath], { strict: true, target: "es2022" });
+try {
 const source = program.getSourceFile(irPath);
 
 /** Exported type names of ir.ts, by the type they declare. */
@@ -38,7 +36,7 @@ ts.forEachChild(source, (node) => {
  * IrExpr's coder. */
 const exportedBy = new Map();
 for (const [type, name] of exported) {
-  const parts = type.isUnion() ? type.types : [type];
+  const parts = ts.isUnionType(type) ? type.getTypes() : [type];
   const key = parts
     .map((p) => p.id)
     .sort((a, b) => a - b)
@@ -63,13 +61,13 @@ const BOOLEAN = F.BooleanLike;
 /** An intersection no value has: `IrType & { kind: "record" }` distributes
  * over IrType's members, and all but one give `kind` two literal types. */
 function impossible(type) {
-  return type.isIntersection() && checker.typeToString(type) === "never";
+  return ts.isIntersectionType(type) && checker.typeToString(type) === "never";
 }
 
 /** The parts of `type` that are not null or undefined, and which of the two
  * it allows. */
 function split(type) {
-  const parts = type.isUnion() ? type.types : [type];
+  const parts = ts.isUnionType(type) ? type.getTypes() : [type];
   return {
     present: parts.filter((part) => (part.flags & (NULLISH | F.Never)) === 0 && !impossible(part)),
     nullable: parts.some((part) => (part.flags & F.Null) !== 0),
@@ -82,7 +80,7 @@ function kindOf(type) {
   const kind = checker.getPropertyOfType(type, "kind");
   if (kind === undefined) return null;
   const kindType = checker.getTypeOfSymbol(kind);
-  return kindType.isStringLiteral() ? kindType.value : null;
+  return ts.isStringLiteralType(kindType) ? kindType.value : null;
 }
 
 /** How a value of the non-nullish `parts` is coded. */
@@ -438,3 +436,5 @@ if (process.argv.includes("--check")) {
   if (readFileSync(target, "utf8") !== text)
     throw new Error("codec.generated.ts is stale; run node scripts/generate-ir-codec.mjs");
 } else writeFileSync(target, text);
+
+} finally { close(); }

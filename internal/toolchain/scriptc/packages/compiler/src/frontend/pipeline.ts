@@ -103,9 +103,8 @@ export type ProgramLoader = (
 /* ── the frontend, one pipeline shape ───────────────────────────────────
  * Load → preflight → lowering all ride the ONE tsgo program (program.ts +
  * lowering/ over the ts7 adapter) — the native TypeScript compiler is the
- * only frontend since the phase-4 flip retired the 5.9.3 pipeline
- * (typescript@5.9.3 survives solely behind the source-string parser and
- * transpilation islands enforced by scripts/test-ts7.mjs). Everything after
+ * only frontend. Syntax-only parsing and isolated emit use TS7 as well.
+ * Everything after
  * lowering is IR-world, so analyze() and compile() consume this one
  * Frontend shape. */
 export interface Frontend {
