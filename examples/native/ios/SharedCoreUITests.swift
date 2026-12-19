@@ -373,6 +373,8 @@ final class SharedCoreUITests: XCTestCase {
         }
         XCTAssertTrue(app.buttons["读取平台信息"].waitForExistence(timeout: 15))
         app.buttons["读取平台信息"].tap(); expect("extension-platform", "平台: iOS")
+        expect("canvas-status", "Canvas 已绘制")
+        print("AnseronUIContract:canvas.frame")
         let control = app.switches["demo-switch-control"]
         XCTAssertTrue(control.exists)
         control.tap(); expect("extension-value", "开关: on")

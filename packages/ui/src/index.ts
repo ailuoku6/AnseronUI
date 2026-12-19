@@ -1,3 +1,8 @@
+import { recordCanvas } from "./canvas.js";
+import type { CanvasDraw } from "./canvas.js";
+export { CanvasContext2D } from "./canvas.js";
+export type { CanvasDraw } from "./canvas.js";
+
 import { VariableHeightLayout } from "./virtual-layout.js";
 import type { NativeServices, HttpRequest, HttpResponse, SubscribeNative } from "./native-services.js";
 export * from "./native-services.js";
@@ -576,4 +581,42 @@ class VirtualListState {
   lastScroll = 0;
   lastScrollOffset = 0;
   renderLatency = 200;
+}
+
+export interface CanvasProps extends CommonProps { onDraw?: CanvasDraw; children?: never }
+export function Canvas(props: CanvasProps): HostElement {
+  return NativeComponent({ ...props, name: "AnseronUI.Canvas", nativeProps: recordCanvas(props.onDraw) });
+}
+
+/** Replace the whole picture without scheduling a component render. */
+export function drawCanvas(node: NodeHandle, draw: CanvasDraw): Promise<void> {
+  return node.invoke<void>("draw", recordCanvas(draw));
+}
+
+/** One frame in flight. Awaiting a draw applies backpressure without queuing ticks. */
+export function useAnimationFrame(callback: (timestamp: number, delta: number) => void | Promise<void>, enabled = true): void {
+  const services = useServices();
+  const latest = useRef(callback);
+  useEffect(() => { latest.current = callback; }, [callback]);
+  usePageEffect(() => {
+    if (!enabled) return;
+    let active = true;
+    const run = async (): Promise<void> => {
+      let last = -1;
+      while (active) {
+        try {
+          const now = await services.invoke<number>("AnseronUI.Frame", "next");
+          if (!active) return;
+          const tick = latest.current;
+          await tick(now, last < 0 ? 0 : Math.max(0, now - last));
+          last = now;
+        } catch (error) {
+          if (active) console.error("ANIMATION_FRAME_FAILED", String(error));
+          return;
+        }
+      }
+    };
+    void run();
+    return () => { active = false; };
+  }, [enabled]);
 }

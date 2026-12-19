@@ -94,6 +94,23 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
             DispatchQueue.main.async { continuation.resume() }
         }
     }
+    func testCanvasPictureAndClear() throws {
+        let view = CanvasView(frame: CGRect(x: 0, y: 0, width: 4, height: 4))
+        let picture: [Double] = [8, 0, 0, 4, 4, 0xff0000ff, 7, 0, 0, 2, 4]
+        try view.setProps(["commands": picture])
+        XCTAssertThrowsError(try view.setProps(["commands": [8.0, 0.0]]))
+        let space = CGColorSpaceCreateDeviceRGB()
+        let context = try XCTUnwrap(CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8,
+            bytesPerRow: 16, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        UIGraphicsPushContext(context)
+        view.draw(view.bounds)
+        UIGraphicsPopContext()
+        let bytes = try XCTUnwrap(context.data).assumingMemoryBound(to: UInt8.self)
+        XCTAssertEqual(bytes[3], 0)
+        XCTAssertEqual(bytes[12], 255)
+        XCTAssertEqual(bytes[15], 255)
+    }
+
     func testWorkerCoalescesPendingMotionWithoutCrossingGestureBoundaries() async throws {
         let entered = expectation(description: "worker blocked before startup")
         let processed = expectation(description: "all gesture input processed")

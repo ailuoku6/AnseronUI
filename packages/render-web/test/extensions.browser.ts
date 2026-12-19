@@ -6,7 +6,7 @@ import { BrowserNativeServices } from '../src/native-services.js';
 import { BrowserReferenceHost } from '../src/index.js';
 import { extensionsPage } from '../../../examples/extensions/page.js';
 
-export async function verifyExtensions(): Promise<void> {
+export async function verifyExtensions(): Promise<{ contracts: string[] }> {
   await verifyRouting();
   let disposed = 0;
   const root = document.createElement('div'); root.style.width='390px'; root.style.height='844px'; document.body.append(root);
@@ -25,6 +25,14 @@ export async function verifyExtensions(): Promise<void> {
   const tick = async () => {for(let i=0;i<48;i++){await Promise.resolve();await host.flush();}};
   const tap = async (title: string) => {const button=[...root.querySelectorAll<HTMLElement>('[role="button"]')].find(button=>button.textContent===title);assert(button,'missing button '+title+' DOM='+root.innerHTML+' diagnostics='+JSON.stringify(host.diagnostics));button!.click();await tick();};
   await host.mount('extensions',390,844);
+  for (let i = 0; i < 60 && node('canvas-status').textContent !== 'Canvas 已绘制'; i++) {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    await tick();
+  }
+  assert(node('canvas-status').textContent === 'Canvas 已绘制', 'frame callback and draw acknowledgement');
+  const canvas = node('canvas-preview') as HTMLCanvasElement;
+  const pixel = (x: number) => [...canvas.getContext('2d')!.getImageData(x*devicePixelRatio, 30*devicePixelRatio, 1, 1).data].join(',');
+  assert(pixel(100) === '80,227,176,255' && pixel(30) === '21,48,75,255', 'second frame replaces first circle');
   await tap('读取平台信息'); assert(node('extension-platform').textContent==='平台: WebKit','module JSON result');
   const control=node('extension-switch') as HTMLInputElement;
   control.checked=true;control.dispatchEvent(new Event('change'));await tick();
@@ -110,5 +118,5 @@ export async function verifyExtensions(): Promise<void> {
     const timed = native.call('http', 'request', { url: 'https://anseronui.test/wait', timeout: 1 }, new AbortController().signal);
     try { await timed; throw new Error('request did not timeout'); } catch (error) { assert(String(error).includes('TIMEOUT'), 'timeout distinct from cancellation'); }
   } finally { window.fetch = originalFetch; native.dispose(); }
-
+  return {contracts: ['AnseronUIContract:canvas.frame']};
 }

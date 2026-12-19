@@ -1,3 +1,4 @@
+import { displaySync } from '@kit.ArkGraphics2D';
 // ANSERONUI_DEVTOOLS_BEGIN
 import { image } from '@kit.ImageKit';
 // ANSERONUI_DEVTOOLS_END
@@ -416,6 +417,15 @@ export class HarmonyHost {
           this.ui.runScopedTask(() => { result = native.invokeView(this.renderer, args.nodeId!, p.method!, JSON.stringify(args.args ?? null)); });
           Promise.resolve<Object | null>(result ?? null).then(value => complete(true, value)).catch((error: Error) => complete(false, serviceError(error)));
         }
+      } else if (p.module === 'AnseronUI.Frame' && p.method === 'next') {
+        const clock = displaySync.create();
+        const stop = (): void => { clock.stop(); clock.off('frame'); };
+        cancelOperation = stop;
+        clock.on('frame', (frame: displaySync.IntervalInfo) => {
+          stop();
+          complete(true, frame.timestamp / 1000000);
+        });
+        clock.start();
       } else if (p.module === 'timer' && p.method === 'sleep') {
         const ms = args.milliseconds!;
         if (!Number.isFinite(ms) || ms < 0 || ms > 2147483647) throw new Error('INVALID_ARGUMENT: milliseconds');
@@ -517,6 +527,7 @@ export class HarmonyHost {
     let methods: string[] = [];
     switch (module) {
       case 'storage': case 'secureStorage': methods = ['get', 'set', 'remove', 'keys', 'clear']; break;
+      case 'AnseronUI.Frame': methods = ['next']; break;
       case 'timer': methods = ['sleep']; break;
       case 'http': methods = ['getText', 'request']; break;
       case 'router': methods = ['push', 'replace', 'back', 'pop', 'current', 'getParams']; break;

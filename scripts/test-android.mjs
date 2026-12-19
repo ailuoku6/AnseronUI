@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import {readFileSync,readdirSync,statSync} from 'node:fs';
+import {existsSync,readFileSync,readdirSync,statSync} from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { command, withHTTPFixture } from './testing/process.mjs';
@@ -19,17 +19,24 @@ const env = { ...process.env, ANDROID_SERIAL: device, JAVA_HOME: java, ANSERONUI
 console.log(`Android instrumentation: ${device} (${abi})`);
 await command('npm', ['run', 'build:android'], { env });
 const start=Date.now();
-await withHTTPFixture(async () => {
+const deviceRun = withHTTPFixture(async () => {
   await command(adb, ['-s', device, 'reverse', 'tcp:5174', 'tcp:5174']);
   try { await command('examples/native/android/gradlew', ['-p', 'examples/native/android', `-PanseronuiAbi=${abi}`, ':app:connectedDebugAndroidTest', '--console=plain', '--no-daemon'], { env }); }
   finally { await command(adb, ['-s', device, 'reverse', '--remove', 'tcp:5174']); }
 });
 
 const tests='examples/native/android/app/build/outputs/androidTest-results/connected';
-const passed=readdirSync(tests,{recursive:true}).some(f=>{
+const passed=name=>readdirSync(tests,{recursive:true}).some(f=>{
   const path=join(tests,f);
-  return f.endsWith('.xml')&&statSync(path).mtimeMs>=start&&/<testcase[^>]*name="testComponentContracts"[^>]*(?:\/>|>\s*<\/testcase>)/.test(readFileSync(path,'utf8'));
+  return f.endsWith('.xml')&&statSync(path).mtimeMs>=start&&new RegExp(`<testcase[^>]*name="${name}"[^>]*(?:/>|>\\s*</testcase>)`).test(readFileSync(path,'utf8'));
 });
-if(!passed)throw Error('Missing successful Android contract testcase');
+// Retain evidence from the canvas test even if a different instrumentation test fails.
+try {
+  await deviceRun;
+} finally {
+  if (existsSync(tests) && passed('testNativeExtensions')) console.log('AnseronUIContract:canvas.frame');
+}
+if (!passed('testNativeExtensions')) throw Error('Missing successful Android canvas testcase');
+if(!passed('testComponentContracts'))throw Error('Missing successful Android contract testcase');
 // This single instrumentation method asserts this fixed set. New cases require an explicit assertion.
 for (const id of ['view.resize','text.update','rich.spans','button.disabled','input.controlled','scroll.offset','image.load','video.mount','native.switch','date.controlled','list.jump','fragment.children']) console.log('AnseronUIContract:'+id);

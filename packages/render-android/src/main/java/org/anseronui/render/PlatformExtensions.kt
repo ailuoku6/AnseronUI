@@ -24,6 +24,7 @@ class AndroidPlatformExtensions(
     val subscriptions: Map<String, NativeEventSource> = emptyMap()
 ) {
     val components: Map<String, NativeComponentFactory> = components.toMutableMap().apply {
+        putIfAbsent("AnseronUI.Canvas") { context, _ -> CanvasView(context) }
         putIfAbsent("AnseronUI.DateTimePicker") { context, emit -> AndroidDateTimePicker(context, emit) }
     }
 }

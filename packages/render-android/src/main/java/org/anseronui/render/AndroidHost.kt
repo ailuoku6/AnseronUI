@@ -393,7 +393,9 @@ class AndroidHost(
                 return
             }
             // ANSERONUI_DEVTOOLS_END
-            val cancel = if (module == "__view") {
+            val cancel = if (module == "AnseronUI.Frame" && method == "next") {
+                nextFrame(completion)
+            } else if (module == "__view") {
                 val request = args as JSONObject
                 renderer.invoke(request.getLong("nodeId"), method, request.opt("args"), completion)
             } else if (module == "router") {

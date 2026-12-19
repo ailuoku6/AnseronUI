@@ -567,7 +567,7 @@ class RenderViewTest {
                 {"type":"SetFrame","nodeId":1,"frame":{"x":0,"y":0,"width":50,"height":50}}]""")
             view = renderer.viewFor(1)!!
             val density = root.resources.displayMetrics.density
-            assertEquals((50*density).toInt(), view.layoutParams.width)
+            assertEquals(Math.round(50*density), view.layoutParams.width)
             commit(2,"""[{"type":"SetFrame","nodeId":1,"frame":{"x":100,"y":20,"width":150,"height":80}}]""")
         }
         Thread.sleep(180)

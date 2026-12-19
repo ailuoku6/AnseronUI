@@ -409,7 +409,9 @@ private final class CoreWorker {
             }
             #endif
             let cancel: (() -> Void)?
-            if module == "__view" {
+            if module == "AnseronUI.Frame" && method == "next" {
+                cancel = FrameRequest.schedule(renderer.root, completion)
+            } else if module == "__view" {
                 guard let request = args as? [String: Any], let node = request["nodeId"] as? UInt32 else { throw NativeExtensionError.invalidArguments }
                 cancel = try renderer.invoke(nodeId: node, method: method, args: request["args"] ?? NSNull(), completion: completion)
             } else if module == "router" {

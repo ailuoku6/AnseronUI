@@ -133,8 +133,32 @@ import AVKit
         wait("replace cancels old page") { label("Count: 0") }
         RunLoop.main.run(until:Date(timeIntervalSinceNow:1.2))
         check(label("Count: 0"),"old page cannot update new page")
+        var callbacks = 0
+        let offscreen = NSView(frame: .zero)
+        let cancel = FrameRequest.schedule(offscreen) { _ in callbacks += 1 }
+        cancel()
+        let finish = FrameRequest.schedule(offscreen) { _ in callbacks += 1 }
+        wait("offscreen frame fallback") { callbacks == 1 }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+        finish()
+        check(callbacks == 1, "frame cancellation and single delivery")
         view.load(page:"extensions")
         wait("native component page") { label("平台: unknown") || !errors.isEmpty }
+        wait("canvas display link and redraw") { label("Canvas 已绘制") }
+        let canvas = descendants(view).compactMap { $0 as? CanvasView }.first!
+        // Draw the offscreen preview into an explicit RGBA bitmap without the scroll clip.
+        let context = CGContext(data: nil, width: 200, height: 60, bitsPerComponent: 8, bytesPerRow: 800,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        canvas.draw(canvas.bounds)
+        NSGraphicsContext.restoreGraphicsState()
+        let bytes = context.data!.assumingMemoryBound(to: UInt8.self)
+        func pixel(_ x: Int) -> [UInt8] {
+            Array(UnsafeBufferPointer(start: bytes.advanced(by: 30 * 800 + x * 4), count: 4))
+        }
+        check(pixel(100) == [80,227,176,255] && pixel(30) == [21,48,75,255], "canvas second frame pixels")
+        print("AnseronUIContract:canvas.frame")
         check(errors.isEmpty,"extensions: \(errors)")
         button("读取平台信息").accessibilityPerformPress()
         wait("native module") { label("平台: macOS") }

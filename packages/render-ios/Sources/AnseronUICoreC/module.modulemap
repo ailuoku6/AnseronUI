@@ -1,5 +1,6 @@
 module AnseronUICoreC [system] {
   header "../../../core/native/include/anseronui_transport.h"
   header "anseronui_fold.h"
+  header "../../../core/native/include/anseronui_canvas_apple.h"
   export *
 }

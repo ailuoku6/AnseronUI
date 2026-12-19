@@ -1,3 +1,4 @@
+#include "canvas.h"
 #include <napi/native_api.h>
 #include <arkui/native_interface.h>
 #include <arkui/native_node.h>
@@ -548,7 +549,7 @@ void apply(napi_env e,Surface &s,napi_value p){
       if(nodeKind=="Native"){
         const auto name=str(e,property(e,c,"nativeName"));
         // Built-in pickers are constructed directly by the renderer below.
-        check(name=="AnseronUI.DateTimePicker" || anseronui::factories().count(name),"NATIVE_COMPONENT_UNREGISTERED");
+        check(name=="AnseronUI.Canvas" || name=="AnseronUI.DateTimePicker" || anseronui::factories().count(name),"NATIVE_COMPONENT_UNREGISTERED");
       }
       continue;
     }
@@ -576,7 +577,43 @@ void apply(napi_env e,Surface &s,napi_value p){
       if(n->kind=="Native"){
         std::string name=str(e,property(e,c,"nativeName"));Node *raw=n.get();
         auto emit=[raw,alive=n->alive](const std::string &bytes){if(!*alive)return;auto &surface=*raw->surface;if(!surface.visible||raw->updating||!raw->events.count("nativeComponent"))return;napi_env env=surface.env;napi_value p;napi_create_object(env,&p);put(env,p,"type",jsstr(env,"NativeEvent"));putnum(env,p,"nodeId",raw->id);putnum(env,p,"revision",surface.revision);put(env,p,"event",jsstr(env,"nativeComponent"));put(env,p,"value",jsstr(env,bytes));surface.notify(p);};
-        if(name=="AnseronUI.DateTimePicker"){
+        if(name=="AnseronUI.Canvas"){
+          auto picture=std::make_shared<anseronui::CanvasPicture>();
+          picture->density=s.density;
+          auto canvas=api->createNode(ARKUI_NODE_CUSTOM);
+          check(canvas,"CANVAS_CREATE_FAILED");
+          if(api->addNodeCustomEventReceiver(canvas,anseronui::CanvasPicture::draw)!=0 ||
+             api->registerNodeCustomEvent(canvas,ARKUI_NODE_CUSTOM_EVENT_ON_DRAW,0,picture.get())!=0){
+            api->disposeNode(canvas);
+            throw std::runtime_error("CANVAS_REGISTER_FAILED");
+          }
+          n->custom.node=n->handle=canvas;
+          auto update=[canvas,picture,env=e](const std::string& bytes){
+            auto values=property(env,parse(env,jsstr(env,bytes)),"commands");
+            uint32_t length=0;
+            check(napi_get_array_length(env,values,&length)==napi_ok && length<=65536,"INVALID_CANVAS");
+            std::vector<double> next;
+            for(uint32_t i=0;i<length;i++){
+              napi_value value;
+              check(napi_get_element(env,values,i,&value)==napi_ok,"INVALID_CANVAS");
+              next.push_back(number(env,value));
+            }
+            check(anseronui::CanvasPicture::valid(next),"INVALID_CANVAS");
+            picture->commands.swap(next);
+            api->markDirty(canvas,NODE_NEED_RENDER);
+          };
+          n->custom.setProps=update;
+          n->custom.invoke=[update](napi_env env,const std::string& method,const std::string& args){
+            check(method=="draw","UNSUPPORTED_VIEW_METHOD");
+            update(args);
+            return undefined(env);
+          };
+          n->custom.dispose=[canvas]{
+            api->unregisterNodeCustomEvent(canvas,ARKUI_NODE_CUSTOM_EVENT_ON_DRAW);
+            api->removeNodeCustomEventReceiver(canvas,anseronui::CanvasPicture::draw);
+            api->disposeNode(canvas);
+          };
+        }else if(name=="AnseronUI.DateTimePicker"){
           auto column=api->createNode(ARKUI_NODE_COLUMN);auto date=api->createNode(ARKUI_NODE_DATE_PICKER);auto time=api->createNode(ARKUI_NODE_TIME_PICKER);check(column&&date&&time,"DATE_TIME_PICKER_CREATE_FAILED");
           check(api->addChild(column,date)==0&&api->addChild(column,time)==0,"DATE_TIME_PICKER_ATTACH_FAILED");ints(time,NODE_TIME_PICKER_USE_MILITARY_TIME,{1});
           n->handle=column;n->container=nullptr;n->datePicker=date;n->timePicker=time;n->nativeEmit=emit;

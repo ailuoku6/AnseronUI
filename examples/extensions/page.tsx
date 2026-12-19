@@ -1,7 +1,7 @@
 import { DeviceShowcase } from './device-showcase.js';
 import { NativeShowcase } from "./native-showcase.js";
-import { ScrollView, View, Text, Button, TextInput, createNativeComponent, definePage, useRef, useState, useServices, useImperativeHandle } from "@anseronui/ui";
-import type { NodeHandle, RefTarget, UIElement, NativeComponentEvent } from "@anseronui/ui";
+import { Canvas, drawCanvas, useAnimationFrame, ScrollView, View, Text, Button, TextInput, createNativeComponent, definePage, useRef, useState, useServices, useImperativeHandle } from "@anseronui/ui";
+import type { CanvasContext2D, NodeHandle, RefTarget, UIElement, NativeComponentEvent } from "@anseronui/ui";
 
 const PlatformSwitch = createNativeComponent<{ value: boolean }>("DemoSwitch");
 interface EditorHandle { focus(): Promise<void> }
@@ -11,6 +11,29 @@ function Editor(props: { ref?: RefTarget<EditorHandle> }): UIElement {
   useImperativeHandle(props.ref, () => ({ focus: async () => { await input.current?.focus(); } }), []);
   return <TextInput ref={input} testID="extension-input" value={value} onChangeText={setValue} placeholder="通过组件 ref 聚焦" style={{ height: 44 }} />;
 }
+function CanvasPreview(_props: { key?: string }): UIElement {
+  const canvas = useRef<NodeHandle | null>(null);
+  const [running, setRunning] = useState(true);
+  useAnimationFrame(async (_time, delta) => {
+    const node = canvas.current;
+    if (!node) return;
+    await drawCanvas(node, ctx => {
+      ctx.fillStyle = "#15304b";
+      ctx.fillRect(0, 0, 200, 60);
+      ctx.fillStyle = "#50e3b0";
+      ctx.beginPath();
+      ctx.arc(delta === 0 ? 30 : 100, 30, 18, 0, Math.PI * 2);
+      ctx.fill();
+    });
+    if (delta > 0) setRunning(false);
+  }, running);
+  return <View>
+    <Canvas ref={canvas} testID="canvas-preview" style={{ width: 200, height: 60 }}
+      onDraw={(ctx: CanvasContext2D) => ctx.fillRect(0, 0, 200, 60)} />
+    <Text testID="canvas-status">{running ? "绘制中" : "Canvas 已绘制"}</Text>
+  </View>;
+}
+
 export function Extensions(): UIElement {
   const services = useServices();
   const native = useRef<NodeHandle | null>(null);
@@ -31,6 +54,7 @@ export function Extensions(): UIElement {
     {mounted ? <PlatformSwitch ref={native} testID="extension-switch" nativeProps={{ value: enabled }} style={{ width: 100, height: 44 }}
       onNativeEvent={(event: NativeComponentEvent) => { if (event.name === "change") { setEnabled((event.data as { value: boolean }).value); setStatus("native change"); } }} /> : null}
     <Text testID="extension-value">开关: {enabled ? "on" : "off"}</Text>
+    <CanvasPreview key="canvas" />
     <View style={{ flexDirection: "row", gap: 16, height: 40 }}>
       <Button title="更新原生属性" onClick={() => setEnabled(previous => !previous)} />
       <Button title="调用原生方法" onClick={async () => {

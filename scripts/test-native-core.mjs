@@ -106,6 +106,27 @@ if (page==='counter') {
   const content = [...nodes].find(([,props]) => props.parent === scroll[0]);
   assert(content[1].frame.height > scroll[1].frame.height + 1000, 'System examples must extend scrollable content');
   assert(nodes.get(byID('native-info')).frame.height > 20, 'System example buttons retain usable height');
+  const canvas = byID('canvas-preview');
+  assert.deepEqual(JSON.parse(nodes.get(canvas).nativeProps).commands,[8,0,0,200,60,255]);
+  for (const time of [100, 116]) {
+    const frame = modules.shift();
+    assert.equal(frame?.module, 'AnseronUI.Frame');
+    assert.equal(frame.method, 'next');
+    await settle(await send({type:'ModuleResult', requestId:frame.requestId, ok:true, value:String(time)}));
+    const draw = modules.shift();
+    assert.equal(draw?.method, 'draw');
+    const {nodeId, args} = JSON.parse(draw.argument);
+    assert.equal(nodeId, canvas);
+    assert.deepEqual(args.commands.slice(0,10), [8,0,0,200,60,0x15304bff,0,1,time === 100 ? 48 : 118,30]);
+    assert.deepEqual(args.commands.slice(-2), [4,0x50e3b0ff]);
+    assert.equal(modules.length, 0, 'no frame queued during draw');
+    await settle(await send({type:'ModuleResult', requestId:draw.requestId, ok:true, value:'null'}));
+  }
+  node('text', 'Canvas 已绘制');
+  if (modules[0]?.module === 'AnseronUI.Frame') {
+    await settle(await send({type:'ModuleResult',requestId:modules.shift().requestId,ok:true,value:'132'}));
+  }
+  assert.equal(modules.length, 0, 'disabled frame callback discarded');
   const native = byID('extension-switch');
   assert.equal(nodes.get(native).kind, 'Native');
   assert.deepEqual(JSON.parse(nodes.get(native).nativeProps), {value:false});

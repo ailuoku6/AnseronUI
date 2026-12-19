@@ -1,3 +1,4 @@
+import { canvasFactory } from "./canvas.js";
 import { RenderTopology } from "../../protocol/src/topology.js";
 import { patchProps, validProps, validInputPair, MAX_TRANSACTION_COMMANDS } from "@anseronui/protocol";
 import { applyAccessibility } from "./accessibility.js";
@@ -236,6 +237,7 @@ export class DOMRenderer {
       if (command.kind === "Native") {
         const factory = Object.prototype.hasOwnProperty.call(this.components, command.nativeName!)
           ? this.components[command.nativeName!]
+          : command.nativeName === "AnseronUI.Canvas" ? canvasFactory
           : command.nativeName === "AnseronUI.DateTimePicker" ? dateTimePickerFactory : undefined;
         if (!factory) throw new Error("UNREGISTERED_NATIVE_COMPONENT: " + command.nativeName);
         native = factory({ document: this.root.ownerDocument, emit: (name, data = null) => {

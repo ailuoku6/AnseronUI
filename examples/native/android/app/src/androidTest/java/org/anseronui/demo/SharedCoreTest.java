@@ -290,6 +290,15 @@ public final class SharedCoreTest {
         Intent intent = new Intent(instrumentation.getTargetContext(),MainActivity.class); intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         activity=instrumentation.startActivitySync(intent);
         tap("扩展"); tap("读取平台信息"); waitFor("平台: Android");
+        waitFor("Canvas 已绘制");
+        instrumentation.runOnMainSync(() -> {
+            View canvas = findTag(activity.getWindow().getDecorView(), "canvas-preview");
+            android.graphics.Bitmap pixels = android.graphics.Bitmap.createBitmap(canvas.getWidth(), canvas.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+            canvas.draw(new android.graphics.Canvas(pixels));
+            assertEquals(0xff50e3b0, pixels.getPixel(canvas.getWidth()/2, canvas.getHeight()/2));
+            assertEquals(0xff15304b, pixels.getPixel(canvas.getWidth()*3/20, canvas.getHeight()/2));
+            pixels.recycle();
+        });
         final View[] control={null};
         instrumentation.runOnMainSync(()->control[0]=findTag(activity.getWindow().getDecorView(),"extension-switch"));
         assertNotNull(control[0]);

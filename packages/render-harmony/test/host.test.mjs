@@ -20,7 +20,19 @@ test('host teardown continues after cancellation, plugin and system listener fai
 function fixture(measureText = () => ({ width: 40, height: 32 })) {
   const sent = [], scopes = [], accessibilityEvents = []; let inScope = false;
   const native = { profile() {}, performance: () => ({ adapterStepMs: 2, uiQueueMs: 1 }), post(worker, message, motionKey, sequence) { sent.push(JSON.parse(message)); return sequence; }, supportsModule: () => false, invokeView() { assert.equal(inScope, true); return { focused: true }; } };
+  const clocks = [];
+  const displaySync = { create() {
+    const clock = {
+      on(event, callback) { assert.equal(event, 'frame'); this.callback = callback; },
+      off(event) { assert.equal(event, 'frame'); this.callback = undefined; },
+      start() { this.running = true; },
+      stop() { this.running = false; },
+    };
+    clocks.push(clock);
+    return clock;
+  } };
   const { HarmonyHost } = loadETS('HarmonyHost', {
+    '@kit.ArkGraphics2D': { displaySync },
     './HarmonyMedia': {}, './HarmonyAnimation': {}, './HarmonyServices': {}, './HarmonyRadioServices': {}, './HarmonyApplicationServices': {},
     '@kit.ArkUI': { NodeContent: class {}, FontStyle: { Italic: 1, Normal: 0 }, window: { AvoidAreaType: { TYPE_SYSTEM: 0, TYPE_CUTOUT: 1, TYPE_NAVIGATION_INDICATOR: 4 } } },
     '@ohos.accessibility': { EventInfo: class { constructor(type, bundleName, triggerAction) { Object.assign(this, { type, bundleName, triggerAction }); } }, async sendAccessibilityEvent(event) { accessibilityEvents.push(event); } },
@@ -31,7 +43,7 @@ function fixture(measureText = () => ({ width: 40, height: 32 })) {
   const measures = [];
   const ui = { px2vp: n => n / 2, vp2px: n => n * 2, getMeasureUtils: () => ({ measureTextSize(value) { measures.push(value); return measureText(value); } }), runScopedTask(fn) { scopes.push(1); inScope = true; try { fn(); } finally { inScope = false; } } };
   const host = new HarmonyHost({ abilityInfo: { bundleName: 'org.anseronui.demo' } }, ui, 'test', 'home'); host.worker = 1; host.renderer = 1;
-  return { host, native, sent, scopes, measures, accessibilityEvents };
+  return { host, native, sent, scopes, measures, accessibilityEvents, clocks };
 }
 test('touch bursts retain latest coordinates and contiguous sequences before the worker drains', () => {
   const { host, native } = fixture(), queued = [];
@@ -215,4 +227,23 @@ test('reader requests validate native node existence and await system accessibil
   f.host.invoke({ requestId: 4, module: '__view', method: 'accessibilityFocus', argument: JSON.stringify({ nodeId: 7 }) });
   assert.equal(f.sent.at(-1).payload.ok, false);
   assert.equal(f.accessibilityEvents.length, 2);
+});
+
+test('displaySync is one-shot, converts nanoseconds to ms and detaches on cancellation', () => {
+  const { host, sent, clocks } = fixture();
+  const request = { requestId: 1, module: 'AnseronUI.Frame', method: 'next', argument: 'null' };
+  host.invoke(request);
+  assert.equal(clocks[0].running, true);
+  clocks[0].callback({timestamp: 16750000});
+  assert.equal(clocks[0].running, false);
+  assert.equal(clocks[0].callback, undefined);
+  assert.equal(sent[0].payload.value, '16.75');
+  assert.equal(host.cancellations.size, 0);
+  host.invoke({...request, requestId: 2});
+  const late = clocks[1].callback;
+  host.cancellations.get(2)();
+  assert.equal(clocks[1].running, false);
+  assert.equal(clocks[1].callback, undefined);
+  late({timestamp: 33500000});
+  assert.equal(sent.length, 1);
 });

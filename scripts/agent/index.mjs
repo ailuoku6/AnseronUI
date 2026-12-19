@@ -71,6 +71,8 @@ async function describeProgram(program, name, target) {
   const notes = {
     TextInput: 'Use a controlled value. Apply onChangeText or the value is restored.',
     VirtualList: 'Use stable keys. Keep durable row state outside virtualized rows.',
+    Canvas: 'Set a size. Record a whole picture with onDraw or use drawCanvas with a node ref.',
+    useAnimationFrame: 'Timestamps and deltas are milliseconds. Return the draw promise to limit outstanding frames.',
     DateTimePicker: 'Use local yyyy-MM-dd HH:mm. Programmatic updates do not emit onChange.',
     NativeComponent: 'Register a host implementation on every target. Use JSON props.',
     Button: 'Disabled buttons suppress clicks.',

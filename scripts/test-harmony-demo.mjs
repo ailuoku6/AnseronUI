@@ -205,6 +205,8 @@ for (const [cardId, label] of [['blue-shadow-card', '蓝色外阴影'], ['purple
 }
 await tab('extensions');
 let nodes=await expect('main-extensions','extension-value','off');
+nodes=await expect('main-canvas','canvas-status','Canvas 已绘制');
+console.log('AnseronUIContract:canvas.frame');
 click(nodes,'extension-switch');nodes=await expect('main-native-event','extension-value','on');
 for(const [id,n] of nodes)if(n.text==='读取平台信息'){click(nodes,id);break;}
 nodes=await expect('main-native-module','extension-platform','harmony');
@@ -228,5 +230,5 @@ assert.equal(checked.get('controlled').text,'accepted');
 assert.equal(checked.get('spans').text,'AB');
 assert.equal(String(checked.get('exercise').enabled),'false');
 for (const id of ['view.resize','text.update','rich.spans','button.disabled','input.controlled','scroll.offset','image.load','video.mount','native.switch','date.controlled','list.jump','fragment.children']) console.log('AnseronUIContract:'+id);
-const result={appearance:mode,checks:['text measurement expand paints text and collapse restores two lines','shared primitive Button geometry, click and disabled guard','playing video first frame and four rounded corners in screenshot','custom Hook, HOC, component/element/render/children props and retained state','appearance subscription, dmSrc native load, lineHeight and onLayout frame','shadow density, visible outer halo and horizontally centered labels','main extensions native change and custom module','5000-row VirtualList jump to row 4000','bounded mounted rows and prepend retains deep window'],mountedRows:rows.length,at:new Date().toISOString()};
+const result={appearance:mode,checks:['text measurement expand paints text and collapse restores two lines','shared primitive Button geometry, click and disabled guard','playing video first frame and four rounded corners in screenshot','custom Hook, HOC, component/element/render/children props and retained state','appearance subscription, dmSrc native load, lineHeight and onLayout frame','shadow density, visible outer halo and horizontally centered labels','canvas frame delivery and redraw','main extensions native change and custom module','5000-row VirtualList jump to row 4000','bounded mounted rows and prepend retains deep window'],mountedRows:rows.length,at:new Date().toISOString()};
 writeFileSync(join(out,'main-results.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result,null,2));

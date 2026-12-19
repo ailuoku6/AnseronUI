@@ -25,6 +25,9 @@ public extension IOSNativeComponent {
     public var components: [String: ComponentFactory]
     public init(modules: [String: NativeModuleHandler] = [:], components: [String: ComponentFactory] = [:], subscriptions: [String: NativeEventSource] = [:]) {
         self.modules = modules; self.components = components; self.subscriptions = subscriptions
+        if self.components["AnseronUI.Canvas"] == nil {
+            self.components["AnseronUI.Canvas"] = { _ in CanvasView(frame: .zero) }
+        }
         if self.components["AnseronUI.DateTimePicker"] == nil {
             self.components["AnseronUI.DateTimePicker"] = { emit in IOSDateTimePicker(emit: emit) }
         }

@@ -17,6 +17,7 @@
 | `Image` | 图片 | `src`、`dmSrc`、`placeholderSrc`、`resizeMode`、加载事件 |
 | `Video` | 视频 | `src`、`playControl`、`autoplay`、`loop`、`muted`、播放事件 |
 | `NativeComponent` | 自定义原生视图 | `name`、`nativeProps`、原生事件和 ref |
+| [`Canvas`](#canvas-与帧调度) | 二维绘制 | `onDraw`、`ref`、`style` |
 | `DateTimePicker` | 系统日期与时间选择 | `value`、`onChange`、`disabled` |
 
 这些组件支持 `style`、`ref`、`testID`、无障碍属性、`key` 和通用触摸事件。描述、角色、读屏动作、播报和聚焦见[无障碍](../guides/ui/accessibility.md)。具体类型以 [`packages/ui/src/index.ts`](../../packages/ui/src/index.ts) 为准。
@@ -51,6 +52,58 @@
 ```
 
 `TextInput` 是受控组件，使用 `value` 保存当前文本。图片和视频应设置可计算的宽高。媒体文件的打包位置和平台限制见[资源与媒体](#资源与媒体)。
+
+## Canvas 与帧调度
+
+`Canvas` 在 Web、iOS、macOS、Android 和 HarmonyOS 上绘制二维图形。给画布设置尺寸或布局约束。坐标使用布局单位，原点在左上角，向右和向下为正。无需手动乘屏幕密度。
+
+静态图形用 `onDraw`。回调在组件求值时同步记录命令。每次绘制从透明画布开始，宿主保留最近一整幅图供重绘使用。
+
+```tsx
+import { Canvas } from 'anseronui/ui';
+import type { CanvasContext2D } from 'anseronui/ui';
+
+function Board() {
+  return <Canvas style={{ width: 200, height: 60 }}
+    onDraw={(ctx: CanvasContext2D) => {
+      ctx.fillStyle = '#15304b';
+      ctx.fillRect(0, 0, 200, 60);
+      ctx.beginPath();
+      ctx.arc(100, 30, 18, 0, Math.PI * 2);
+      ctx.fillStyle = '#50e3b0';
+      ctx.fill();
+    }} />;
+}
+```
+
+动画用 `useAnimationFrame(callback, enabled = true)`。通过 ref 调用 `drawCanvas` 可替换整幅图，跳过 TSX 更新和布局。返回的 Promise 在宿主接收命令后完成，实际显示时间由平台决定。
+
+```tsx
+import { Canvas, drawCanvas, useAnimationFrame, useRef } from 'anseronui/ui';
+import type { NodeHandle } from 'anseronui/ui';
+
+function MovingDot(props: { running: boolean }) {
+  const canvas = useRef<NodeHandle | null>(null);
+  const x = useRef(0);
+  useAnimationFrame(async (_time, delta) => {
+    const node = canvas.current;
+    if (!node) return;
+    x.current = (x.current + delta * 0.1) % 180;
+    await drawCanvas(node, ctx => {
+      ctx.fillStyle = '#148765';
+      ctx.fillRect(x.current, 20, 20, 20);
+    });
+  }, props.running);
+  return <Canvas ref={canvas} style={{ width: 200, height: 60 }} />;
+}
+```
+
+- 回调参数为平台帧时间戳和相邻两次回调的时间差，单位均为毫秒。时间戳只用于计算时间间隔。macOS 上，页面可见但系统超过 100 毫秒没有送帧时，调度器用单调时钟补发一次回调。
+- 首帧及恢复后的时间差为 0。页面隐藏或 `enabled` 为 false 时暂停。组件卸载后停止。已进入回调的异步任务需自行处理取消。
+- 调度器等回调返回的 Promise 完成后才请求下一帧。回调抛错或 Promise 拒绝时，本轮调度停止并记录错误。
+- 每次绘制通过原生组件协议发送一份 JSON 命令。包含封装字段的单次请求应小于 64 KiB。请在一次回调里画完所有图形。
+- `CanvasContext2D` 支持 `fillRect`、`strokeRect`、`clearRect`、`beginPath`、`moveTo`、`lineTo`、`bezierCurveTo`、`arc`（弧度，可选逆时针）、`closePath`、`fill` 和 `stroke`。圆弧用三次贝塞尔曲线近似。
+- `fillStyle` 和 `strokeStyle` 接受 `#RGB`、`#RRGGBB` 或 `#RRGGBBAA`，默认黑色。`lineWidth` 必须为正数，默认 1。文字、图片和像素读写尚未提供。
 
 ## 日期与时间选择
 

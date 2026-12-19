@@ -25,6 +25,11 @@ export const contracts = {
     example: '<NativeComponent name="DemoSwitch" nativeProps={{value:true}} />',
     expected: 'mounted',
   },
+  Canvas: {
+    id: 'canvas.frame',
+    example: '<Canvas style={{width:100,height:60}} onDraw={paint} />',
+    expected: 'two display frames delivered and the second picture accepted',
+  },
   DateTimePicker: {
     id: 'date.controlled',
     example: '<DateTimePicker value={value} onChange={setValue} />',

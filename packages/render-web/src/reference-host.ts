@@ -113,7 +113,7 @@ export class BrowserHost<R extends BrowserRuntimeAdapter = BrowserRuntimeAdapter
   private readonly measure: TextMeasure;
   private backWaiter: ((consumed: boolean) => void) | null = null;
 
-  constructor(root: HTMLElement, runtime: R, measure?: TextMeasure, private readonly extensions: PlatformExtensions = {}) {
+  constructor(private readonly root: HTMLElement, runtime: R, measure?: TextMeasure, private readonly extensions: PlatformExtensions = {}) {
     this.runtime = runtime;
     const changed = (): void => { if (this.mounted && !this.disposed) void this.environmentChanged(); };
     const fonts = root.ownerDocument.fonts;
@@ -238,6 +238,10 @@ export class BrowserHost<R extends BrowserRuntimeAdapter = BrowserRuntimeAdapter
           if (!response.ok) throw new Error("HTTP " + response.status);
           return response.text();
         }).then(value => this.completeModule(payload.requestId, true, value), error => this.completeModule(payload.requestId, false, String(error)));
+      } else if (payload.module === "AnseronUI.Frame" && payload.method === "next") {
+        const win = this.root.ownerDocument.defaultView!;
+        const frame = win.requestAnimationFrame(time => this.completeModule(payload.requestId, true, String(time)));
+        this.requests.set(payload.requestId, () => win.cancelAnimationFrame(frame));
       } else if (payload.module === "timer" && payload.method === "sleep") {
         const delay = Number(payload.argument);
         const timer = setTimeout(() => this.completeModule(payload.requestId, true, ""), delay);
