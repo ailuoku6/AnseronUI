@@ -9,6 +9,7 @@
 | 命令 | 执行内容 | 环境 |
 | --- | --- | --- |
 | `npm test` | 类型、框架/协议/编译器、构建工具、CLI/插件/图标、DevTools、Harmony OS adapter、布局上游、npm 包、变异测试 | Node 24+、Python 3、C++ 工具链 |
+| `npm run test:ci -- consumer` | 候选包独立安装、旧项目升级、编译器安装、类型检查、流程模拟、Lean 证明、WebKit 交互 | Node 24+、npm 网络、Lean 4.33.1、WebKit、Linux 或 macOS |
 | `npm run test:ci -- formal` | AST 生成、协议和运行时定理、TSX 与业务证明、独立无设备回放 | Lean 4.33.1 和 Lake |
 | `npm run test:ci -- layout` | 布局上游差分、Native library、WASI | C/C++、Zig、首次运行需网络 |
 | `npm run test:ci -- native` | 当前 Native Core、五类示例协议、错误堆栈、细粒度更新预算 | C/C++ 工具链 |

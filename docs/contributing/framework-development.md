@@ -140,10 +140,14 @@ npm run test:core:wasm
 npm run test:tooling
 npm run test:build
 npm run test:package
-npm pack --dry-run
+npm run verify:release
 ```
 
-AnseronUI 自有代码采用 MIT。第三方许可见根目录 `THIRD_PARTY_NOTICES.md`。npm 自动发布工作流见下文。消费者工程可以用 `--package <npm版本或tarball路径>` 指定 SDK 版本或本地 tarball。
+`npm run verify:release` 运行 [consumer 套件](testing.md)。先安装 WebKit 和 Lean。验证会访问 npm。它在仓库外创建两个应用，分别测试全新安装和从 npm 正式版升级。两条路径都安装同一份本地归档，执行 setup、类型检查、流程验证、Lean 证明和 Web 构建。WebKit 打开构建产物，检查计数、详情页参数和返回后的状态。
+
+单独排查时运行 `npm run test:package:consumer` 或 `npm run test:package:upgrade`。单项命令不执行 Lean 证明。完整验证通过后，在 `.verification/tests/consumer/candidate/` 查看归档和 `verification.json`。验证命令不会发布到 npm。
+
+AnseronUI 自有代码采用 MIT。第三方许可见根目录 `THIRD_PARTY_NOTICES.md`。消费者工程可以用 `--package <npm版本或tarball路径>` 指定 SDK 版本或本地 tarball。
 
 ## 自动发布到 npm
 
@@ -151,7 +155,7 @@ AnseronUI 自有代码采用 MIT。第三方许可见根目录 `THIRD_PARTY_NOTI
 
 工作流先校验 tag 与包版本，再调用 [Tests 工作流](../../.github/workflows/tests.yml)，测试与发布使用同一 ref 的源码。共享测试、布局、Native/Wasm、Web、iOS、macOS、Android 构建与模拟器测试全部完成且成功后，才启动发布 job。HarmonyOS 可跳过；实际运行后失败或取消仍会阻止发布。必跑任务缺失或跳过也会阻止发布。`v*` tag 不会另启一轮独立 Tests，以免重复占用 runner。
 
-发布 job 执行 `npm ci --ignore-scripts`，再通过 `npm publish --access public --provenance` 发布根目录的 `anseronui` 包。发布命令还会执行 `prepublishOnly` 检查和 `prepack` 打包；任一检查失败都会终止发布。手动触发也必须通过同样的前置测试。只有发布 job 获取 npm Trusted Publishing 所需的 OIDC 权限。
+发布 job 下载同一次运行的 `test-consumer` 产物，核对版本、两种安装场景的结果和归档的 SHA-512 摘要。检查通过后，直接执行 `npm publish <已验证的归档> --access public --provenance`。只有发布 job 获取 npm Trusted Publishing 所需的 OIDC 权限。
 
 npm 上的包名是 `anseronui`。认证采用 [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)，无需配置 `NPM_TOKEN`。publisher 配置为：
 

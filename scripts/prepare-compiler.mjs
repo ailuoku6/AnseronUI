@@ -10,7 +10,9 @@ function run(cmd,args,cwd=root,env=process.env) { const r=spawnSync(cmd,args,{cw
 if(!existsSync(join(checkout,'packages/compiler/src/index.ts')))throw new Error('Missing bundled scriptc sources; reinstall AnseronUI or restore internal/toolchain/scriptc.');
 if(JSON.parse(readFileSync(join(checkout,'packages/compiler/package.json'),'utf8')).version!==vendor.version)throw new Error('Bundled compiler version does not match scriptc.vendor.json');
 if(!existsSync(join(checkout,'packages/compiler/node_modules/typescript/lib/getExePath.js')) || !existsSync(join(checkout,'packages/compiler/node_modules/tsc-ts/package.json'))) {
-  run(process.execPath,[resolve('node_modules/pnpm/bin/pnpm.cjs'),'install','--ignore-scripts','--filter','@scriptc/compiler...','--frozen-lockfile'],checkout,{...process.env,CI:'true'});
+  // The installed SDK ships compiler sources without the upstream test suite.
+  const installMode = process.env.ANSERONUI_SDK_WORKSPACE ? ['--prod'] : [];
+  run(process.execPath,[resolve('node_modules/pnpm/bin/pnpm.cjs'),'install',...installMode,'--ignore-scripts','--filter','@scriptc/compiler...','--frozen-lockfile'],checkout,{...process.env,CI:'true'});
 }
 run(process.execPath,['scripts/prepare-tools.mjs']);
 const helper=`llvm-${toolchainHost}`;

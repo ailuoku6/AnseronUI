@@ -1,3 +1,5 @@
+/// <reference path="./template-styles.d.ts" />
+
 export { DOMRenderer } from "./renderer.js";
 export { BrowserHost, BrowserReferenceHost, BrowserBytesAdapter, measureBrowserText } from "./reference-host.js";
 export type { BrowserRuntimeAdapter, ByteRuntimeTransport, TextMeasure } from "./reference-host.js";

@@ -52,7 +52,7 @@ test('packed SDK creates a portable app with all native templates and no private
       'packages/render-macos/Sources/AnseronUIRenderMacOS/Renderer.swift', 'packages/render-macos/Sources/AnseronUICoreC/module.modulemap',
       'scripts/templates/app/platforms/android/gradle/wrapper/gradle-wrapper.jar',
       'scripts/templates/app/platforms/android/LICENSE-Gradle',
-      'packages/flexily/LICENSE', 'packages/core/native/split_bridge.c',
+      'packages/flexily/LICENSE', 'packages/core/native/split_bridge.c', 'packages/render-web/src/template-styles.d.ts',
       'packages/render-ios/Sources/AnseronUIRenderIOS/Renderer.swift',
       'packages/render-android/src/main/cpp/transport_jni.c', 'internal/toolchain/async-embedding.patch',
       'internal/toolchain/scriptc.vendor.json', 'internal/toolchain/scriptc/LICENSE',

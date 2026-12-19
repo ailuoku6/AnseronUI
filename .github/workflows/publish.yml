@@ -69,9 +69,12 @@ jobs:
           node-version: '24'
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      - name: Install dependencies
-        run: npm ci --ignore-scripts
-      # npm Trusted Publishing authenticates this step through GitHub OIDC.
-      # npm publish runs prepublishOnly (typecheck and tests), then prepack (SDK).
-      - name: Publish package
-        run: npm publish --access public --provenance
+      - uses: actions/download-artifact@v7
+        with:
+          name: test-consumer
+          path: .verification/tests/consumer
+      - name: Verify and publish the tested archive
+        run: |
+          directory=.verification/tests/consumer/candidate
+          archive="$(node scripts/testing/package-consumer.mjs check-archive "$directory")"
+          npm publish "$directory/$archive" --access public --provenance

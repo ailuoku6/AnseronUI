@@ -1,0 +1,225 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { delimiter, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { command } from './process.mjs';
+
+const root = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
+const json = path => JSON.parse(readFileSync(path, 'utf8'));
+const manifest = json(join(root, 'package.json'));
+const output = join(root, '.verification/tests/consumer');
+const inside = (dir, file) => file === dir || file.startsWith(dir + sep);
+const integrity = file => 'sha512-' + createHash('sha512').update(readFileSync(file)).digest('base64');
+
+export function consumerEnv(env) {
+  const clean = { ...env };
+  for (const key of Object.keys(clean)) {
+    if (/^(?:NODE_PATH|NODE_OPTIONS|INIT_CWD|ANSERONUI_.*|npm_package_.*|npm_lifecycle_.*|npm_config_(?:dry_run|ignore_scripts|local_prefix|prefix|workspace|workspaces|omit|include|package_lock))$/i.test(key)) delete clean[key];
+  }
+  clean.PATH = clean.PATH.split(delimiter).filter(dir => dir && !dir.split(sep).includes('node_modules') && !inside(root, resolve(dir))).join(delimiter);
+  clean.npm_config_audit = 'false';
+  clean.npm_config_fund = 'false';
+  clean.npm_config_fetch_retries = '2';
+  return clean;
+}
+
+export function checkInstallation(dir, pack) {
+  const modules = join(realpathSync(dir), 'node_modules');
+  const pkg = join(modules, 'anseronui');
+  const installed = json(join(pkg, 'package.json'));
+  const locked = json(join(dir, 'package-lock.json')).packages['node_modules/anseronui'];
+  assert.equal(realpathSync(pkg), pkg, 'Expected an extracted npm package');
+  assert.equal(installed.name, 'anseronui');
+  assert.equal(installed.version, pack.version);
+  assert.equal(locked.version, pack.version);
+  assert.equal(locked.integrity, pack.integrity, 'Installed package differs from the candidate');
+  assert.match(locked.resolved, /^file:.*\.tgz$/);
+  assert.equal(realpathSync(join(modules, '.bin/anseronui')), join(pkg, installed.bin.anseronui));
+  const sdk = createRequire(join(pkg, 'package.json'));
+  for (const name of Object.keys(installed.dependencies)) {
+    const file = sdk.resolve(name === 'pnpm' ? name : name + '/package.json');
+    assert(inside(modules, realpathSync(file)), 'Dependency outside consumer: ' + name);
+  }
+  const ts = json(sdk.resolve('typescript/package.json')).version;
+  assert.match(ts, /^7\./);
+  assert.equal(ts, manifest.dependencies.typescript);
+  return ts;
+}
+
+async function browserTest(app, label) {
+  const { preview } = await import('vite');
+  const { webkit } = await import('playwright');
+  // Serve only the emitted files. No source checkout aliases or dev transforms.
+  const server = await preview({ root: app, configFile: false, build: { outDir: 'dist/web' },
+    preview: { host: '127.0.0.1', port: 0, open: false } });
+  let browser;
+  try {
+    browser = await webkit.launch();
+    const page = await browser.newPage({ viewport: { width: 393, height: 852 } });
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.setDefaultTimeout(12000);
+    try {
+      await page.goto('http://127.0.0.1:' + server.httpServer.address().port + '/');
+      const text = value => page.getByText(value, { exact: true });
+      const count = value => text('计数: ' + value + '（返回后保留）').waitFor();
+      await count(0);
+      await text('+1').click();
+      await count(1);
+      await text('打开详情页').click();
+      await text('路由参数: {"source":"home","count":1}').waitFor();
+      await text('返回').click();
+      await count(1);
+      await text('+1').click();
+      await count(2);
+      assert.deepEqual(errors, []);
+    } catch (error) {
+      await page.screenshot({ path: join(output, label + '-failure.png') }).catch(() => {});
+      console.error(errors);
+      throw error;
+    }
+  } finally {
+    await browser?.close();
+    await server.close();
+  }
+}
+
+export function checkCandidate(dir) {
+  const report = json(join(dir, 'verification.json'));
+  assert.equal(report.version, manifest.version);
+  assert.equal(report.filename, 'anseronui-' + manifest.version + '.tgz');
+  assert.equal(report.status, 'passed');
+  for (const label of ['consumer', 'upgrade']) {
+    assert.equal(report.scenarios[label]?.status, 'passed', label + ' missing or incomplete');
+    assert.equal(report.scenarios[label].proof, 'verified');
+  }
+  assert.equal(integrity(join(dir, report.filename)), report.integrity, 'Candidate archive changed');
+  return report.filename;
+}
+
+async function verify(mode) {
+  assert(['consumer', 'upgrade', 'release'].includes(mode));
+  const artifact = join(output, mode === 'release' ? 'candidate' : mode);
+  const work = realpathSync(mkdtempSync(join(tmpdir(), 'anseronui-consumer-')));
+  const report = { version: manifest.version, status: 'running', scenarios: {} };
+  const save = () => writeFileSync(join(artifact, 'verification.json'), JSON.stringify(report, null, 2) + '\n');
+  const env = consumerEnv(process.env);
+  env.npm_config_prefer_offline = 'true';
+  const leanBin = join(root, '.verification/lean/bin');
+  env.ELAN_TOOLCHAIN = readFileSync(join(root, 'formal/lean-toolchain'), 'utf8').trim();
+  if (existsSync(join(leanBin, 'lean'))) env.PATH = leanBin + delimiter + env.PATH;
+  const npm = (cwd, ...args) => command('npm', args, { cwd, env, timeout: 10 * 60_000 });
+  const metadata = (cwd, ...args) => JSON.parse(execFileSync('npm', [...args, '--json'], {
+    cwd, env, encoding: 'utf8', maxBuffer: 12 * 1024 * 1024, timeout: 180000,
+  }));
+  try {
+    assert(!inside(root, work), 'Choose a temporary directory outside the repository');
+    rmSync(artifact, { recursive: true, force: true });
+    mkdirSync(artifact, { recursive: true });
+    console.log('Packing ' + manifest.name + '@' + manifest.version);
+    const [pack] = metadata(root, 'pack', '--dry-run=false', '--pack-destination', work);
+    assert.equal(pack.name, 'anseronui');
+    assert.equal(pack.version, manifest.version);
+    const tarball = join(work, pack.filename);
+    assert.equal(integrity(tarball), pack.integrity);
+    Object.assign(report, { filename: pack.filename, integrity: pack.integrity });
+    save();
+    for (const label of mode === 'release' ? ['consumer', 'upgrade'] : [mode]) {
+      const upgrade = label === 'upgrade';
+      const scenario = report.scenarios[label] = { status: 'running', proof: 'not-run' };
+      const step = name => { scenario.step = name; save(); console.log('[' + label + '] ' + name); };
+      const cli = join(work, label + '-cli');
+      const app = join(work, label + '-app');
+      mkdirSync(cli);
+      writeFileSync(join(cli, 'package.json'), '{"name":"cli-user","private":true}\n');
+      step('install CLI');
+      const version = upgrade ? metadata(cli, 'view', 'anseronui@latest', 'version', '--prefer-online') : pack.version;
+      assert.match(version, /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/);
+      scenario.from = version;
+      await npm(cli, 'install', '--save-exact', upgrade ? 'anseronui@' + version : tarball);
+      if (!upgrade) checkInstallation(cli, pack);
+      step('create app');
+      const bin = join(cli, 'node_modules/.bin/anseronui');
+      assert.equal(execFileSync(bin, ['version'], { cwd: cli, env, encoding: 'utf8' }).trim(), version);
+      await command(bin, ['create', app], { cwd: cli, env });
+      assert.equal(json(join(app, 'package.json')).dependencies.anseronui, version);
+      const home = join(app, 'src/pages/home.tsx');
+      const original = readFileSync(home, 'utf8');
+      if (upgrade) {
+        step('install and stage previous SDK');
+        await npm(app, 'install');
+        assert.equal(json(join(app, 'node_modules/anseronui/package.json')).version, version);
+        await npm(app, 'run', 'build:web');
+        assert(existsSync(join(app, '.anseronui/sdk/.sdk-fingerprint')));
+        rmSync(join(app, 'dist/web'), { recursive: true, force: true });
+      }
+      step('install candidate');
+      await npm(app, 'install', '--save-exact', tarball);
+      scenario.typescript = checkInstallation(app, pack);
+      for (const task of ['setup', 'typecheck', 'check']) {
+        step(task);
+        await npm(app, 'run', task);
+      }
+      // 0.1.7 predates flow scripts and test IDs. Exercise its unchanged pages
+      // through the installed CLI and use visible text for browser interactions.
+      const legacy = upgrade && version === '0.1.7';
+      const flow = join(work, 'upgrade.flow.json');
+      if (legacy) writeFileSync(flow, JSON.stringify({ page: 'home', steps: [
+        { expect: { route: 'home' } }, { resize: { width: 852, height: 393 } },
+        { hide: {} }, { show: {} }, { expect: { route: 'home' } },
+      ] }));
+      const invoke = (task, ...args) => legacy
+        ? metadata(app, 'exec', '--offline', '--', 'anseronui', task, ...args)
+        : metadata(app, 'run', '--silent', task, '--', ...args);
+      for (const task of ['simulate', 'verify']) {
+        step(task);
+        const result = invoke(task, ...legacy ? [flow] : []);
+        assert(result.ok && result.results.some(r => r.route === 'home' && r.trace.length > 0));
+        scenario[task] = result.results.length;
+      }
+      assert.equal(json(join(app, '.anseronui/sdk/package.json')).version, pack.version);
+      const compiler = join(app, '.anseronui/sdk/internal/toolchain/scriptc/packages/compiler');
+      assert(existsSync(join(compiler, 'dist/index.js')));
+      assert.equal(json(join(compiler, 'node_modules/typescript/package.json')).version, scenario.typescript);
+      assert(!existsSync(join(compiler, 'node_modules/typescript-7.1')), 'SDK installed compiler test dependencies');
+      assert.equal(readFileSync(home, 'utf8'), original);
+      if (mode === 'release') {
+        step('prove');
+        const proof = invoke('prove', '--framework');
+        assert(proof.ok && proof.proofs.every(p => p.status === 'verified'));
+        assert.equal(proof.framework.status, 'verified');
+        scenario.tsxProofs = proof.proofs.filter(p => p.kind === 'tsx').length;
+        assert(scenario.tsxProofs > 0);
+        if (!legacy) assert(proof.proofs.some(p => p.name === 'increment'));
+        scenario.proofs = proof.proofs.length;
+        scenario.proof = 'verified';
+      }
+      step('build:web');
+      await npm(app, 'run', 'build:web');
+      step('WebKit counter, navigation and state retention');
+      await browserTest(app, label);
+      scenario.status = 'passed';
+      save();
+    }
+    assert.equal(integrity(tarball), pack.integrity);
+    writeFileSync(join(artifact, pack.filename), readFileSync(tarball));
+    report.status = 'passed';
+    save();
+    if (mode === 'release') checkCandidate(artifact);
+    console.log('Verified ' + pack.filename + ' ' + pack.integrity);
+  } catch (error) {
+    report.status = 'failed';
+    for (const s of Object.values(report.scenarios)) if (s.status === 'running') s.status = 'failed';
+    if (existsSync(artifact)) save();
+    throw error;
+  } finally { rmSync(work, { recursive: true, force: true }); }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv[2] === 'check-archive') console.log(checkCandidate(resolve(process.argv[3])));
+  else await verify(process.argv[2] ?? 'release');
+}

@@ -9,6 +9,7 @@ export const wasmBrowserSuites = ['split', 'accessibility-wasm', 'virtual-list-w
 // Each suite runs serially: Core builds share staging directories. CI runs
 // suites in separate jobs/checkouts instead of racing those directories.
 export const suites = {
+  consumer: [node('scripts/testing/package-consumer.mjs', 'release')],
   formal: npm('test:formal','test:formal:replay'),
   unit: [...npm('typecheck:framework', 'typecheck:layout', 'test:framework', 'test:build', 'test:tooling', 'test:devtools', 'test:harmony', 'test:layout:upstream', 'test:package','test:mutation')],
   layout: [...npm('prepare:compiler', 'test:layout:wasm')],
