@@ -1,0 +1,10 @@
+page: home
+steps:
+  - tap: {testID: increment}
+  - expect: {testID: count, text: "计数: 1（返回后保留）"}
+  - tap: {testID: open-details}
+  - expect: {route: details}
+  - expect: {testID: params, text: '路由参数: {"source":"home","count":1}'}
+  - back: {}
+  - expect: {route: home}
+  - expect: {testID: count, text: "计数: 1（返回后保留）"}

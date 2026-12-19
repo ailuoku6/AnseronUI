@@ -43,6 +43,11 @@
       "name": "virtual-list",
       "source": "examples/virtual-list/page.tsx",
       "export": "virtualListPage"
+    },
+    {
+      "name": "contracts",
+      "source": "examples/components/contracts.tsx",
+      "export": "contractsPage"
     }
   ],
   "app": {

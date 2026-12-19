@@ -71,7 +71,7 @@ function integrateApp() {
   console.log(`Review ${join(target, "ANSERONUI_INTEGRATION.md")} before linking native targets.`);
 }
 
-function checkApp() {
+function checkApp(quiet = false) {
   const configPath = resolve(process.cwd(), valueAfter("--config", "anseronui.config.json"));
   if (!existsSync(configPath)) throw new Error(`Config not found: ${configPath}`);
   const config = json(configPath);
@@ -88,10 +88,12 @@ function checkApp() {
     const sourceCandidates = config.schemaVersion === 2 ? [resolve(dirname(configPath), page.source)] : [resolve(frameworkRoot, page.source), resolve(dirname(configPath), page.source)];
     if (!sourceCandidates.some(existsSync)) throw new Error(`Page source not found: ${page.source}`);
   }
+  let plugins = [];
   if (config.app && existsSync(join(dirname(configPath), "node_modules"))) {
-    const plugins = discoverNativePlugins(dirname(configPath));
-    console.log(`Native plugins: ${plugins.map(plugin => plugin.name).join(", ") || "(none)"}`);
+    plugins = discoverNativePlugins(dirname(configPath));
+    if (!quiet) console.log(`Native plugins: ${plugins.map(plugin => plugin.name).join(", ") || "(none)"}`);
   }
+  if (quiet) return {config, configPath, plugins: plugins.map(p=>p.name)};
   console.log(`AnseronUI config OK: ${configPath}`);
   console.log(`Pages: ${config.pages.map(page => page.source).join(", ")}`);
 }
@@ -111,9 +113,12 @@ try {
   parsed = parseArgs({ args, allowPositionals: true, options: {
     name: { type: 'string' }, 'application-id': { type: 'string' }, config: { type: 'string' },
     pager: { type: 'string' }, query: { type: 'string' }, q: { type: 'string' }, id: { type: 'string' }, server: { type: 'string' }, port: { type: 'string' }, host: { type: 'string' }, limit: { type: 'string' }, offset: { type: 'string' }, status: { type: 'string' }, level: { type: 'string' }, tag: { type: 'string' }, target: { type: 'string' }, key: { type: 'string' }, value: { type: 'string' },
+    framework: {type:'boolean'}, json: {type:'boolean'}, page:{type:'string'}, file:{type:'string'}, 'config-only':{type:'boolean'},
+    issues:{type:'boolean'}, before:{type:'string'}, after:{type:'string'}, affected:{type:'boolean'},
     device: { type: 'string' }, avd: { type: 'string' },
     package: { type: 'string' }, 'local-framework': { type: 'boolean' }, force: { type: 'boolean' }, 'no-build': { type: 'boolean' }, 'dry-run': { type: 'boolean' }, release: { type: 'boolean' }, signed: { type: 'boolean' },
   } });
+  if (parsed.values.framework && command!=='prove') throw Object.assign(Error('--framework requires prove'),{usage:true});
   if (command === "version") console.log(json(join(frameworkRoot, "package.json")).version);
   else if (command === 'inspect') console.log(JSON.stringify(await (await import('./devtools-cli.mjs')).devtoolsCLI(parsed.positionals[0], parsed.values), null, 2));
   else if (command === 'devtools') {
@@ -125,7 +130,35 @@ try {
   }
   else if (command === "create") createApp();
   else if (command === "integrate") integrateApp();
-  else if (command === "check") checkApp();
+  else if (['check','describe','simulate','verify','prove'].includes(command)) {
+    const options = parsed.values;
+    if (parsed.positionals.length > 1 || (command==='check' && parsed.positionals.length))
+      throw Object.assign(Error('Unexpected positional argument'),{usage:true});
+    if (options['config-only'] && (command!=='check'||options.page||options.file||options.target||options.affected))
+      throw Object.assign(Error('Use --config-only by itself with check'),{usage:true});
+    if (options['config-only'] && command === 'check' && !options.json) checkApp();
+    else {
+      const config = command === 'describe' ? {} : checkApp(true);
+      let result = {ok:true, stages:['config'], diagnostics:[]};
+      if (!options['config-only']) {
+        const appTS = config.configPath && join(dirname(config.configPath),'tsconfig.json');
+        const frameworkTS = join(frameworkRoot,'tsconfig.framework.json');
+        if (appTS && existsSync(appTS)) process.env.TSX_TSCONFIG_PATH = appTS;
+        else if (appTS && existsSync(frameworkTS)) process.env.TSX_TSCONFIG_PATH = frameworkTS;
+        await import('tsx/esm/api').then(({register}) => register());
+        const agent = await import('./agent/index.mjs');
+        result = await agent.execute(command, parsed.positionals[0], options, config);
+      }
+      if (command === 'check' && config.config.app) result.plugins = config.plugins;
+      if (!result.ok) process.exitCode = result.diagnostics?.some(d=>d.code==='LEAN_UNAVAILABLE') ? 2 : 1;
+      if (options.json || command !== 'check') console.log(JSON.stringify(result, null, 2));
+      else {
+        if (result.plugins) console.log('Native plugins: ' + (result.plugins.join(', ') || '(none)'));
+        for (const d of result.diagnostics) console.error(`${d.file}:${d.line}:${d.column} ${d.code} ${d.message}  ${d.suggestion}`);
+        console.log('AnseronUI', result.stages.join(', '), result.ok ? 'OK' : 'failed');
+      }
+    }
+  }
   else if (command === "build") buildApp();
   else if (command === "run") await runStandalone(resolve(process.cwd(), parsed.values.config ?? 'anseronui.config.json'), parsed.positionals[0], parsed.values);
   else if (command === "setup") setupStandalone(resolve(process.cwd(), parsed.values.config ?? 'anseronui.config.json'), { prepareCompiler: true });
@@ -136,7 +169,7 @@ try {
     console.log(`AnseronUI CLI
 
   create <directory> [--name AppName] [--application-id com.example.app] [--package specifier] [--local-framework] [--force]
-  setup | check | typecheck [--config path]
+  setup | typecheck [--config path]\n  check [--config-only | --page name | --file path] [--target platform] [--config path] [--json]\n  prove [--framework] [--page name | --file path] [--config path] [--json]\n  describe [name] [--target platform] [--json]\n  simulate <flow.yaml|flow.json> | simulate --page name [--json]\n  verify [--page name | --affected] [--json]
   build <ios|ios-device|android|web|macos|harmony> [--release|--signed] [--config path]
   run ios [--device UUID-or-name] [--no-build] [--dry-run] [--config path]
   run android [--device serial | --avd name] [--no-build] [--dry-run] [--config path]
@@ -144,12 +177,16 @@ try {
   run macos [--no-build] [--dry-run] [--config path]
   dev web [--config path]
   devtools [--port 8091] [--host 127.0.0.1]
-  inspect <sessions|logs|network|native|nodes|log-detail|network-detail|native-detail|node-detail|props|state|edit|shot> [--pager id] [--query text] [--id id] [--server URL]
+  inspect <sessions|layout|accessibility|diff|logs|network|native|nodes|log-detail|network-detail|native-detail|node-detail|props|state|edit|shot> [--pager id] [--query text] [--id id] [--server URL]
   integrate <existing-project> [--name app-name] [--force]
 
 From a generated app: npm run ios / npm run android / npm run macos.
 iOS run targets simulators. Use --release for production builds; store distribution requires platform signing credentials.`);
   }
 } catch (error) {
-  fail(error instanceof Error ? error.message : String(error));
+  const message = error instanceof Error ? error.message : String(error);
+  const usage = error.code?.startsWith('ERR_') || /missing dependency|Config not found|Cannot find (module|package)/i.test(message) || error.usage || error.code === 'ENOENT';
+  if (args.includes('--json')) console.log(JSON.stringify({ok:false,diagnostics:[{stage:parsed ? command : 'cli',code:usage?'CLI_ARGUMENT_OR_ENVIRONMENT':'INVALID_'+command.toUpperCase(),severity:'error',message,suggestion:'Check the command arguments, configuration and installed dependencies.'}]}));
+  else fail(message);
+  process.exitCode = usage ? 2 : 1;
 }

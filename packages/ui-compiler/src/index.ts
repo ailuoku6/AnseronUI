@@ -3,7 +3,28 @@ import { hostTemplate, localComponentReturn, type OptimizationReport } from "./t
 export type { OptimizationReport } from "./templates.js";
 import { originalSource, printMapped, type MappedSource } from "./source-map.js";
 
-export interface CompileDiagnostic { code: string; message: string; line: number; column: number }
+export interface CompileDiagnostic { code: string; message: string; line: number; column: number;
+  file?: string; component?: string; severity?: "error" | "warning"; stage?: string; facts?: string[]; suggestion?: string; docs?: string;
+}
+const fixes: Record<string, string> = {
+  DYNAMIC_TAG: "Use a named component such as View or Text.",
+  DYNAMIC_PROP: "Use explicit property names without namespaces.",
+  DYNAMIC_SPREAD: "Pass each known prop by name.",
+  HOOK_NOT_TOP_LEVEL: "Call the Hook at the top level. Move conditional logic into its callback.",
+  HOOK_AFTER_EARLY_RETURN: "Move the Hook before the early return or extract a separate component.",
+  HOOK_OUTSIDE_COMPONENT: "Move the Hook into a component or custom Hook.",
+  TSX_PARSE: "Fix the TSX syntax at this location first.",
+};
+function context(node: ts.Node): string | undefined {
+  for (let p = node.parent; p; p = p.parent) {
+    if (ts.isFunctionDeclaration(p) && p.name) return p.name.text;
+    if (ts.isVariableDeclaration(p) && p.initializer && (ts.isArrowFunction(p.initializer) || ts.isFunctionExpression(p.initializer))) return p.name.getText();
+  }
+}
+function exitIn(node: ts.Node): ts.ReturnStatement | undefined {
+  if (ts.isFunctionLike(node)) return;
+  return ts.isReturnStatement(node) ? node : ts.forEachChild(node, exitIn);
+}
 export interface CompileResult { source: string; diagnostics: CompileDiagnostic[]; mapped: MappedSource; optimizations: OptimizationReport[] }
 
 /** P0 TSX lowering. It preserves TS type syntax for the subsequent static compiler. */
@@ -13,12 +34,13 @@ export function lowerTSX(source: string, fileName = "page.tsx", options: { devto
   const checker = options.program?.getTypeChecker();
   const diagnostics: CompileDiagnostic[] = [];
   let usedJSX = false;
-  const report = (node: ts.Node, code: string, message: string): void => {
+  const report = (node: ts.Node, code: string, message: string, facts: string[] = []): void => {
     const location = file.getLineAndCharacterOfPosition(node.getStart(file));
-    diagnostics.push({ code, message, line: location.line + 1, column: location.character + 1 });
+    diagnostics.push({ code, message, stage: "tsx", severity: "error", file: fileName, component: context(node),
+      facts, suggestion: fixes[code], docs: "docs/reference/typescript.md", line: location.line + 1, column: location.character + 1 });
   };
 
-  const inspectHooks = (node: ts.Node, inFunction = false, guarded = false): void => {
+  const inspectHooks = (node: ts.Node, inFunction = false, guarded = false, early?: ts.ReturnStatement): void => {
     const isFunction = ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node);
     if (isFunction) {
       const name = node.name && ts.isIdentifier(node.name) ? node.name.text
@@ -29,12 +51,36 @@ export function lowerTSX(source: string, fileName = "page.tsx", options: { devto
       ts.forEachChild(node, child => inspectHooks(child, true, !ownScope));
       return;
     }
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^use[A-Z]/.test(node.expression.text)) {
+    if (ts.isBlock(node)) {
+      for (const statement of node.statements) {
+        inspectHooks(statement, inFunction, guarded, early);
+        early ??= exitIn(statement);
+      }
+      return;
+    }
+    if (ts.isBinaryExpression(node) && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken,
+      ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.BarBarEqualsToken,
+      ts.SyntaxKind.QuestionQuestionEqualsToken].includes(node.operatorToken.kind)) {
+      inspectHooks(node.left, inFunction, guarded, early);
+      inspectHooks(node.right, inFunction, true, early);
+      return;
+    }
+    if (ts.isCallExpression(node) && (ts.isIdentifier(node.expression) || ts.isPropertyAccessExpression(node.expression))) {
+      const symbol = checker?.getSymbolAtLocation(ts.isIdentifier(node.expression) ? node.expression : node.expression.name);
+      const decl = symbol?.declarations?.[0];
+      const name = decl && ts.isImportSpecifier(decl) ? (decl.propertyName ?? decl.name).text
+        : ts.isIdentifier(node.expression) ? node.expression.text : node.expression.name.text;
+      const method = ts.isPropertyAccessExpression(node.expression);
+      const namespace = method && ts.isPropertyAccessExpression(node.expression) && checker?.getSymbolAtLocation(node.expression.expression)?.declarations?.some(ts.isNamespaceImport);
+      if (/^use[A-Z]/.test(name) && (!method || namespace)) {
       if (!inFunction) report(node, "HOOK_OUTSIDE_COMPONENT", "Hooks require a component or custom Hook");
       else if (guarded) report(node, "HOOK_NOT_TOP_LEVEL", "Hooks must run in a fixed top-level order");
+      else if (early) report(node, "HOOK_AFTER_EARLY_RETURN", "A return path bypasses " + name,
+        ["return at line " + (file.getLineAndCharacterOfPosition(early.getStart(file)).line + 1), name + " runs on the continuing path"]);
+      }
     }
     const isGuard = ts.isIfStatement(node) || ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node) || ts.isWhileStatement(node) || ts.isDoStatement(node) || ts.isSwitchStatement(node) || ts.isConditionalExpression(node) || ts.isTryStatement(node);
-    ts.forEachChild(node, child => inspectHooks(child, inFunction, guarded || isGuard));
+    ts.forEachChild(node, child => inspectHooks(child, inFunction, guarded || isGuard, early));
   };
   inspectHooks(file);
 
@@ -137,7 +183,7 @@ export function lowerTSX(source: string, fileName = "page.tsx", options: { devto
   result.dispose();
   for (const diagnostic of (file as ts.SourceFile & { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics ?? []) {
     const location = file.getLineAndCharacterOfPosition(diagnostic.start ?? 0);
-    diagnostics.push({ code: "TSX_PARSE", message: ts.flattenDiagnosticMessageText(diagnostic.messageText, " "), line: location.line + 1, column: location.character + 1 });
+    diagnostics.push({ code: "TSX_PARSE", stage: "tsx", severity: "error", file: fileName, facts: [], suggestion: fixes.TSX_PARSE, docs: "docs/reference/typescript.md", message: ts.flattenDiagnosticMessageText(diagnostic.messageText, " "), line: location.line + 1, column: location.character + 1 });
   }
   return { source: output, diagnostics, mapped, optimizations };
 }

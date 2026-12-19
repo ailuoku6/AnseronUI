@@ -334,6 +334,28 @@ public final class SharedCoreTest {
         } finally { instrumentation.runOnMainSync(() -> activity.finish()); }
     }
 
+    @Test public void testComponentContracts() throws Exception {
+        Intent intent=new Intent(instrumentation.getTargetContext(),MainActivity.class);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        intent.putExtra("page","contracts");
+        activity=instrumentation.startActivitySync(intent);
+        try {
+            waitFor("initial");
+            tap("Exercise");
+            waitFor("verified");
+            // The list window may be committed one frame after the native scroll callback.
+            waitFor("item 90");
+            instrumentation.runOnMainSync(()->{
+                View root=activity.getWindow().getDecorView();
+                for(String id:new String[]{"box","spans","controlled","asset","media","switch","date","item-90","first","second"})
+                    assertNotNull(id,findTag(root,id));
+                assertFalse(findTag(root,"exercise").isEnabled());
+                assertEquals("AB",((TextView)findTag(root,"spans")).getText().toString());
+                assertEquals("updated",((TextView)findTag(root,"updated")).getText().toString());
+                assertEquals("accepted",((TextView)findTag(root,"controlled")).getText().toString());
+            });
+        } finally { instrumentation.runOnMainSync(()->activity.finish()); }
+    }
     @Test public void testSharedPages() throws Exception {
         Intent intent=new Intent(instrumentation.getTargetContext(),MainActivity.class); intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         intent.putExtra("page", "counter");

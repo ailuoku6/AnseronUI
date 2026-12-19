@@ -28,11 +28,22 @@ import Darwin
         }
         UNUserNotificationCenter.current().delegate = self
         if let url = options?[.url] as? URL { AnseronUILinks.receive(url) }
-        let window = UIWindow(frame: UIScreen.main.bounds)
+        return true
+    }
+}
+
+final class DemoSceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene else { return }
+        for context in options.urlContexts { AnseronUILinks.receive(context.url) }
+        let window = UIWindow(windowScene: scene)
         window.rootViewController = DemoController()
         window.makeKeyAndVisible()
         self.window = window
-        return true
+    }
+    func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
+        for context in contexts { AnseronUILinks.receive(context.url) }
     }
 }
 

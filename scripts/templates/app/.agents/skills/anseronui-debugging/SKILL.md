@@ -66,3 +66,7 @@ Props, styles and state are not all editable. Event handlers, children, refs, co
 Read the packaged [DevTools reference](../../../node_modules/anseronui/dist/sdk/docs/diagnostics/devtools.md) for LAN setup, target-specific behavior, screenshot limits and edit schemas.
 
 Screenshots can disagree with visible pixels for cross-origin Web media, system-composited/video layers, transforms and virtualized lists; verify those on the actual target.
+
+## Inspect the installed SDK
+
+Use `npx anseronui describe TextInput --json` to check the current API. Run `npx anseronui check --page home --json` with the registered page name. Check a trusted interaction flow with `npm run verify`. Query `npx anseronui inspect layout --pager PAGE --issues` on a live Debug session. Confirm the result on the target platform.

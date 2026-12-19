@@ -64,6 +64,20 @@ import AVKit
         view.onDiagnostic = { errors.append("\($0): \($1)") }
         func label(_ text:String) -> Bool { descendants(view).contains { ($0 as? NSTextField)?.stringValue == text } }
         func button(_ title:String) -> NSView { descendants(view).first { $0.accessibilityRole() == .button && $0.accessibilityLabel() == title }! }
+        view.load(page:"contracts")
+        wait("contract first frame"){ label("initial") }
+        button("Exercise").accessibilityPerformPress()
+        wait("contracts",timeout:20){ label("verified") }
+        for id in ["box","spans","controlled","asset","media","switch","date","item-90","first","second"] {
+            check(descendants(view).contains { $0.identifier?.rawValue == id },id)
+        }
+        check(label("updated"),"updated text")
+        check(label("accepted"),"controlled value")
+        check(descendants(view).contains { ($0 as? NSTextView)?.string == "AB" } || label("AB"),"updated spans")
+        check(!button("Exercise").isAccessibilityEnabled(),"disabled")
+        for id in ["view.resize","text.update","rich.spans","button.disabled","input.controlled","scroll.offset","image.load","video.mount","native.switch","date.controlled","list.jump","fragment.children"] {
+            print("AnseronUIContract:" + id)
+        }
         view.load(page:"counter", params:["origin":"root"])
         wait("counter first frame") { label("Count: 0") || !errors.isEmpty }
         wait("root route parameters") { label("路由参数: {\"origin\":\"root\"}") }

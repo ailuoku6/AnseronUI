@@ -22,11 +22,22 @@ import UserNotifications
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         UNUserNotificationCenter.current().delegate = self
         if let url = options?[.url] as? URL { AnseronUILinks.receive(url) }
-        let window = UIWindow(frame: UIScreen.main.bounds)
+        return true
+    }
+}
+
+final class AppSceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene else { return }
+        for context in options.urlContexts { AnseronUILinks.receive(context.url) }
+        let window = UIWindow(windowScene: scene)
         window.rootViewController = AppController()
         window.makeKeyAndVisible()
         self.window = window
-        return true
+    }
+    func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
+        for context in contexts { AnseronUILinks.receive(context.url) }
     }
 }
 

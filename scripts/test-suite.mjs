@@ -13,6 +13,8 @@ const directory = `.verification/tests/${name}`;
 await mkdir(directory, { recursive: true });
 const report = { suite: name, startedAt: new Date().toISOString(), platform: `${process.platform}-${process.arch}`, status: 'running', steps: steps.map(command => ({ command, status: 'not-run' })) };
 const save = () => writeFile(`${directory}/results.json`, JSON.stringify(report, null, 2) + '\n');
+const adapter = ['web','ios','android','macos','harmony'].includes(name) ? await import('./testing/contracts.mjs') : undefined;
+if (adapter) report.contractSource = adapter.source(name);
 await save();
 async function run() {
   for (const [index, step] of report.steps.entries()) {
@@ -31,6 +33,12 @@ try {
 } catch (error) {
   report.status = 'failed'; report.error = String(error); console.error(error); process.exitCode = 1;
 } finally {
+  if (adapter) {
+    report.contracts=adapter.evidence(report);
+    if(report.status==='passed'&&report.contracts.cases.some(c=>c.status!=='passed')){
+      report.status='failed';report.error='Missing component contract evidence';console.error(report.error);process.exitCode=1;
+    }
+  }
   report.finishedAt = new Date().toISOString(); await save();
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, `### ${name}: ${report.status}\n\n` + report.steps.map(step => `- ${step.status}: \`${step.command.join(' ')}\``).join('\n') + '\n');
 }

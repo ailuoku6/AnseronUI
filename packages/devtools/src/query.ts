@@ -1,3 +1,4 @@
+import { issues,compareFrames } from './issues.js';
 import type { DevtoolsHub } from './hub.js';
 
 const groups = ['logs', 'network', 'native', 'nodes'] as const;
@@ -6,11 +7,22 @@ export function inspectQuery(hub: DevtoolsHub, subject: string, params: URLSearc
   const ok = (body: unknown) => ({ status: 200, body });
   const error = (status: number, error: string) => ({ status, body: {error} });
   if (subject === 'sessions') return ok({sessions: hub.summaries()});
-  if (!groups.includes(subject as typeof groups[number])) return error(404, 'UNKNOWN_SUBJECT');
+  if (![...groups,'layout','accessibility','diff'].includes(subject)) return error(404,'UNKNOWN_SUBJECT');
   const pager = params.get('pagerId');
   if (!pager) return error(400, 'PAGER_REQUIRED');
   const session = hub.sessions.get(pager);
   if (!session || session.stale) return error(404, 'PAGE_OFFLINE');
+  if(subject==='layout'||subject==='accessibility'){
+    const id=params.get('id');
+    if(id!==null&&!session.nodes.has(Number(id)))return error(404,'UNKNOWN_ID');
+    return ok({pagerId:pager,version:session.version,versions:[...session.history.keys()],
+      issues:issues(session.nodes,subject==='accessibility').filter(item=>id===null||item.id===Number(id))});
+  }
+  if(subject==='diff'){
+    const before=session.history.get(Number(params.get('before'))),after=session.history.get(Number(params.get('after')));
+    if(!before||!after)return error(404,'UNKNOWN_SNAPSHOT');
+    return ok({pagerId:pager,...compareFrames(before,after)});
+  }
   const items = subject === 'nodes' ? [...session.nodes.values()] : session[subject as 'logs' | 'network' | 'native'];
   if (id !== undefined) {
     const item = items.find(item => String('seq' in item ? item.seq : item.id) === id);

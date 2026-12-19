@@ -8,14 +8,16 @@ const directories = [
   'packages/devtools/native', 'packages/devtools/instrumentation',
   'packages/core/native', 'packages/render-harmony/src', 'packages/render-ios/Sources', 'packages/render-macos/Sources',
   'packages/render-android/src/main/java', 'packages/render-android/src/main/cpp',
-  'scripts/templates/app',
+  'scripts/templates/app', 'scripts/agent',
 ];
 const files = [
+  'formal/lean-toolchain', 'formal/contexts.json', 'scripts/testing/generate-replay.mjs',
+  ...['Business','Compiler','Replay','Expression','Protocol','Safety','Layout','Memory','Jobs','Discovery'].map(name => 'formal/'+name+'.lean'),
   'LICENSE', 'THIRD_PARTY_NOTICES.md',
   'docs/guides/project/app-icons.md', 'docs/guides/ui/styles.md', 'docs/guides/ui/virtual-list.md', 'docs/guides/navigation/page-lifecycle.md',
   'docs/reference/typescript.md', 'docs/reference/components.md', 'docs/guides/ui/component-composition.md', 'docs/guides/ui/interactions.md',
   'docs/guides/navigation/timers.md', 'docs/guides/services/native-services.md', 'docs/guides/services/native-extensions.md',
-  'docs/diagnostics/devtools.md', 'docs/diagnostics/performance.md', 'docs/diagnostics/error-stacks.md',
+  'docs/diagnostics/agent-tools.md', 'docs/diagnostics/devtools.md', 'docs/diagnostics/performance.md', 'docs/diagnostics/error-stacks.md',
   'packages/render-macos/Package.swift', 'packages/flexily/LICENSE', 'packages/render-ios/Package.swift',
   'packages/render-android/src/main/AndroidManifest.xml',
   'internal/toolchain/build-library.mjs', 'internal/toolchain/harmony-api21.patch', 'docs/platforms/harmonyos.md', 'internal/toolchain/async-embedding.patch', 'internal/toolchain/scriptc.vendor.json',

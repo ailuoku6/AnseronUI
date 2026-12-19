@@ -541,7 +541,17 @@ void apply(napi_env e,Surface &s,napi_value p){
   const std::set<std::string> supported={"View","Text","TextInput","RichText","ScrollView","Image","Video","Native"};
   for(uint32_t i=0;i<length;i++){
     napi_value c;napi_get_element(e,commands,i,&c);auto kind=str(e,property(e,c,"type"));auto id=integer(e,property(e,c,"nodeId"));
-    if(kind=="CreateNode"){auto nodeKind=str(e,property(e,c,"kind"));check(supported.count(nodeKind),"UNSUPPORTED_NODE");topology.create(id,nodeKind);if(nodeKind=="Native")check(anseronui::factories().count(str(e,property(e,c,"nativeName"))),"NATIVE_COMPONENT_UNREGISTERED");continue;}
+    if(kind=="CreateNode"){
+      auto nodeKind=str(e,property(e,c,"kind"));
+      check(supported.count(nodeKind),"UNSUPPORTED_NODE");
+      topology.create(id,nodeKind);
+      if(nodeKind=="Native"){
+        const auto name=str(e,property(e,c,"nativeName"));
+        // Built-in pickers are constructed directly by the renderer below.
+        check(name=="AnseronUI.DateTimePicker" || anseronui::factories().count(name),"NATIVE_COMPONENT_UNREGISTERED");
+      }
+      continue;
+    }
     topology.check(id);
     if(kind=="InsertChild"||kind=="MoveChild")topology.attach(id,integer(e,property(e,c,"parentId"),true),integer(e,property(e,c,"index"),true));
     else if(kind=="DetachChild")topology.detach(id);

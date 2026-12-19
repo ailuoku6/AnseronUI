@@ -8,6 +8,8 @@ export class DevtoolsSession {
   readonly pagerId: string;
   page = "";
   lastSeenAt = 0;
+  history = new Map<number, Map<number,DevtoolsNode>>();
+  version = 0;
   nodes = new Map<number, DevtoolsNode>();
   logs: DevtoolsLog[] = [];
   network: DevtoolsNetwork[] = [];
@@ -37,13 +39,18 @@ export class DevtoolsSession {
   apply(snapshot: DevtoolsSnapshot): void {
     if (snapshot.seq !== undefined && snapshot.seq <= this.lastSeq) return;
     if (snapshot.seq !== undefined) this.lastSeq = snapshot.seq;
+    if(this.stale)this.history.clear();
     this.lastSeenAt = Date.now();
     if (snapshot.sampleMs) this.sampleMs = snapshot.sampleMs;
     if (snapshot.capabilities) this.capabilities = snapshot.capabilities;
     if (snapshot.device) this.device = snapshot.device;
     if (snapshot.page) this.page = snapshot.page;
     if (snapshot.platform) this.platform = snapshot.platform;
-    if (snapshot.nodes) this.nodes = new Map(snapshot.nodes.map(node => [node.id, node]));
+    if (snapshot.nodes) {
+      this.nodes = new Map(snapshot.nodes.map(node => [node.id, node]));
+      this.history.set(++this.version,this.nodes);
+      while(this.history.size>20)this.history.delete(this.history.keys().next().value!);
+    }
     if (snapshot.screenshot) this.screenshot = snapshot.screenshot;
     if (snapshot.stats) this.stats = { ...snapshot.stats };
     if (snapshot.logs?.length) this.logs = [...new Map([...this.logs, ...snapshot.logs].map(l => [l.seq, l])).values()].slice(-MAX_LOGS);

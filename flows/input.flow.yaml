@@ -1,0 +1,9 @@
+page: async-form
+params: {source: flow}
+steps:
+  - expect: {testID: form-route-params, text: '路由参数: {"source":"flow"}'}
+  - snapshot: {}
+  - input: {testID: form-draft, value: hello}
+  - expect: {testID: form-draft, value: hello}
+  - diff: {}
+  - expect: {eventCount: {input: 1}}

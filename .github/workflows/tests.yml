@@ -41,6 +41,27 @@ jobs:
           path: .verification/tests/unit
           if-no-files-found: warn
 
+  formal:
+    name: Lean protocol proofs and replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y elan
+          elan toolchain install "$(cat formal/lean-toolchain)"
+      - run: npm run test:ci -- formal
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: test-formal
+          path: .verification/tests/formal
+
   runtime:
     name: ${{ matrix.suite }} runtime
     runs-on: ${{ matrix.os }}
@@ -234,7 +255,7 @@ jobs:
   complete:
     name: Full test gate
     if: always()
-    needs: [unit, runtime, android-build, device-config, android, harmony]
+    needs: [unit, formal, runtime, android-build, device-config, android, harmony]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

@@ -1,0 +1,25 @@
+name = "anseron"
+moreLeanArgs = ["-DwarningAsError=true"]
+defaultTargets = ["Protocol", "Replay", "Safety", "Layout", "Compiler", "Memory", "Jobs", "Discovery", "Business"]
+
+[[lean_lib]]
+name = "Business"
+
+[[lean_lib]]
+name = "Protocol"
+[[lean_lib]]
+name = "Expression"
+[[lean_lib]]
+name = "Replay"
+[[lean_lib]]
+name = "Safety"
+[[lean_lib]]
+name = "Layout"
+[[lean_lib]]
+name = "Compiler"
+[[lean_lib]]
+name = "Memory"
+[[lean_lib]]
+name = "Jobs"
+[[lean_lib]]
+name = "Discovery"

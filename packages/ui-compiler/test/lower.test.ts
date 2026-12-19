@@ -44,3 +44,10 @@ describe("TSX lowering", () => {
     expect(result.diagnostics.map(item => item.code)).toEqual(['HOOK_NOT_TOP_LEVEL', 'HOOK_NOT_TOP_LEVEL', 'HOOK_NOT_TOP_LEVEL']);
   });
 });
+
+it('tracks early exits and short-circuit calls without leaking nested returns', () => {
+  const code = (src:string) => lowerTSX('function Page(ok:boolean){'+src+'}').diagnostics.map(d=>d.code);
+  expect(code('if (!ok) return null; useState(0)')).toEqual(['HOOK_AFTER_EARLY_RETURN']);
+  expect(code('ok && useState(0)')).toEqual(['HOOK_NOT_TOP_LEVEL']);
+  expect(code('const f=()=>{return 1}; useState(0); if (!ok) return null')).toEqual([]);
+});

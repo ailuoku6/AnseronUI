@@ -43,3 +43,11 @@ AnseronUI compiles a supported TypeScript/JavaScript subset. TypeScript declarat
 5. Confirm behavior in the target runtime. When a build diagnostic comes from TSX lowering or scriptc, use the first diagnostic and source location, then make a small reproduction.
 
 Read the packaged [TypeScript / TSX reference](../../../node_modules/anseronui/dist/sdk/docs/reference/typescript.md), [component reference](../../../node_modules/anseronui/dist/sdk/docs/reference/components.md), [component composition guide](../../../node_modules/anseronui/dist/sdk/docs/guides/ui/component-composition.md), [styles](../../../node_modules/anseronui/dist/sdk/docs/guides/ui/styles.md), [events and gestures](../../../node_modules/anseronui/dist/sdk/docs/guides/ui/interactions.md), [virtual lists](../../../node_modules/anseronui/dist/sdk/docs/guides/ui/virtual-list.md), [services](../../../node_modules/anseronui/dist/sdk/docs/guides/services/native-services.md), [native extensions](../../../node_modules/anseronui/dist/sdk/docs/guides/services/native-extensions.md) or [timers](../../../node_modules/anseronui/dist/sdk/docs/guides/navigation/timers.md) when the task needs full API details.
+
+## Check proof obligations without a device
+
+With Lean 4.33.1 installed, run `npm run prove` for TSX lowering and explicit `@prove` properties, or `npm run prove -- --framework` to recheck SDK models too. See the [proof scope and input domains](../../../node_modules/anseronui/dist/sdk/docs/diagnostics/agent-tools.md). For reducers use `@initial` and `@invariant`. For single-slot pages use `@invariant` on the component. Check the input domains, unannotated functions and all four TSX modes in the JSON report. Report unsupported cases, model limits in `coverage`, and input assumptions. Runtime interactions still need their own tests.
+
+## Inspect the installed SDK
+
+Use `npx anseronui describe TextInput --json` to check the current API. Run `npx anseronui check --page home --json` with the registered page name. Check a trusted interaction flow with `npm run verify`. Query `npx anseronui inspect layout --pager PAGE --issues` on a live Debug session. Confirm the result on the target platform.

@@ -24,7 +24,7 @@ class MainActivity : Activity() {
             insets
         }
         val pages = LinearLayout(this)
-        for (page in availablePages) {
+        for (page in availablePages.filterNot { it == "contracts" }) {
             val title = pageTitle(page)
             pages.addView(Button(this).apply { text = title; setOnClickListener { showPage(page) } }, LinearLayout.LayoutParams(0, -2, 1f))
         }
@@ -33,7 +33,19 @@ class MainActivity : Activity() {
             onDiagnostic = { code, message -> status.text = "$code: $message" }
             onFailure = { error -> status.text = "Error: $error"; android.util.Log.e("AnseronUI", "Host failed", error) }
         }
-        layout.addView(pages); layout.addView(status); layout.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+        val fill = LinearLayout.LayoutParams(-1, 0, 1f)
+        if (intent.getStringExtra("page") == "contracts") {
+            // Keep the list viewport below the picker reachable even on a 320 × 533 dp display.
+            val page = ScrollView(this).apply { isFillViewport = true }
+            val container = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            container.addView(content, LinearLayout.LayoutParams(-1, (600 * resources.displayMetrics.density).toInt()))
+            page.addView(container)
+            layout.addView(page, fill)
+        } else {
+            layout.addView(pages)
+            layout.addView(status)
+            layout.addView(content, fill)
+        }
         setContentView(layout)
         showPage(intent.getStringExtra("page")?.takeIf { it in availablePages } ?: availablePages.firstOrNull() ?: "counter")
     }

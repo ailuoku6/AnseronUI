@@ -1,0 +1,423 @@
+import { frameworkProof, dependenciesAllowed } from '../agent/framework-proof.mjs';
+import { checkReplay, generate } from './generate-replay.mjs';
+import { spawnSync } from 'node:child_process';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { resolve, delimiter } from 'node:path';
+import assert from 'node:assert/strict';
+const local = resolve('.verification/lean/bin');
+const env = { ...process.env, PATH: [local, process.env.PATH].join(delimiter) };
+function lake(args, input) {
+  const r = spawnSync('lake', args, { cwd: 'formal', encoding: 'utf8', input, env });
+  if (r.status !== 0) throw Error(r.error?.message ?? r.stdout + r.stderr);
+  return r.stdout;
+}
+const pin = readFileSync('formal/lean-toolchain', 'utf8').trim().split(':v')[1];
+assert(lake(['env', 'lean', '--version']).includes('version ' + pin + ','));
+checkReplay();
+lake(['build']);
+if (process.argv[2] !== 'replay') {
+  const { names, audit } = frameworkProof(process.cwd());
+  const log = lake(
+    ['env', 'lean', '-DwarningAsError=true', '--stdin'],
+    'import Safety\nimport Layout\nimport Compiler\nimport Jobs\nimport Discovery\nimport Business\n' +
+      audit +
+      '\n',
+  );
+  for (const name of names) assert(dependenciesAllowed(log, name), name + ' unexpected dependencies');
+  console.log(log);
+  const dir = '.verification/tests/formal';
+  mkdirSync(dir, { recursive: true });
+  const reports = [];
+  const manifest = dir + '/template.json';
+  writeFileSync(
+    manifest,
+    JSON.stringify({
+      schemaVersion: 2,
+      buildId: 'proof-template',
+      pages: ['home', 'details'].map((name) => ({
+        name,
+        export: name + 'Page',
+        source: resolve('scripts/templates/app/src/pages/' + name + '.tsx'),
+      })),
+    }),
+  );
+  const business = 'scripts/testing/fixtures/business/orders.tsx';
+  for (const args of [[], ['--framework', '--config', manifest], ['--file', business]]) {
+    const r = spawnSync(process.execPath, ['scripts/anseronui.mjs', 'prove', ...args, '--json'], {
+      encoding: 'utf8',
+      env,
+    });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const report = JSON.parse(r.stdout);
+    assert(report.ok && report.proofs.length && report.proofs.every((x) => x.status === 'verified'));
+    reports.push(report);
+  }
+  assert(reports.every((r) => !r.diagnostics.length));
+  assert(reports[0].proofs.some((p) => p.templates > 0));
+  for (const report of reports) {
+    assert.equal(report.coverage.compiler.fullTSXCompiler, false);
+    const pages = report.proofs.filter((p) => p.kind === 'tsx');
+    for (const page of new Set(pages.map((p) => p.file))) {
+      assert.deepEqual(
+        pages.filter((p) => p.file === page).map((p) => p.mode),
+        ['default', 'plain', 'devtools', 'devtools-plain'],
+      );
+    }
+  }
+  const { memory, scheduling, discovery } = reports[1].coverage;
+  assert.equal(memory.fullECMAScript, false);
+  assert.equal(scheduling.fullHostScheduler, false);
+  assert.equal(scheduling.fullPromises, false);
+  assert.equal(discovery.productionGraphComplete, false);
+  const { certificate } = await import('../agent/prove.mjs');
+  const src = [
+    ['element', 0, 0],
+    ['element', 1, 0],
+    ['context', 2, 2],
+  ];
+  const obligation = (out) =>
+    'import Compiler\nopen Translation\ntheorem checkArtifact {σ : Type} ' + certificate({ src, out }) + '\n';
+  lake(['env', 'lean', '--stdin'], obligation(src));
+  for (const out of [
+    [src[1], src[0], src[2]],
+    [...src.slice(0, 2), ['context', 2, 1]],
+  ]) {
+    assert.throws(() => lake(['env', 'lean', '--stdin'], obligation(out)), /rfl.*failed/);
+  }
+  const obligations = reports[2].proofs.filter((p) => p.kind === 'property');
+  assert.deepEqual(
+    obligations.map((p) => p.name),
+    [
+      'invoice',
+      'split',
+      'sum',
+      'double',
+      'discounted',
+      'order',
+      'search',
+      'Quantity',
+      'half',
+      'thirds',
+      'walk',
+      'capped',
+      'retryPrice',
+      'Snapshot',
+    ],
+  );
+  assert.equal(reports[2].coverage.business.arbitraryTypeScript, false);
+  assert.deepEqual(obligations.find((p) => p.model === 'page').events, [
+    'add.onClick',
+    'remove.onClick',
+    'reset.onClick',
+  ]);
+  assert.equal(obligations.find((p) => p.name === 'Snapshot').capturesSnapshot, true);
+  assert.deepEqual(obligations[0].calls, ['subtotal']);
+  assert.equal(reports[1].framework?.theorems, names.length);
+  assert(reports[1].proofs.some((p) => p.name === 'increment'));
+  writeFileSync(dir + '/proofs.json', JSON.stringify({ names, reports }, null, 2));
+  console.log(
+    names.length + ' audited theorems and ' + reports.flatMap((r) => r.proofs).length + ' app certificates.',
+  );
+  // Change one executable path or contract per function. Check that the
+  // exact same source files typecheck, then fail their own Lean obligations.
+  const brokenFile = dir + '/Orders.tsx';
+  writeFileSync(
+    dir + '/pricing.ts',
+    readFileSync('scripts/testing/fixtures/business/pricing.ts', 'utf8').replace(
+      'units * price',
+      'units * price + 1',
+    ),
+  );
+  let wrong = readFileSync(business, 'utf8');
+  for (const [from, to] of [
+    ['n % 3 };', 'n % 0 };'],
+    ['values[i]', 'values[i + 1]'],
+    ['double(n - 1)', 'double(n)'],
+    ['catch {\n    return 0;', 'catch {\n    return -1;'],
+    ["'ship' && state.paid", "'ship'"],
+    ["'response' && event.id === state.latest", "'response'"],
+    ['n < 10 ? n + 1 : n', 'n + 1'],
+    ['value / 2', 'value / 4'],
+    ['@requires n % 3 === 0', '@requires n >= 0'],
+    ['while (i < n)', 'while (i <= n)'],
+    ['@initial 0', '@initial 5'],
+    ['catch(() => 0)', 'catch(() => 41)'],
+    ['count < 10 ? count + 1 : count', 'count + 1'],
+  ]) {
+    assert(wrong.includes(from), from);
+    wrong = wrong.replace(from, to);
+  }
+  writeFileSync(brokenFile, wrong);
+  const mutated = spawnSync(
+    process.execPath,
+    ['scripts/anseronui.mjs', 'prove', '--file', brokenFile, '--json'],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(mutated.status, 1, mutated.stdout + mutated.stderr);
+  const badReport = JSON.parse(mutated.stdout);
+  assert(
+    badReport.diagnostics.every((d) => d.code === 'LEAN_FAILED'),
+    mutated.stdout,
+  );
+  assert.deepEqual(
+    badReport.proofs.filter((p) => p.status === 'failed').map((p) => p.name),
+    obligations.map((p) => p.name),
+  );
+  assert(badReport.proofs.every((p) => p.kind === 'property' || p.status === 'verified'));
+  writeFileSync(dir + '/business-negative.json', mutated.stdout);
+  console.log(
+    'Rejected ' + obligations.length + ' invalid application properties while preserving TSX certificates.',
+  );
+  // Compile real mutants in memory, independently of the freshness check.
+  const mutant = generate((path) =>
+    readFileSync(path, 'utf8')
+      .replace('revision !== draft.revision) return;', 'revision === draft.revision) return;')
+      .replace('consumers.add(frame.path);', 'consumers.delete(frame.path);')
+      .replace('current = previous;', 'current = scope;')
+      .replace(
+        '!this.disposed && this.runtime.hasPendingWork()',
+        '!this.disposed || this.runtime.hasPendingWork()',
+      ),
+  );
+  assert.notEqual(mutant.source, readFileSync('formal/Replay.lean', 'utf8'));
+  const broken = [
+    'import Protocol',
+    mutant.source,
+    ...['Safety', 'Memory', 'Jobs', 'Discovery'].map((name) =>
+      readFileSync('formal/' + name + '.lean', 'utf8').replace(/^import \w+\n/gm, ''),
+    ),
+  ].join('\n');
+  const bad = spawnSync('lake', ['env', 'lean', '--stdin'], {
+    cwd: 'formal',
+    timeout: 60000,
+    input: broken,
+    env,
+    encoding: 'utf8',
+  });
+  assert.equal(bad.status, 1, bad.stderr);
+  const lines = broken.split('\n');
+  const failed = new Set();
+  for (const [, line] of bad.stdout.matchAll(/<stdin>:(\d+):\d+: error: /g)) {
+    const declaration = lines
+      .slice(0, Number(line))
+      .findLast((l) => /^(theorem|def|structure|inductive) /.test(l));
+    failed.add(declaration?.split(' ')[1]);
+  }
+  for (const name of ['ackActions', 'scopeRestored', 'flushGate', 'registerAll'])
+    assert(failed.has(name), bad.stdout);
+  console.log('Production mutations rejected at ' + [...failed].join(', '));
+  const fixture = dir + '/Invalid.ts';
+  writeFileSync(
+    fixture,
+    [
+      '/** @prove result === x */',
+      'export function wrong(x:number){return x===0?1:x;}',
+      '/** @prove result > x */',
+      'export function overflow(x:number){return x+1;}',
+      '/** @prove result >= 0 */',
+      'export function clamp(x:number){return x<0?0:x;}',
+      '/** @prove result >= 0 */',
+      'export function unsupported(x:number){return Math.abs(x);}',
+    ].join('\n'),
+  );
+  const negative = spawnSync(
+    process.execPath,
+    ['scripts/anseronui.mjs', 'prove', '--file', fixture, '--json'],
+    { encoding: 'utf8', env },
+  );
+  assert.equal(negative.status, 1, negative.stdout);
+  assert.deepEqual(
+    JSON.parse(negative.stdout).proofs.map((p) => p.status),
+    ['failed', 'failed', 'verified', 'unsupported'],
+  );
+  console.log(
+    'Lean rejected inverted ACK, false postcondition and overflow. Unsupported calls failed closed.',
+  );
+} else {
+  const { ReferenceRuntime } = await import('../../packages/core/src/runtime.ts');
+  const { definePage, View, useEffect } = await import('@anseronui/ui');
+  const { CommitAssembler, splitCommit } = await import('@anseronui/protocol');
+  const trace = [],
+    actual = [];
+  const record = (event, value) => {
+    trace.push(event);
+    actual.push(value);
+  };
+  const commands = Array.from({ length: 8193 }, (_, i) => ({ type: 'RemoveNode', nodeId: i + 1 }));
+  const [begin, ...parts] = splitCommit(1, 0, commands),
+    end = parts.pop(),
+    a = new CommitAssembler();
+  a.accept(begin);
+  for (const i of [2, 0, 0, 1]) {
+    const p = parts[i];
+    record('chunk ' + i + ' ' + JSON.parse(p.data)[0].nodeId, a.accept(p));
+    if (i === 2) {
+      assert.throws(() => a.accept(end), /INCOMPLETE/);
+      record('end 3', null);
+      assert.throws(() => a.accept({ ...p, data: parts[0].data }), /CONFLICTING/);
+      record('chunk 2 1', null);
+    }
+  }
+  const assembled = a.accept(end);
+  assert.deepEqual(assembled.commands, commands);
+  record(
+    'end 3',
+    [0, 4096, 8192].map((i) => assembled.commands[i].nodeId),
+  );
+  let count = 0,
+    seq = 0,
+    ack = 0;
+  const runtime = new ReferenceRuntime({
+    bundleBuildId: 'proof',
+    pages: [
+      definePage('proof', () => {
+        useEffect(() => {
+          count++;
+        }, []);
+        return View({});
+      }),
+    ],
+  });
+  function send(payload, generation = 1) {
+    runtime.post({
+      protocolMajor: 2,
+      protocolMinor: 0,
+      bundleBuildId: 'proof',
+      runtimeEpoch: 1,
+      surfaceId: 1,
+      surfaceGeneration: generation,
+      sequence: ++seq,
+      ackSequence: ack,
+      payload,
+    });
+    const out = runtime.step();
+    for (const e of out) ack = e.sequence;
+    return out.map((e) => e.payload);
+  }
+  const create = { type: 'CreateSurface', page: 'proof', width: 100, height: 100 };
+  try {
+    const initial = send(create);
+    const commit = initial.find((p) => p.type === 'Commit');
+    assert.equal(commit.revision, 1);
+    record('begin 1 1', count);
+    const clock = initial.find((p) => p.purpose === 'renderWatchdog');
+    assert.deepEqual(
+      send({ type: 'ModuleResult', requestId: clock.requestId, ok: true, value: '' }).find(
+        (p) => p.type === 'Commit',
+      ),
+      commit,
+    );
+    record('begin 1 1', count);
+    send({ type: 'CommitAck', revision: 2 });
+    record('ack 1 2', count);
+    const reset = send({ type: 'CommitFailed', revision: 1, reason: 'FAILED' }).find(
+      (p) => p.type === 'ResetSurface',
+    );
+    assert.equal(reset.rejectedThroughTransactionId, 1);
+    record('reset 1 ' + reset.resetToken + ' 1', count);
+    record('core 1 ' + reset.resetToken, count);
+    assert(!send({ type: 'ResetAck', resetToken: reset.resetToken + 1 }).some((p) => p.type === 'Commit'));
+    record('host 1 ' + (reset.resetToken + 1), count);
+    const next = send({ type: 'ResetAck', resetToken: reset.resetToken }).find((p) => p.type === 'Commit');
+    record('host 1 ' + reset.resetToken, count);
+    assert(next.revision > 1);
+    record('begin 1 ' + next.revision, count);
+    for (const revision of [1, next.revision, next.revision]) {
+      send({ type: 'CommitAck', revision });
+      record('ack 1 ' + revision, count);
+    }
+    assert.equal(count, 1);
+    send({ type: 'DestroySurface' });
+    record('release 1', count);
+    assert.deepEqual(send(create), []);
+    record('create 1', count);
+    seq = ack = count = 0;
+    const newCommit = send(create, 2).find((p) => p.type === 'Commit');
+    record('create 2', count);
+    record('begin 2 ' + newCommit.revision, count);
+    send({ type: 'CommitAck', revision: newCommit.revision }, 1);
+    seq--;
+    record('ack 1 ' + newCommit.revision, count);
+    send({ type: 'CommitAck', revision: newCommit.revision }, 2);
+    record('ack 2 ' + newCommit.revision, count);
+  } finally {
+    runtime.dispose();
+  }
+  const model = lake(['env', 'lean', '--run', 'Runner.lean'], trace.join('\n') + '\n')
+    .trim()
+    .split('\n')
+    .map((x) => JSON.parse(x));
+  mkdirSync('.verification/tests/formal', { recursive: true });
+  writeFileSync('.verification/tests/formal/replay.json', JSON.stringify({ trace, actual, model }, null, 2));
+  assert.deepEqual(actual, model);
+  console.log('Lean and Core agree on ' + trace.length + ' observations.');
+  // Independent executable examples. Neither prove nor the static audit reads these observations.
+  const js = [Object.is(0, -0), 0 === -0, Object.is(NaN, -NaN), NaN === -NaN];
+  const obj = Object.create({ x: 5n });
+  obj.x = 6n;
+  js.push(obj.x === 6n);
+  delete obj.x;
+  js.push(obj.x === 5n);
+  let scope = 0;
+  try {
+    const saved = scope;
+    scope = 9;
+    try {
+      throw null;
+    } finally {
+      scope = saved;
+    }
+  } catch (e) {
+    js.push(e === null && scope === 0);
+  }
+  js.push(
+    await Promise.resolve({
+      get then() {
+        throw 1;
+      },
+    }).then(
+      () => false,
+      (e) => e === 1,
+    ),
+  );
+  const order = [];
+  const timer = new Promise((resolve) =>
+    setTimeout(() => {
+      order.push('task');
+      resolve();
+    }, 0),
+  );
+  const settled = await Promise.resolve({
+    then(resolve, reject) {
+      order.push('job');
+      resolve(7n);
+      reject(2);
+      throw 3;
+    },
+  });
+  js.push(settled === 7n);
+  await timer;
+  js.push(order.join(',') === 'job,task');
+  const word = new Int32Array(new SharedArrayBuffer(4));
+  const winners = [1, 2, 3].filter(() => Atomics.compareExchange(word, 0, 0, 1) === 0);
+  js.push(winners.join(',') === '1');
+  let oldReject;
+  const nested = await Promise.resolve({
+    then(resolve, reject) {
+      oldReject = reject;
+      resolve({
+        then(accept) {
+          oldReject(null);
+          accept(8n);
+        },
+      });
+      reject(null);
+      throw null;
+    },
+  });
+  js.push(nested === 8n);
+  const examples = JSON.parse(lake(['env', 'lean', '--run', 'Examples.lean']));
+  assert.deepEqual(js, examples);
+  writeFileSync('.verification/tests/formal/examples.json', JSON.stringify({ js, examples }, null, 2));
+  console.log('Lean and Node agree on ' + js.length + ' language and queue observations.');
+}

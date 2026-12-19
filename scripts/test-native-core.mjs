@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import assert from 'node:assert/strict';
 const executable = process.argv[2] ?? '.verification/core-native/probe';
@@ -72,14 +72,34 @@ const page=process.argv[3] ?? 'counter';
 await settle(await send({type:'CreateSurface',page,width:390,height:844}));
 function node(field,value) { const match=[...nodes].find(([,props])=>props[field]===value); assert(match,`Missing ${field}=${value}; ${JSON.stringify([...nodes])}`);return match[0]; }
 if (page==='counter') {
+  const observations = [];
+  function observe() {
+    // IDs, sequence numbers and debug-only requests differ across builds.
+    const tree = [...nodes.values()].map(({kind,text,testID,accessibilityLabel,frame}) =>
+      [kind,text,testID,accessibilityLabel,frame && ['x','y','width','height'].map(k=>Math.round(frame[k]*100)/100)]);
+    observations.push(tree);
+  }
+  observe();
   node('text','Count: 0');
   await settle(await send({type:'Tap',nodeId:node('accessibilityLabel','+1'),revision}));
+  observe();
   node('text','Count: 1');
   node('text', '路由参数: ' + JSON.stringify({ source: 'host', message: '原生参数' }));
   await settle(await send({ type: 'Tap', nodeId: node('accessibilityLabel', '打开 Async Form'), revision }));
   const navigation = modules.find(item => item.module === 'router' && item.method === 'push');
   assert(navigation, 'Missing route push');
   assert.deepEqual(JSON.parse(navigation.argument), { page: 'async-form', params: { source: 'counter', count: 1, message: '来自 Counter 的参数', options: { editable: true }, tags: ['路由', '示例'] } });
+  observations.push(JSON.parse(navigation.argument));
+  await settle(await send({type:'ModuleResult', requestId:navigation.requestId,ok:true,value:'null'}));
+  if (executable === 'scripts/testing/reference-stdio.mjs') {
+    console.log(JSON.stringify(observations));
+  } else if (executable.endsWith('/probe') || executable.endsWith('/wasm-stdio.mjs')) {
+    const reference = execFileSync(process.execPath,[process.argv[1],'scripts/testing/reference-stdio.mjs','counter'],{
+      encoding:'utf8', env:{...process.env,TSX_TSCONFIG_PATH:'tsconfig.framework.json'}
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(observations)),JSON.parse(reference.split('\n')[0]));
+    console.log('Counter initial and updated tree, frames and route match ReferenceRuntime');
+  }
 } else if (page === 'extensions') {
   const byID = id => node('testID', id);
   const scroll = [...nodes].find(([,props]) => props.testID === 'extensions-scroll');

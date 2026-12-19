@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluateTestGate } from '../../.github/scripts/test-gate.mjs';
 
-const jobs = ['unit', 'runtime', 'android-build', 'device-config', 'android', 'harmony'];
+const jobs = ['unit', 'formal', 'runtime', 'android-build', 'device-config', 'android', 'harmony'];
 const results = () => Object.fromEntries(jobs.map(job => [job, { result: 'success' }]));
 
 test('test gate accepts successful jobs and an explicitly skipped HarmonyOS job', () => {

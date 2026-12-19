@@ -163,3 +163,38 @@ it('replays an unacknowledged transaction without publishing effects twice', () 
   send({type:'CommitAck', revision:commit.revision}); expect(drain()).toEqual([]);
   expect(runtime.getStats().pendingRenders).toBe(0); expect(effects).toEqual([1]); runtime.dispose();
 });
+
+it('reindexes a changed context read and retires the subscription on unmount', async () => {
+  const { createContext, useContext } = await import('@anseronui/ui');
+  const A = createContext(0), B = createContext(0);
+  const seen: number[] = [];
+  let choose = (_: boolean) => {}, updateA = (_: number) => {}, updateB = (_: number) => {}, show = (_: boolean) => {};
+  function Consumer() {
+    const [second, set] = useState(false);
+    choose = set;
+    const value = useContext(second ? B : A);
+    seen.push(value);
+    return <Text>{value}</Text>;
+  }
+  function Bridge() { return <Consumer />; }
+  const host = new TestHost(definePage('read-index', () => {
+    const [a, setA] = useState(1), [b, setB] = useState(2), [visible, setVisible] = useState(true);
+    updateA = setA; updateB = setB; show = setVisible;
+    return <A.Provider value={a}><B.Provider value={b}>{visible ? <Bridge /> : null}</B.Provider></A.Provider>;
+  }));
+  try {
+    await host.mount('read-index');
+    choose(true); await host.settle();
+    updateA(3); await host.settle();
+    expect(seen).toEqual([1, 2]);
+    updateB(4); await host.settle();
+    expect(seen).toEqual([1, 2, 4]);
+    show(false); await host.settle();
+    choose(false); updateB(5); await host.settle();
+    expect(seen).toEqual([1, 2, 4]);
+    show(true); await host.settle();
+    expect(seen).toEqual([1, 2, 4, 3]);
+  } finally {
+    host.runtime.dispose();
+  }
+});

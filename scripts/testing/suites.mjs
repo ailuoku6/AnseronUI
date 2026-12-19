@@ -2,14 +2,15 @@ import { iosBenchmarkFlag } from '../ios-benchmark.mjs';
 
 const npm = (...names) => names.map(name => ['npm', 'run', name]);
 const node = (...args) => [process.execPath, ...args];
-export const browserSuites = ['extensions', 'layout', 'styles', 'routing', 'accessibility', 'accessibility-demo', 'virtual-list', 'timers', 'text-measurement'];
+export const browserSuites = ['contracts','extensions', 'layout', 'styles', 'routing', 'accessibility', 'accessibility-demo', 'virtual-list', 'timers', 'text-measurement'];
 // Optional browser checks for deployments that explicitly opt into Wasm.
 export const wasmBrowserSuites = ['split', 'accessibility-wasm', 'virtual-list-wasm', 'text-measurement-wasm'];
 
 // Each suite runs serially: Core builds share staging directories. CI runs
 // suites in separate jobs/checkouts instead of racing those directories.
 export const suites = {
-  unit: [...npm('typecheck:framework', 'typecheck:layout', 'test:framework', 'test:build', 'test:tooling', 'test:devtools', 'test:harmony', 'test:layout:upstream', 'test:package')],
+  formal: npm('test:formal','test:formal:replay'),
+  unit: [...npm('typecheck:framework', 'typecheck:layout', 'test:framework', 'test:build', 'test:tooling', 'test:devtools', 'test:harmony', 'test:layout:upstream', 'test:package','test:mutation')],
   layout: [...npm('prepare:compiler', 'test:layout:wasm')],
   native: [...npm('prepare:compiler', 'build:core:native', 'test:core:native'), node('scripts/test-core-lifecycle.mjs'), ...npm('test:stacks'),
     node('scripts/build-core.mjs', 'native', 'internal/fixtures/fine-grained/config.json'), node('--import', 'tsx', 'scripts/test-fine-grained-aot.mjs', 'native')],

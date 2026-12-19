@@ -10,7 +10,7 @@ if (![...browserSuites, ...wasmBrowserSuites].includes(suite)) throw new Error(`
 const directory = `.verification/browser/${suite}`;
 await rm(directory, { recursive: true, force: true });
 await mkdir(directory, { recursive: true });
-const entry = suite.startsWith('text-measurement') ? 'verifyTextMeasurement' : suite.startsWith('virtual-list') ? 'verifyVirtualList' : suite === 'accessibility-wasm' ? 'verifyAccessibilityWasm' : suite === 'accessibility-demo' ? 'verifyAccessibilityDemo' : suite === 'accessibility' ? 'verifyAccessibility' : suite === 'styles' ? 'verifyStyles' : suite === 'layout' ? 'verifyLayout' : suite === 'timers' ? 'verifyTimers' : suite === 'split' ? 'verifySplitTimers' : suite === 'routing' ? 'verifyRouting' : 'verifyExtensions';
+const entry = suite === 'contracts' ? 'verifyContracts' : suite.startsWith('text-measurement') ? 'verifyTextMeasurement' : suite.startsWith('virtual-list') ? 'verifyVirtualList' : suite === 'accessibility-wasm' ? 'verifyAccessibilityWasm' : suite === 'accessibility-demo' ? 'verifyAccessibilityDemo' : suite === 'accessibility' ? 'verifyAccessibility' : suite === 'styles' ? 'verifyStyles' : suite === 'layout' ? 'verifyLayout' : suite === 'timers' ? 'verifyTimers' : suite === 'split' ? 'verifySplitTimers' : suite === 'routing' ? 'verifyRouting' : 'verifyExtensions';
 const encoded = wasmBrowserSuites.includes(suite)
   ? await Promise.all(['business', 'framework'].map(async kind => (await readFile(`.verification/${kind}-wasm/entry.wasm`)).toString('base64'))) : [];
 const args = encoded.map(text => `Uint8Array.from(atob(${JSON.stringify(text)}), c => c.charCodeAt(0))`).join(',');

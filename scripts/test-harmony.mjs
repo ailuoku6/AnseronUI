@@ -16,8 +16,10 @@ const out = resolve('.verification/harmony/acceptance');
 mkdirSync(out, { recursive: true });
 const shell = (...args) => run(['-t', device, 'shell', ...args]);
 const build = JSON.parse(readFileSync(resolve('.verification/harmony/build.json'), 'utf8'));
-shell('aa', 'force-stop', build.bundleName);
-shell('aa', 'start', '-a', 'EntryAbility', '-b', build.bundleName);
+if (process.env.ANSERONUI_DEMO_STARTED !== '1') {
+  shell('aa', 'force-stop', build.bundleName);
+  assert.match(shell('aa', 'start', '-a', 'EntryAbility', '-b', build.bundleName), /success/i);
+}
 function snapshot(name) {
   const remote = '/data/local/tmp/anseronui-acceptance.json';
   shell('uitest', 'dumpLayout', '-p', remote);
@@ -54,6 +56,15 @@ function swipe(nodes, id) {
 }
 const checks = [];
 const blocked = [];
+// Installing smoke replaces the main app under the same bundle ID. Wait for
+// the package manager to finish retiring the old process before the first check.
+if (process.env.ANSERONUI_DEMO_STARTED === '1') {
+  await new Promise(resolve => setTimeout(resolve, 3000));
+  if (!shell('pidof', build.bundleName).trim()) {
+    console.log('No process after package replacement, launching installed smoke ability');
+    assert.match(shell('aa', 'start', '-a', build.ability, '-b', build.bundleName), /success/i);
+  }
+}
 let nodes = await expect('initial', 'smoke-count', 'Count: 0');
 click(nodes, 'smoke-increment');
 nodes = await expect('increment', 'smoke-count', 'Count: 1'); checks.push('native click → Core state → commit');

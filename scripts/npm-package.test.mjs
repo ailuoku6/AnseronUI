@@ -38,6 +38,7 @@ test('packed SDK creates a portable app with all native templates and no private
       'docs/reference/typescript.md', 'docs/reference/components.md', 'docs/guides/ui/component-composition.md',
       'docs/guides/ui/interactions.md', 'docs/guides/navigation/timers.md', 'docs/guides/services/native-services.md', 'docs/guides/services/native-extensions.md',
       'docs/diagnostics/devtools.md', 'docs/diagnostics/performance.md', 'docs/platforms/harmonyos.md',
+      'formal/Replay.lean', 'formal/Compiler.lean', 'formal/Business.lean', 'scripts/agent/terms.mjs', 'scripts/agent/state-proof.mjs', 'formal/lean-toolchain', 'scripts/agent/prove.mjs',
       'scripts/anseronui.mjs', 'scripts/templates/app/gitignore', 'scripts/harmony-app.mjs', 'scripts/harmony-library.mjs',
       'packages/render-harmony/src/main/ets/HarmonyMedia.ets', 'packages/render-harmony/src/main/ets/HarmonyVideoSurface.ets',
       'packages/render-harmony/src/main/ets/HarmonyApplicationServices.ets', 'packages/render-harmony/src/main/ets/HarmonyRadioServices.ets',
@@ -103,6 +104,7 @@ test('packed SDK creates a portable app with all native templates and no private
     assert.deepEqual(readFileSync(join(app, config.app.icon.default)), readFileSync(join(directory, 'package/dist/sdk/scripts/templates/app/assets/icons/app.png')));
     const metadata = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8'));
     assert.equal(metadata.dependencies.anseronui, pack.version);
+    assert.equal(metadata.scripts.prove,'anseronui prove');
     assert.equal(metadata.scripts.ios, 'anseronui run ios');
     assert.equal(metadata.scripts.harmony, 'anseronui run harmony');
     assert.equal(metadata.scripts.devtools, 'anseronui devtools');
@@ -125,13 +127,35 @@ test('packed SDK creates a portable app with all native templates and no private
     assert.doesNotMatch(readFileSync(join(sdk, 'packages/render-web/src/reference-host.ts'), 'utf8'), /["']@anseronui\//);
     // The TSX lowerer must still emit a known alias into the AOT staging tree.
     assert.match(readFileSync(join(sdk, 'packages/ui-compiler/src/index.ts'), 'utf8'), /createStringLiteral\("@anseronui\/ui\/jsx-runtime"\)/);
-    run(process.execPath, [join(sdk, 'scripts/anseronui.mjs'), 'check'], app);
+    run(process.execPath, [join(sdk, 'scripts/anseronui.mjs'), 'check', '--config-only'], app);
     // Build the published schema-2 Web host offline using its actual package
     // exports and template. No scriptc compiler or Wasm artifact is needed.
-    for (const dependency of ['vite', 'tsx']) symlinkSync(join(root, 'node_modules', dependency), join(directory, 'package/node_modules', dependency), 'dir');
+    for (const dependency of ['vite', 'tsx', 'typescript', 'yaml', '@types', 'pnpm', 'scriptc']) symlinkSync(join(root, 'node_modules', dependency), join(directory, 'package/node_modules', dependency), 'dir');
     mkdirSync(join(app, 'node_modules'), { recursive: true });
     symlinkSync(join(directory, 'package'), join(app, 'node_modules/anseronui'), 'dir');
     symlinkSync(join(root, 'node_modules/vite'), join(app, 'node_modules/vite'), 'dir');
+    for (const cmd of [['check'], ['describe','TextInput'], ['simulate','flows/home.flow.yaml'], ['verify']]) {
+      assert.equal(JSON.parse(run(process.execPath,[join(sdk,'scripts/anseronui.mjs'),...cmd,'--json'],app)).ok,true);
+    }
+    const unavailable=spawnSync(process.execPath,[join(sdk,'scripts/anseronui.mjs'),'prove','--json'],{
+      cwd:app,env:{...process.env,PATH:join(directory,'empty-bin')},encoding:'utf8'
+    });
+    assert.equal(unavailable.status,2,unavailable.stdout+unavailable.stderr);
+    const missing=JSON.parse(unavailable.stdout);
+    assert(!missing.ok && missing.diagnostics.some(d=>d.code==='LEAN_UNAVAILABLE'));
+    assert(missing.proofs.length && missing.proofs.every(p=>p.status==='unavailable'));
+    if (existsSync(join(root,'.verification/lean/bin/lean')) || process.env.ANSERONUI_TEST_LEAN) {
+      const env = {...process.env,PATH:join(root,'.verification/lean/bin')+':'+process.env.PATH};
+      const {proofs,framework}=JSON.parse(run(process.execPath,[join(sdk,'scripts/anseronui.mjs'),'prove','--framework','--json'],app,env));
+      assert.equal(framework.status,'verified');
+      assert.equal(proofs.filter(p=>p.kind==='tsx'&&p.status==='verified').length,8);
+      assert(proofs.some(p=>p.name==='increment'&&p.status==='verified'));
+      cpSync(join(root,'scripts/testing/fixtures/business'),join(app,'business'),{recursive:true});
+      const demo = JSON.parse(run(process.execPath,[join(sdk,'scripts/anseronui.mjs'),'prove','--file','business/orders.tsx','--json'],app,env));
+      assert.equal(demo.proofs.filter(p=>p.kind==='property'&&p.status==='verified').length,14);
+      assert(demo.proofs.some(p=>p.model==='page'&&p.events.includes('add.onClick')));
+      assert(demo.coverage.business.uncontractedDeclarations.some(p=>p.name==='subtotal'));
+    }
     run(process.execPath, [join(sdk, 'scripts/web-app.mjs'), 'build', join(app, 'web/vite.config.ts'), app, join(app, 'anseronui.config.json')], app);
     const webAssets = join(app, 'dist/web/assets');
     const webCode = readdirSync(webAssets).filter(name => name.endsWith('.js')).map(name => readFileSync(join(webAssets, name), 'utf8')).join('\n');

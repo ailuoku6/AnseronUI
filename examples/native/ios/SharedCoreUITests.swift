@@ -75,6 +75,28 @@ final class SharedCoreUITests: XCTestCase {
         XCTAssertEqual(toggle.label,"关闭背景模糊")
     }
 
+    func testComponentContracts() {
+        let app = XCUIApplication()
+        app.launchArguments += ["--page","contracts"]
+        launch(app)
+        XCTAssertTrue(app.staticTexts["updated"].waitForExistence(timeout:20))
+        XCTAssertEqual(app.staticTexts["updated"].label,"initial")
+        app.buttons["exercise"].tap()
+        let status = app.staticTexts["result"]
+        expectation(for: NSPredicate(format:"label == %@", "verified"), evaluatedWith:status)
+        waitForExpectations(timeout:20)
+        XCTAssertFalse(app.buttons["exercise"].isEnabled)
+        XCTAssertEqual(app.staticTexts["updated"].label,"updated")
+        XCTAssertEqual(app.textFields["controlled"].value as? String,"accepted")
+        for id in ["spans","asset","media","switch","date","item-90","first","second"] {
+            XCTAssertTrue(app.descendants(matching:.any)[id].exists,id)
+        }
+        XCTAssertEqual(app.staticTexts["spans"].label,"AB")
+        for id in ["view.resize","text.update","rich.spans","button.disabled","input.controlled","scroll.offset","image.load","video.mount","native.switch","date.controlled","list.jump","fragment.children"] {
+            print("AnseronUIContract:" + id)
+        }
+    }
+
     func testSharedPrimitiveButtons() {
         let app = XCUIApplication(); app.launchArguments += ["--page", "components"]; launch(app)
         let toggle = app.buttons["animation-mode-toggle"]
@@ -266,7 +288,8 @@ final class SharedCoreUITests: XCTestCase {
         XCTAssertFalse(app.buttons["component-disabled"].isEnabled)
         let input = app.textFields["component-input"]
         reveal(input); input.tap(); input.typeText("AnseronUI\n")
-        expect("input-echo", "输入: AnseronUI")
+        // The field can be current while the previous accessibility snapshot still shows the first key.
+        XCTAssertTrue(app.staticTexts["input-echo"].wait(for: \.label, toEqual: "输入: AnseronUI", timeout: 30))
 
         let rich = app.descendants(matching: .any)["component-rich"].firstMatch
         reveal(rich)
@@ -311,6 +334,8 @@ final class SharedCoreUITests: XCTestCase {
         expect("component-event", "事件: touch up")
         XCTAssertEqual(pad.frame.minY, initialY, accuracy: 2, "touchAction none must retain vertical drags")
         reveal(actionToggle); actionToggle.tap()
+        // Wait for the pan-y commit before starting a new touch stream.
+        XCTAssertTrue(app.buttons["切换为完全接管触摸"].waitForExistence(timeout: 5))
         reveal(pad)
         pad.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.8)).press(forDuration: 0.1,
             thenDragTo: pad.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.1)))

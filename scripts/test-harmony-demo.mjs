@@ -60,7 +60,7 @@ async function tab(page) {
       const b=n.bounds.match(/-?\d+/g).map(Number);
       if(b[2]-b[0]>120) {click(nodes,id);return;}
     }
-    const pages = ['appearance','counter','async-form','components','extensions','timers','virtual-list'];
+    const pages = ['appearance','counter','async-form','components','extensions','timers','virtual-list','contracts'];
     const tabs = [...nodes.values()].filter(n => pages.includes(n.text)).map(n => n.bounds.match(/-?\d+/g).map(Number));
     if (!tabs.length) {
       if ([...nodes.keys()].some(id => id.startsWith('gesture_dock'))) shell('uitest','uiInput','keyEvent','Back');
@@ -219,5 +219,14 @@ const rows=[...nodes.keys()].filter(id=>id.startsWith('list-row-'));
 assert.ok(rows.length<100,'VirtualList bounds mounted row count');
 click(nodes,'list-prepend');
 nodes=snapshot('main-list-prepend');assert.ok([...nodes.keys()].some(id=>/^list-row-39[89][0-9]$|^list-row-40[01][0-9]$/.test(id)),'prepend retained deep window');
+await tab('contracts');
+click(await expect('contracts-start','updated','initial'),'exercise');
+const checked=await expect('contracts-end','result','verified');
+for (const id of ['box','spans','controlled','asset','media','switch','date','item-90','first','second']) assert.ok(checked.has(id),id);
+assert.equal(checked.get('updated').text,'updated');
+assert.equal(checked.get('controlled').text,'accepted');
+assert.equal(checked.get('spans').text,'AB');
+assert.equal(String(checked.get('exercise').enabled),'false');
+for (const id of ['view.resize','text.update','rich.spans','button.disabled','input.controlled','scroll.offset','image.load','video.mount','native.switch','date.controlled','list.jump','fragment.children']) console.log('AnseronUIContract:'+id);
 const result={appearance:mode,checks:['text measurement expand paints text and collapse restores two lines','shared primitive Button geometry, click and disabled guard','playing video first frame and four rounded corners in screenshot','custom Hook, HOC, component/element/render/children props and retained state','appearance subscription, dmSrc native load, lineHeight and onLayout frame','shadow density, visible outer halo and horizontally centered labels','main extensions native change and custom module','5000-row VirtualList jump to row 4000','bounded mounted rows and prepend retains deep window'],mountedRows:rows.length,at:new Date().toISOString()};
 writeFileSync(join(out,'main-results.json'),JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result,null,2));

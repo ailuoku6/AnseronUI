@@ -72,6 +72,7 @@ Web 的构建命令在[构建与运行](reference/build.md)。
 ## 排查
 
 - [TS 错误堆栈](diagnostics/error-stacks.md)
+- [页面检查与交互测试](diagnostics/agent-tools.md)
 - [DevTools](diagnostics/devtools.md)
 - [性能验证](diagnostics/performance.md)
 

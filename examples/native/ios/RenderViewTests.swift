@@ -703,15 +703,23 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
         let view = try XCTUnwrap(renderer.view(for:1))
         XCTAssertEqual(view.frame.width,50)
         try commit(2, [["type":"SetFrame","nodeId":1,"frame":["x":100,"y":20,"width":150,"height":80]]])
-        try await Task.sleep(nanoseconds:180_000_000)
+        // The first display link after a simulator launch can arrive late.
+        // Sample an actual intermediate frame and wait independently for completion.
+        func waitForFrame(_ condition: () -> Bool) async throws {
+            let deadline = CACurrentMediaTime() + 3
+            while !condition() && CACurrentMediaTime() < deadline {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+        }
+        try await waitForFrame { view.frame.minX > 5 }
         XCTAssertGreaterThan(view.frame.minX,5); XCTAssertLessThan(view.frame.minX,95)
-        try await Task.sleep(nanoseconds:300_000_000)
+        try await waitForFrame { view.frame.minX == 100 }
         XCTAssertEqual(view.frame.minX,100,accuracy:0.01); XCTAssertEqual(view.frame.width,150,accuracy:0.01)
         var outcomes: [Bool] = []
         try renderer.invoke(nodeId:1,method:"animate",args:["style":["translateX":100,"opacity":0.5],"options":["duration":500,"easing":"linear"]]) { result in
             outcomes.append((try? result.get() as? [String:Bool])?["finished"] ?? false)
         }
-        try await Task.sleep(nanoseconds:200_000_000)
+        try await waitForFrame { view.transform.tx > 5 }
         let before = view.transform.tx
         XCTAssertGreaterThan(before,5); XCTAssertLessThan(before,95)
         try commit(3, [["type":"SetProps","nodeId":1,"props":["backgroundColor":"#0000ff","testID":"updated","animation":"{\"duration\":400,\"easing\":\"linear\"}"]]])
@@ -724,7 +732,7 @@ private final class BackDrag: UIScreenEdgePanGestureRecognizer {
         try renderer.invoke(nodeId:1,method:"animate",args:["style":["rotate":180],"options":["duration":80,"iterations":2,"autoreverse":true]]) { result in
             outcomes.append((try? result.get() as? [String:Bool])?["finished"] ?? false)
         }
-        try await Task.sleep(nanoseconds:450_000_000)
+        try await waitForFrame { outcomes.count == 2 }
         XCTAssertEqual(outcomes,[false,true]); XCTAssertEqual(view.transform.b,0,accuracy:0.01)
         try renderer.invoke(nodeId:1,method:"animate",args:["style":["scaleX":2],"options":["iterations":-1]]) { result in
             outcomes.append((try? result.get() as? [String:Bool])?["finished"] ?? false)

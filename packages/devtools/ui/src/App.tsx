@@ -8,7 +8,7 @@ import type { NodeDto } from './protocol';
 import { LIVE_SHOT_INTERVAL_MS } from './protocol';
 import type { DevtoolsStore, SessionView } from './store';
 
-type Tab = 'elements' | 'components' | 'console' | 'network' | 'native';
+type Tab = 'issues' | 'elements' | 'components' | 'console' | 'network' | 'native';
 
 const EMPTY_NODES: Map<number, NodeDto> = new Map();
 
@@ -66,6 +66,7 @@ export function App({ store }: { store: DevtoolsStore }) {
       <div className="tab-bar">
         <TabButton id="elements" tab={tab} onClick={setTab} label="元素" count={nodes.size} />
         <TabButton id="components" tab={tab} onClick={setTab} label="组件" count={countCompose(session)} />
+        <TabButton id="issues" tab={tab} onClick={setTab} label="问题" count={0} />
         <TabButton id="console" tab={tab} onClick={setTab} label="控制台" count={session?.logs.length ?? 0} />
         <TabButton id="network" tab={tab} onClick={setTab} label="网络" count={session?.network.length ?? 0} />
         <TabButton id="native" tab={tab} onClick={setTab} label="原生调用" count={session?.native?.length ?? 0} />
@@ -82,6 +83,8 @@ export function App({ store }: { store: DevtoolsStore }) {
           <br />
           然后在设备上打开页面。
         </div>
+      ) : tab === 'issues' ? (
+        <Issues key={session.summary.pagerId} pager={session.summary.pagerId} select={id=>{setSelectedId(id);setTab('elements')}} />
       ) : tab === 'console' ? (
         <ConsolePanel
           logs={session.logs}
@@ -157,4 +160,31 @@ function TabButton({
       <span className="badge">{count}</span>
     </button>
   );
+}
+
+function Issues({pager,select}:{pager:string;select:(id:number)=>void}){
+  const [items,setItems]=useState<{id:number;code:string;severity:string;suggestion:string}[]>([]);
+  const [filter,setFilter]=useState('');
+  const [status,setStatus]=useState('加载中');
+  useEffect(()=>{
+    const controller=new AbortController();
+    async function refresh(){
+      try{
+        const results=await Promise.all(['layout','accessibility'].map(async name=>{
+          const response=await fetch('/__anseronui_devtools/api/inspect/'+name+'?pagerId='+encodeURIComponent(pager),{signal:controller.signal});
+          if(!response.ok)throw Error('页面已离线');
+          return response.json();
+        }));
+        setItems(results.flatMap(r=>r.issues));setStatus('快照 #'+results[0].version);
+      }catch(e){if(!controller.signal.aborted)setStatus(String(e))}
+    }
+    void refresh();
+    const id=setInterval(refresh,2000);
+    return ()=>{controller.abort();clearInterval(id)};
+  },[pager]);
+  return <section style={{padding:16,overflow:'auto'}}><select aria-label="严重程度" value={filter} onChange={e=>setFilter(e.target.value)}>
+    <option value="">全部</option><option value="warning">警告</option><option value="error">错误</option></select> {status}
+    {items.filter(i=>!filter||i.severity===filter).map(i=><p key={i.id+i.code}>
+      <button onClick={()=>select(i.id)}>#{i.id} {i.code}</button> {i.suggestion}</p>)}
+  </section>;
 }

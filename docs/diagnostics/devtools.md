@@ -1,5 +1,7 @@
 # AnseronUI DevTools
 
+[页面检查、模拟和布局诊断](agent-tools.md)
+
 在电脑的浏览器里查看正在运行的 Debug 应用。业务代码不用导入或注册 DevTools。
 
 面板是本机的 Node 服务，默认地址是 `http://127.0.0.1:8091/__anseronui_devtools`。Debug 应用大约每秒把页面、组件、日志、网络和原生调用发到 `http://127.0.0.1:8091/__anseronui_devtools/ingest`。服务没开时，应用照常运行，面板里没有会话。

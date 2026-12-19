@@ -1,0 +1,17 @@
+page: timers
+steps:
+  - tap: {testID: timer-start}
+  - advanceTime: 400
+  - hide: {}
+  - advanceTime: 1500
+  - show: {}
+  - advanceTime: 599
+  - expect: {testID: timer-count, text: "计时次数: 0"}
+  - advanceTime: 1
+  - expect: {testID: timer-count, text: "计时次数: 1"}
+  - unmount: {}
+  - expect: {testID: timer-count, exists: false}
+  - mount: {}
+  - tap: {testID: timer-await}
+  - advanceTime: 20
+  - expect: {testID: timer-status, text: "状态: 异步后触发"}
