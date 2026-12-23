@@ -82,6 +82,7 @@ export function createStandalone(targetPath, { name, applicationId, force = fals
   const values = { __APP_NAME__: displayName, __APPLICATION_ID__: identifier, __BUILD_ID__: config.buildId };
   for (const source of tree(templates)) {
     const path = join(target, relative(templates, source).replace(/(^|[/\\])gitignore$/, '$1.gitignore'));
+    if (localFramework && source.endsWith(join('.github', 'workflows', 'business.yml'))) continue;
     mkdirSync(dirname(path), { recursive: true });
     if (/\.(jar|png)$/.test(source)) copyFileSync(source, path);
     else {
@@ -110,6 +111,8 @@ export function createStandalone(targetPath, { name, applicationId, force = fals
   const forward = localFramework ? `node ${quote(cli)}` : 'anseronui';
   const scripts = {
     setup: `${forward} setup`, check: `${forward} check`, typecheck: `${forward} typecheck`,
+    'contracts:draft': `${forward} prove --draft`, 'contracts:write': `${forward} prove --write-contracts`,
+    'prove:ci': `${forward} prove --ci`,
     prove: `${forward} prove`, simulate: `${forward} simulate flows/home.flow.yaml`, verify: `${forward} verify`,
     devtools: `${forward} devtools`,
     'dev:web': `${forward} dev web`,
@@ -139,6 +142,16 @@ export function createStandalone(targetPath, { name, applicationId, force = fals
   write(join(target, 'platforms/android/render/build.gradle'), `plugins { id 'com.android.library'; id 'org.jetbrains.kotlin.android' }\nandroid {\n namespace 'org.anseronui.render'\n compileSdk 35\n defaultConfig { minSdk 26 }\n compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }\n kotlinOptions { jvmTarget = '17' }\n sourceSets.main {\n  java.srcDirs = [rootProject.file(${JSON.stringify(renderer + '/src/main/java')})]\n  manifest.srcFile rootProject.file(${JSON.stringify(renderer + '/src/main/AndroidManifest.xml')})\n  jniLibs.srcDirs = [rootProject.file('../../.verification/android-jni')]\n }\n}\napply from: rootProject.file(${JSON.stringify(renderer + '/../devtools/native/android.gradle')})\n`);
   write(join(target, 'README.md'), `# ${displayName}\n\nAnseronUI 跨平台应用，应用标识 \`${identifier}\`。\n\n\`npm install\` → \`npm run setup\` → \`npm run ios\` / \`npm run android\` / \`npm run macos\`。\n\nsetup 使用 npm 包内的固定版本编译器源码构建工具链，无需 Git。iOS 需要 macOS、Xcode、模拟器 runtime 和 Python 3。macOS AppKit 需要 Apple Silicon、macOS 15+ 构建主机与 Xcode。Android 需要 SDK 35、NDK、JDK 17–22 及 arm64-v8a 或 x86_64 设备/模拟器。运行时自动选择设备 ABI；只构建时默认 ARM64，ANSERONUI_ANDROID_ABI=x86_64 可指定 x86_64。x86_64 构建还需要 LLVM 22+，可通过 ANSERONUI_ANDROID_LLVM_CLANG 指定路径。\n\n指定设备：\`npm run ios -- --device <UUID或名称>\`、\`npm run android -- --device <serial>\`，或 \`npm run android -- --avd <AVD名称>\`。\`--no-build\` 复用已有产物，\`--dry-run\` 预览操作。\n\n\`npm run check\` 检查配置、页面类型与 TSX，旧行为可加 --config-only。npm run prove 用 Lean 4.33.1 检查 TSX 降级和 @prove 业务属性，无需设备。加 -- --framework 同时核验 SDK。npm run simulate 执行计数器示例，npm run verify 验证 flows 目录。\`npm run typecheck\` 检查 TSX。\`npm run build:ios\` / \`npm run build:android\` / \`npm run build:macos\` 只构建；\`build:ios-device\` 生成未签名真机产物，需自行配置 Xcode 签名。\n\nWeb：\`npm run build:web\`，然后 \`npm run dev:web\`。Web 使用 JavaScript 运行时；开发服务器会更新 TSX 页面，无需编译 Wasm。\n\n页面位于 \`src/pages\`；页面清单位于 \`anseronui.config.json\`。${localFramework ? '本地源码模式：页面路径相对于框架目录。' : '配置中的页面、源码及 Web 路径相对于本工程，可整体移动工程。npm 依赖固定版本，提交 package-lock.json 以锁定依赖。SDK 与编译器缓存位于 .anseronui/，构建产物位于 .verification/、platforms/android/app/build/ 和 dist/web/。无需框架源码仓库。'}\n\n应用图标：已附带默认图标及浅色／深色／着色、自适应和单色资源，位于 \`assets/icons/\`。替换图片，或在 \`anseronui.config.json\` 的 \`app.icon\` 配置 1024 × 1024 不透明 PNG，或按平台指定 iOS 浅色／深色／着色及 Icon Composer、Android 自适应／单色／night 资源。运行 \`npm run check\` 后重新构建。完整说明见[应用图标文档](node_modules/anseronui/dist/sdk/docs/guides/project/app-icons.md)，本地源码模式可查看框架 \`docs/guides/project/app-icons.md\`。\n\n五端使用共享 TSX 页面；iOS、Android 与 Web 支持范围见框架文档，macOS 使用原生 AppKit Renderer；鸿蒙使用 Stage/ArkUI Native Node。鸿蒙运行：\`npm run harmony\`，构建：\`npm run build:harmony\`。需要 DevEco HarmonyOS 6.0.1/API 21 SDK 和主机 LLVM 23（HARMONY_LLVM_CLANG）。构建与签名要求见框架 docs/platforms/harmonyos.md。\n\n调试工具：另开终端运行 \`npm run devtools\`，打开 http://127.0.0.1:8091/__anseronui_devtools，再启动 Debug App。业务代码无需导入或注册 DevTools。命令行用 \`npx anseronui inspect sessions\` 获取页面 ID，再用 \`npx anseronui inspect nodes --pager <pagerId>\`、\`logs\`、\`network\`、\`native\` 检索页面信息；支持过滤、分页及单条详情。正式 Release 构建排除调试插桩。完整说明见[DevTools 文档](node_modules/anseronui/dist/sdk/docs/diagnostics/devtools.md)。\n\n原生插件：使用 \`npm install <插件包>\` 安装到生产依赖，\`npm run check\` 查看已发现插件，再重新构建目标平台。构建自动接入包内的原生源码和注册表；生成文件位于 \`.anseronui/plugins/\`，请勿手动修改。插件发布协议见 AnseronUI 框架 README。\n`);
   writeFileSync(join(target, 'README.md'), '\nAI 开发入口见 [AGENTS.md](AGENTS.md)，其中包含 [TSX 开发 skill](.agents/skills/anseronui-development/SKILL.md) 和 [页面调试 skill](.agents/skills/anseronui-debugging/SKILL.md)。\n', { flag: 'a' });
+  writeFileSync(join(target, 'README.md'), [
+    '', '## 业务契约', '',
+    '安装 Lean 4.33.1 后运行 `npm run prove:ci`。默认要求纳入检查的业务函数全部通过。用 `npm run verify` 测试页面交互。',
+    '',
+    '1. 运行 `npm run --silent contracts:draft`，将新增函数的签名合并到 [business.contracts.json](business.contracts.json)。',
+    '2. 按需求填写 `requirement`、`requires` 和 `ensures`。运行 `npm run contracts:write` 生成缺失的 JSDoc。',
+    '3. 核对输入范围和边界条件。运行 `npm run --silent prove:ci`，根据 `proofs[].ts2lean.witness` 修复实现后重验。',
+    '',
+    ...(localFramework ? [] : ['提交 package-lock.json 和需求清单。[GitHub Actions](.github/workflows/business.yml) 在 PR 中对比目标分支规则。详见[业务校验](node_modules/anseronui/dist/sdk/docs/diagnostics/agent-tools.md)。', '']),
+  ].join('\n'), {flag:'a'});
   generateNativePlugins(target, []);
   console.log(`Created independent AnseronUI app: ${target}\nApplication ID: ${identifier}\nNext: cd ${JSON.stringify(target)}${localFramework ? '' : ' && npm install'} && npm run setup && npm run ios\nAndroid: npm run android\nmacOS: npm run macos`);
 }

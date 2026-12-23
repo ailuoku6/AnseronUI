@@ -38,7 +38,9 @@ test('packed SDK creates a portable app with all native templates and no private
       'docs/reference/typescript.md', 'docs/reference/components.md', 'docs/guides/ui/component-composition.md',
       'docs/guides/ui/interactions.md', 'docs/guides/navigation/timers.md', 'docs/guides/services/native-services.md', 'docs/guides/services/native-extensions.md',
       'docs/diagnostics/devtools.md', 'docs/diagnostics/performance.md', 'docs/platforms/harmonyos.md',
-      'formal/Replay.lean', 'formal/Resources.lean', 'formal/Ownership.lean', 'scripts/agent/ownership.mjs', 'scripts/agent/native-ownership.mjs', 'scripts/agent/memory.mjs', 'formal/Compiler.lean', 'formal/Business.lean', 'scripts/agent/terms.mjs', 'scripts/agent/state-proof.mjs', 'formal/lean-toolchain', 'scripts/agent/prove.mjs',
+      'formal/Replay.lean', 'formal/Resources.lean', 'formal/Ownership.lean', 'scripts/agent/ownership.mjs', 'scripts/agent/native-ownership.mjs', 'scripts/agent/memory.mjs', 'formal/Compiler.lean', 'formal/Business.lean', 'scripts/agent/terms.mjs', 'scripts/agent/state-proof.mjs', 'formal/lean-toolchain', 'scripts/agent/prove.mjs', 'scripts/agent/ts2lean.mjs',
+      'scripts/agent/extensions.mjs', 'scripts/agent/business.mjs',
+      'scripts/templates/app/business.contracts.json', 'scripts/templates/app/.github/workflows/business.yml',
       'scripts/anseronui.mjs', 'scripts/templates/app/gitignore', 'scripts/harmony-app.mjs', 'scripts/harmony-library.mjs',
       'packages/render-harmony/src/main/ets/HarmonyMedia.ets', 'packages/render-harmony/src/main/ets/HarmonyVideoSurface.ets',
       'packages/render-harmony/src/main/ets/HarmonyApplicationServices.ets', 'packages/render-harmony/src/main/ets/HarmonyRadioServices.ets',
@@ -61,6 +63,7 @@ test('packed SDK creates a portable app with all native templates and no private
       'internal/toolchain/scriptc/pnpm-lock.yaml']) {
       assert.ok(paths.includes('dist/sdk/' + path), `Missing packed asset: ${path}`);
     }
+    assert.ok(!paths.some(path => path.endsWith('/ts2lean-extension-v1.mjs')));
     assert.ok(!paths.some(path => /(^|\/)(node_modules|\.git|\.verification)(\/|$)/.test(path)));
     assert.ok(paths.includes('dist/sdk/scripts/templates/app/AGENTS.md'));
     assert.ok(paths.includes('dist/sdk/scripts/templates/app/.agents/skills/anseronui-development/SKILL.md'));
@@ -73,6 +76,7 @@ test('packed SDK creates a portable app with all native templates and no private
     assert.equal(manifest.bin.anseronui, 'dist/sdk/scripts/anseronui.mjs');
     assert.ok(manifest.dependencies.tsx, 'DevTools server needs a published runtime TS loader');
     assert.equal(manifest.dependencies.pngjs, '7.0.0');
+    assert.equal(manifest.dependencies.ts2lean, '0.2.5');
     // This fixture extracts the tarball without npm install. Supply the declared
     // image dependency locally, as npm would, so default icons can be checked offline.
     cpSync(join(root, 'node_modules/pngjs'), join(directory, 'package/node_modules/pngjs'), { recursive: true });
@@ -105,6 +109,14 @@ test('packed SDK creates a portable app with all native templates and no private
     const metadata = JSON.parse(readFileSync(join(app, 'package.json'), 'utf8'));
     assert.equal(metadata.dependencies.anseronui, pack.version);
     assert.equal(metadata.scripts.prove,'anseronui prove');
+    assert.equal(metadata.scripts['prove:ci'],'anseronui prove --ci');
+    assert.equal(metadata.scripts['contracts:draft'],'anseronui prove --draft');
+    assert.equal(metadata.scripts['contracts:write'],'anseronui prove --write-contracts');
+    assert.match(readFileSync(join(app, 'AGENTS.md'),'utf8'),/contracts:write/);
+    const workflow = readFileSync(join(app,'.github/workflows/business.yml'),'utf8');
+    assert.match(workflow,/github.event.pull_request.base.sha/);
+    assert.match(workflow,/prove:ci -- --baseline/);
+    assert.equal(JSON.parse(readFileSync(join(app,'business.contracts.json'))).minimumCoverage,100);
     assert.equal(metadata.scripts.ios, 'anseronui run ios');
     assert.equal(metadata.scripts.harmony, 'anseronui run harmony');
     assert.equal(metadata.scripts.devtools, 'anseronui devtools');
@@ -128,7 +140,7 @@ test('packed SDK creates a portable app with all native templates and no private
     run(process.execPath, [join(sdk, 'scripts/anseronui.mjs'), 'check', '--config-only'], app);
     // Build the published schema-2 Web host offline using its actual package
     // exports and template. No scriptc compiler or Wasm artifact is needed.
-    for (const dependency of ['vite', 'tsx', 'typescript', 'json5', 'yaml', '@types', 'pnpm', 'scriptc']) symlinkSync(join(root, 'node_modules', dependency), join(directory, 'package/node_modules', dependency), 'dir');
+    for (const dependency of ['vite', 'tsx', 'typescript', 'ts2lean', 'json5', 'yaml', '@types', 'pnpm', 'scriptc']) symlinkSync(join(root, 'node_modules', dependency), join(directory, 'package/node_modules', dependency), 'dir');
     // Exercise the shipped lowerer and runtime alias with only TS7 on its compiler path.
     const lowered = run(process.execPath, ['--import', 'tsx', '--input-type=module', '-e',
       'import { lowerTSX } from "./packages/ui-compiler/src/index.ts"; console.log(lowerTSX("const page = <View/>").source)'], sdk);
@@ -149,10 +161,12 @@ test('packed SDK creates a portable app with all native templates and no private
     assert(missing.proofs.length && missing.proofs.every(p=>p.status==='unavailable'));
     if (existsSync(join(root,'.verification/lean/bin/lean')) || process.env.ANSERONUI_TEST_LEAN) {
       const env = {...process.env,PATH:join(root,'.verification/lean/bin')+':'+process.env.PATH};
-      const {proofs,framework}=JSON.parse(run(process.execPath,[join(sdk,'scripts/anseronui.mjs'),'prove','--framework','--json'],app,env));
+      const {proofs,framework,extensions}=JSON.parse(run(process.execPath,[join(sdk,'scripts/anseronui.mjs'),'prove','--framework','--json'],app,env));
       assert.equal(framework.status,'verified');
+      assert(extensions.every(x => x.provider === 'ts2lean' && x.providerVersion === manifest.dependencies.ts2lean));
+      assert(extensions.some(x => x.id === 'anseronui.framework' && x.theorems === framework.theorems && x.status === 'verified'));
       assert.equal(proofs.filter(p=>p.kind==='tsx'&&p.status==='verified').length,8);
-      assert(proofs.some(p=>p.name==='increment'&&p.status==='verified'));
+      assert(proofs.some(p=>p.name==='increment'&&p.status==='verified'&&p.ts2lean?.version===manifest.dependencies.ts2lean));
       cpSync(join(root,'scripts/testing/fixtures/business'),join(app,'business'),{recursive:true});
       const memory = JSON.parse(run(process.execPath,[join(sdk,'scripts/anseronui.mjs'),'prove','--memory','--strict','--file','business/resources.ts','--json'],app,env));
       assert(memory.coverage.resources.complete && memory.coverage.resources.checked === 6);
@@ -160,7 +174,7 @@ test('packed SDK creates a portable app with all native templates and no private
       assert.equal(owned.coverage.resources.verified,9);
       assert.equal(framework.nativeResources.contracts.length,11);
       const demo = JSON.parse(run(process.execPath,[join(sdk,'scripts/anseronui.mjs'),'prove','--file','business/orders.tsx','--json'],app,env));
-      assert.equal(demo.proofs.filter(p=>p.kind==='property'&&p.status==='verified').length,14);
+      assert.equal(demo.proofs.filter(p=>p.kind==='property'&&p.status==='verified'&&p.engine==='ts2lean@'+manifest.dependencies.ts2lean).length,14);
       assert(demo.proofs.some(p=>p.model==='page'&&p.events.includes('add.onClick')));
       assert(demo.coverage.business.uncontractedDeclarations.some(p=>p.name==='subtotal'));
     }

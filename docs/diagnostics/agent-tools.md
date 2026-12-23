@@ -74,15 +74,50 @@ npx anseronui prove --file src/pricing.ts --json
 
 | 要验证的问题 | 在应用中怎么做 |
 | --- | --- |
-| 函数对指定范围内的所有输入都满足要求吗？ | 用 [`@domain` 和 `@prove`](#给业务逻辑写性质) 写出输入范围和返回条件，运行 `npm run prove` |
+| 函数对指定范围内的所有输入都满足要求吗？ | 用 [`@requires` 和 `@prove`](#给业务逻辑写性质) 写出输入范围和返回条件，运行 `npm run prove` |
 | 连续操作后页面状态是否仍然合法？ | 给[页面状态](#页面状态)写 `@invariant`，运行 `npm run prove` |
 | 订阅、计时器等资源在退出时是否释放？ | 对含有[受支持资源](#检查资源是否释放)的代码单独运行 `npm run prove -- --memory --strict` |
 | 此次 TSX 转换是否保留组件结构？ | 运行 `npm run prove`，按[编译模式](#如何判断结果)查看结果 |
 | 已安装的 SDK 是否通过框架模型校验？ | 运行 `npm run prove -- --framework`，查看[模型假设与范围](#怎样判断证明覆盖范围) |
 
+### 业务契约与持续集成
+
+新建应用在根目录保存 `business.contracts.json`。先写业务要求，再让 AI 生成契约和实现。以首页计数器为例。
+
+```json
+{
+  "version": 1,
+  "minimumCoverage": 100,
+  "rules": [{
+    "id": "counter.increment",
+    "requirement": "输入为 0 到 1000000 的整数时，计数器每次恰好增加 1。",
+    "file": "src/pages/home.tsx",
+    "name": "increment",
+    "signature": "function increment(value: number): number",
+    "requires": ["value >= 0 && value <= 1000000"],
+    "ensures": ["result > value && result === value + 1"]
+  }]
+}
+```
+
+1. 运行 `npm run --silent contracts:draft`。将 `contracts.draft.rules` 里的新条目合并到清单。草稿根据 AST 提取签名，保留现有契约，留空待确认的业务要求。该命令只读。
+2. 为每个函数填写唯一的 `id` 和 `requirement`，从需求推导 `requires` 和 `ensures`。逐项核对正常输入、边界和异常分支。需要状态归纳时，可用 `tags` 数组逐行填写 `@initial`、`@invariant` 等完整注解。
+3. 运行 `npm run contracts:write`。命令依次生成 `@requires`、`@prove result => …` 和 `tags`，只写入没有 JSDoc 的匹配函数。已有注释需手动合并。检查源码差异。此步不运行 Lean。
+4. 运行 `npm run --silent prove:ci`。检查退出码、`contracts.targets`、`coverage.business.contracts` 和 `diagnostics`。用反例修复实现，保留回归用例并重新验证。最后运行 `npm run verify`。
+
+已有应用可用 `npx anseronui prove --draft`、`--write-contracts` 和 `--ci`，分别对应上述三个脚本。首次接入时把 `contracts.draft` 保存为清单，补全后再生成注释。常规 `prove` 支持按文件调试，CI 模式只接受全应用检查。
+
+**覆盖率** 等于符合清单且证明通过的业务函数数除以纳入检查的声明数。检查范围是 `src`、配置的页面、源码目录及其本地依赖。统计顶层函数、直接绑定的箭头函数和函数表达式、顶层类与对象中的方法。未标注且直接返回 JSX 的大写组件单独列在 `contracts.ui`。把回调、组件和方法里的业务逻辑提取成具名顶层函数。嵌套函数、动态调用和所有执行路径的覆盖情况无法由这个比例表示。
+
+`minimumCoverage` 为 1 到 100 的整数。默认 100。即使降低门槛，已登记的规则也必须全部通过。空清单、目标缺失、签名或注释漂移、未核验的定理均无法通过。TSX 证书不计入业务覆盖率。
+
+**保护既有规则** 在独立 npm 应用中提交清单和 package-lock.json。生成的 GitHub Actions 在 PR 中从目标分支提取清单。用 `npm run prove:ci -- --baseline 文件路径` 可在本地复现。允许新增规则和追加 `ensures`，拒绝降低门槛、删除原有保证或改变其他已登记字段。变更需求、移除模板样例或重命名时需单独审查并更新可信基线。普通 push 和未传基线的本地检查只对照当前清单。请保护主分支并审查工作流、脚本与清单变更。
+
+工具会拒绝明显的占位条件。它无法从自然语言判断形式化条件是否充分，也无法证明不同写法语义等价。检查者需核对参数类型、调用方前提、业务边界和遗漏的需求。
+
 ### 用报告指导修复
 
-新建应用的[首页计数器](../getting-started/pages.md#首页)有一个 `increment` 函数。`@domain` 把输入限定为 0 到 1,000,000 之间的整数，包含两端。`@prove` 要求返回值比输入恰好多 1。
+新建应用的[首页计数器](../getting-started/pages.md#首页)有一个 `increment` 函数。`@requires` 把输入限定为 0 到 1,000,000 之间的整数，包含两端。`@prove` 要求返回值比输入恰好多 1。
 
 在应用根目录运行以下命令，先检查退出码，再查看 JSON 报告。
 
@@ -90,7 +125,7 @@ npx anseronui prove --file src/pricing.ts --json
 npm run prove -- --page home --json
 ```
 
-1. 在 `proofs` 中按 `name` 找到 `increment`。核对 `domain` 和 `claims` 是否仍符合需求，再看 `status`。即使 TSX 校验通过，也要单独确认业务条目存在且为 `verified`。
+1. 在 `proofs` 中按 `name` 找到 `increment`。核对 `requires` 和 `claims` 是否仍符合需求，再看 `status`。即使 TSX 校验通过，也要单独确认业务条目存在且为 `verified`。
 2. 如果该项为 `failed`，按 `diagnostics` 中的文件、行号和错误码定位问题。可以保留注解，临时把 `return value + 1` 改成 `return value + 2`，再次运行命令。看到 `LEAN_FAILED` 后，把实现改回 `+ 1`。
 3. 在 `coverage` 中查看未覆盖的函数和模型假设。修复后重跑同一命令，再运行 `npm run verify` 检查按钮和路由。缺少 Lean 或遇到不支持的语法时，把对应项列为未验证。
 
@@ -130,6 +165,7 @@ export async function send(input: Promise<void>) {
 
 - 自动识别框架定时器、订阅和 `watchPosition`。在内联 `useEffect` 或 `usePageEffect` 中返回清理函数。普通函数须在退出前释放。业务工厂返回无参释放函数时标 `@resource`，返回带释放方法的对象时标 `@resource 方法名`。这些声明是调用方依赖的契约。
 - 验证器按声明区分句柄，跟踪 `const` 别名、分支、提前返回、申请失败、显式抛错、无绑定的 `catch` 和 `finally`。直接等待 `Promise<T>` 参数会检查履行和拒绝两条路径。Lean 验证任意有限次完成生命周期后没有遗留句柄，或核实报告中指定的失败路径。
+- 对符合条件的同步顶层函数，工具还用 ts2lean 的 `resourceLifecycle` 检查单个 DOM `setTimeout` 是否释放。该模型允许重复取消。框架会单独检查重复释放、别名和异常路径。以外层 `status` 为准。
 - 查看 `proofs[].paths` 的行号与事件。反例的 `witness.index` 从 0 开始。`RESOURCE_LEAK` 表示退出仍持有，`WRONG_HANDLE` 表示取消了其他句柄，`DOUBLE_RELEASE` 和 `USE_AFTER_RELEASE` 表示释放后再次操作，`RESOURCE_ESCAPE` 表示句柄或捕获它的闭包离开作用域。即使宿主支持重复取消或页面销毁兜底，模型仍要求当前作用域恰好释放一次。
 - 反例或零份证书会使命令失败。未支持的循环、动态调用、跨回调转移或超过 128 条路径的分析会报告 `UNSUPPORTED_RESOURCE`。部分覆盖时默认告警，`--strict` 会失败。用 `coverage.resources` 查看已验证、反例和未支持数量。`complete` 仅针对识别出的资源作用域。
 - 分支采用保守近似，反例可能包含实际不可达的分支。模型信任 AST 提取、稳定的普通绑定、原子申请、不会抛错的释放和原生读取回调注册、Promise 最终结算及框架执行清理。它不检查任意第三方 API、无限等待、缓存增长、原生内存或实际 GC 回收。
@@ -205,27 +241,30 @@ function remember(key: string, value: string) {
 
 ### 给业务逻辑写性质
 
-在顶层函数上写 JSDoc。下面的函数在任何合法库存和出库量下都不会返回负数，也不会增加库存。
+在顶层函数上写 JSDoc。默认使用随 SDK 安装的 [ts2lean 0.2.5](https://www.npmjs.com/package/ts2lean/v/0.2.5)。下面的函数在任何合法库存和出库量下都不会返回负数，也不会增加库存。
 
 ```ts
 /**
- * @domain 0 1000000
- * @prove result >= 0 && result <= stock
- * @prove requested > stock || result === stock - requested
+ * @requires stock >= 0 && stock <= 1000000
+ * @requires requested >= 0 && requested <= 1000000
+ * @prove result => result >= 0 && result <= stock
+ * @prove result => requested > stock || result === stock - requested
  */
 export function remaining(stock: number, requested: number): number {
   return requested > stock ? 0 : stock - requested;
 }
 ```
 
-每条 `@prove` 都必须成立。`result` 表示返回值，参数指调用时的值。注解只接受支持的 TypeScript 表达式。验证器从函数体生成证明义务，不执行应用代码。
+每条 `@prove` 都必须成立。箭头左侧的参数代表返回值，可以换名。验证器从函数体生成证明义务，不执行应用代码。原生契约还支持 `bigint`、`@pure`、`@modifies` 和带 `@invariant`、`@decreases` 的受支持循环。具体语法和模型见 [ts2lean 文档](https://www.npmjs.com/package/ts2lean/v/0.2.5)。
+
+旧注解可继续使用。工具在本次证明目录内转换契约，保留原文件。它会将定长数组和数值范围转成前提，将页面更新器提取为状态转移，再交给 ts2lean 归纳。对于超出转换范围的旧契约，例如超过 32 项的定长数组、超过 128 个整数值的 Promise 负载域，仍用 `Business.lean`。验证失败后不会切换引擎重试。
 
 | 注解 | 含义 |
 | --- | --- |
 | `@domain min max` | 所有数字输入共用的整数闭区间，默认是 JavaScript 安全整数范围。状态机的数字状态也必须始终在此范围内 |
-| `@requires expr` | 普通函数的调用前提，可以写多条。调用方须保证它们成立。前提互相矛盾会让结论空成立 |
+| `@requires expr` | 普通函数的调用前提，可以写多条。调用方须保证它们成立。ts2lean 拒绝空成立的结论。旧引擎不单独检查前提可满足性 |
 | `@length N` | 每个数组参数恰有 N 个元素，N 在 0 到 64 之间。也可以用元组声明长度 |
-| `@unroll N` | `for`、`while` 和递归的展开预算，默认 8，最大 32。Lean 必须证明执行不会越过上限 |
+| `@unroll N` | `for`、`while` 和递归的展开预算，旧注解默认 8，最大 32。原生箭头契约未指定时使用 ts2lean 默认策略。Lean 必须证明执行不会越过上限 |
 | `@initial expr` | reducer 的具体初始状态。页面直接读取 `useState` 初始化表达式 |
 | `@invariant expr` | 初始状态及任意有限事件序列的每个前缀都要满足的条件 |
 | `@prove expr` | 普通函数的后置条件，或 reducer 和页面每次更新前后的关系 |
@@ -315,11 +354,14 @@ export function Quantity() {
 
 ### 如何判断结果
 
-- 普通模式的 `proofs` 为每个含 JSX 的文件及每个标注函数列出结果。只有 `verified` 代表通过。缺 Lean、零项证明、未支持语法、证明失败或静态检查错误都会导致非零退出。输出中的 `artifacts` 指向本次生成的 `App.lean`、描述符表、日志和报告。描述符表含源码内容，请按业务源码管理。
-- 业务证书的 `model` 区分 `function`、`async`、`reducer` 和 `page`。`theorem` 指向 `App.lean` 中的定理。`coverage.business.uncontractedDeclarations` 列出未单独声明契约的顶层具名函数声明。它不统计方法和箭头函数。
+- 普通模式的 `proofs` 为每个含 JSX 的文件及每个标注函数列出结果。只有 `verified` 代表通过。缺 Lean、零项证明、未支持语法、证明失败或静态检查错误都会导致非零退出。`artifacts` 指向本次证明目录。证明输入副本和描述符表含源码内容，请按业务源码管理。
+- 业务证书的 `model` 区分 `function`、`async`、`reducer` 和 `page`。`engine` 标明验证器。本地证书的 `theorem` 指向 `App.lean` 中的定理。`coverage.business.uncontractedDeclarations` 列出未单独声明契约的顶层具名函数声明。它不统计方法和箭头函数。
+- `ts2lean.artifacts` 指向原始报告和生成文件。`ts2lean.status` 保留原始结论。遇到 `counterexample` 时查看 `witness` 和 `violation`。遇到 `unknown` 时检查展开预算和 Lean 日志。`vacuous` 表示没有输入满足前提。这三种情况都会使业务校验失败。
+- 两个变量相乘时，工具可用 `Business.product` 补充区间证明。此时 `ts2lean.status` 为 `emitted`，只表示已生成证明义务。外层 `status` 为 `verified` 表示 Lean 已核验 `ts2lean.leanFile` 中的全部定理，并通过公理审计。
 - 每个含 JSX 的文件各有四条证书。根据 `mode` 区分默认编译 `default`、关闭优化 `plain`、启用调试 `devtools` 和调试时关闭优化 `devtools-plain`。失败时按文件名和模式查 `contexts.json`。
 - 验证器分别读取源码和 `lowerTSX` 的实际输出。它核对标签、key、属性、子节点、表达式上下文、运行时导入、调试名称、模板和动态槽位。Lean 先证明任意有限描述符树编译成栈指令后保持结果，再核对本次输出与这套编译规则一致。key 按 JSX ABI 单独传递，模板静态字段允许提前构造。
 - 加 `--framework` 会从已安装的 SDK 重新提取规则，核对生成文件及外围 AST，重验协议、Module、Hooks、列表、对象与异常、Promise 和任务调度、脏节点发现与增量渲染模型。结果在 `framework` 中单列。
+- `extensions` 列出每组证明的扩展名、定理数和产物目录。`provider` 为 `ts2lean`，`providerVersion` 记录实际加载的 npm 包版本。扩展的 `verified` 表示 Lean 已核实所提交的定理。资源违规路径也能得到证明，此时对应资源的 `status` 为 `counterexample`，应用的 `ok` 为 `false`。
 
 ### 怎样判断证明覆盖范围
 

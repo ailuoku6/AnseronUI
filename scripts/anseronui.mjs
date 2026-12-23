@@ -113,11 +113,18 @@ try {
   parsed = parseArgs({ args, allowPositionals: true, options: {
     name: { type: 'string' }, 'application-id': { type: 'string' }, config: { type: 'string' },
     pager: { type: 'string' }, query: { type: 'string' }, q: { type: 'string' }, id: { type: 'string' }, server: { type: 'string' }, port: { type: 'string' }, host: { type: 'string' }, limit: { type: 'string' }, offset: { type: 'string' }, status: { type: 'string' }, level: { type: 'string' }, tag: { type: 'string' }, target: { type: 'string' }, key: { type: 'string' }, value: { type: 'string' },
+    ci:{type:'boolean'}, draft:{type:'boolean'}, 'write-contracts':{type:'boolean'}, baseline:{type:'string'},
     memory: {type:'boolean'}, strict: {type:'boolean'}, framework: {type:'boolean'}, json: {type:'boolean'}, page:{type:'string'}, file:{type:'string'}, 'config-only':{type:'boolean'},
     issues:{type:'boolean'}, before:{type:'string'}, after:{type:'string'}, affected:{type:'boolean'},
     device: { type: 'string' }, avd: { type: 'string' },
     package: { type: 'string' }, 'local-framework': { type: 'boolean' }, force: { type: 'boolean' }, 'no-build': { type: 'boolean' }, 'dry-run': { type: 'boolean' }, release: { type: 'boolean' }, signed: { type: 'boolean' },
   } });
+  const modes = ['ci','draft','write-contracts'].filter(k => parsed.values[k]);
+  if (parsed.values.baseline !== undefined && (!parsed.values.ci || !parsed.values.baseline.trim()))
+    throw Object.assign(Error('--baseline requires prove --ci and a file'), {usage:true});
+  if (modes.length && (command !== 'prove' || modes.length > 1 || parsed.values.memory ||
+      parsed.values.file || parsed.values.page || (!parsed.values.ci && parsed.values.framework)))
+    throw Object.assign(Error('Choose one full-app prove mode: --ci, --draft or --write-contracts'), {usage:true});
   if (parsed.values.memory && command!=='prove') throw Object.assign(Error('--memory requires prove'),{usage:true});
   if (parsed.values.strict && !parsed.values.memory) throw Object.assign(Error('--strict requires prove --memory'),{usage:true});
   if (parsed.values.framework && command!=='prove') throw Object.assign(Error('--framework requires prove'),{usage:true});
@@ -171,7 +178,7 @@ try {
     console.log(`AnseronUI CLI
 
   create <directory> [--name AppName] [--application-id com.example.app] [--package specifier] [--local-framework] [--force]
-  setup | typecheck [--config path]\n  check [--config-only | --page name | --file path] [--target platform] [--config path] [--json]\n  prove [--framework] [--memory [--strict]] [--page name | --file path] [--config path] [--json]\n  describe [name] [--target platform] [--json]\n  simulate <flow.yaml|flow.json> | simulate --page name [--json]\n  verify [--page name | --affected] [--json]
+  setup | typecheck [--config path]\n  check [--config-only | --page name | --file path] [--target platform] [--config path] [--json]\n  prove [--framework] [--memory [--strict]] [--page name | --file path] [--config path] [--json]\n  prove --ci [--baseline file] [--framework] [--config path] [--json]\n  prove --draft | --write-contracts [--config path] [--json]\n  describe [name] [--target platform] [--json]\n  simulate <flow.yaml|flow.json> | simulate --page name [--json]\n  verify [--page name | --affected] [--json]
   build <ios|ios-device|android|web|macos|harmony> [--release|--signed] [--config path]
   run ios [--device UUID-or-name] [--no-build] [--dry-run] [--config path]
   run android [--device serial | --avd name] [--no-build] [--dry-run] [--config path]

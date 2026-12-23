@@ -254,6 +254,10 @@ export async function execute(command, arg, opts, { config, configPath }) {
     options.paths[prefix] = [ui];
     options.paths[prefix + '/*'] = [join(sdk, 'packages/ui/src/*')];
   }
+  const businessMode = opts.ci || opts.draft || opts['write-contracts'];
+  if (businessMode && existsSync(join(app,'src')))
+    roots.push(...globSync('**/*.{tsx,ts}', {cwd:join(app,'src'), exclude:['**/node_modules/**']})
+      .map(file => join(app,'src',file)));
   if (!opts.page && !opts.file)
     for (const dir of config.sourceDirs ?? [])
       roots.push(...globSync('**/*.{tsx,ts}', {
@@ -336,15 +340,22 @@ export async function execute(command, arg, opts, { config, configPath }) {
       diagnostics,
     };
     if (command !== 'prove' || !result.ok) return result;
-    return (await import('./prove.mjs')).prove(
+    const files = program.getSourceFiles().filter(local);
+    if (businessMode) {
+      const {reviewBusiness} = await import('./business.mjs');
+      reviewBusiness(files, app, opts, result);
+      if (!opts.ci || !result.contracts.minimumCoverage) return result;
+    }
+    return await (await import('./prove.mjs')).prove(
       result,
       program,
-      program.getSourceFiles().filter(local),
+      files,
       sdk,
       app,
       opts.framework,
       opts.memory,
       opts.strict,
+      options,
     );
   } finally { program.dispose(); }
 }

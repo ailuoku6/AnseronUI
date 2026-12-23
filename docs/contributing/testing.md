@@ -110,7 +110,12 @@ Actions 上传 `test-*` artifacts。iOS 包含 `.xcresult`；Web 失败时包含
 1. [生成器](../../scripts/testing/generate-replay.mjs) 用 TypeScript Compiler API 读取生产方法。给每个被选中的判断指定输入投影，同时生成 [Replay.lean](../../formal/Replay.lean) 中的布尔函数、深嵌入表达式和逐条等价定理。[解释器](../../formal/Expression.lean) 使用短路求值，读取缺失对象的字段得到失败。Lean 要证明每组输入都返回与生成函数相同的成功结果。动作和循环使用专门的语句翻译及独立性质。
 2. 修改支持的表达式后运行 `npm run formal:generate`，审阅生成差异，再运行 `npm run test:ci -- formal`。未覆盖的外围语法用 [contexts.json](../../formal/contexts.json) 检测变化。生成命令不会改这个文件。若检测到漂移，检查相应方法及状态映射、扩充翻译和变异测试，再用生成器导出的 `generate().contexts` 更新已复核的条目。指纹只检测变化，不提供等价性证明。
 3. 新增定理放进对应 Lean 模块，并在[审计清单](../../scripts/agent/framework-proof.mjs)登记关键性质。CI 检查重新生成的一致性、编译警告和公理依赖，另用反转 ACK 条件、交换操作数、修改指令参数个数、错误后置条件、安全整数溢出和未支持调用验证失败路径。生成式定理与独立安全性质各自计数。
-4. npm 包仅带证明源码、版本和生成器。业务应用执行 `npm run prove -- --framework` 时在独立目录重验安装包，不修改 SDK 或执行应用逻辑。
+4. 业务应用执行 `npm run prove -- --framework` 时在独立目录重验安装包，不修改 SDK 或执行应用逻辑。
+
+[框架扩展](../../scripts/agent/extensions.mjs) 通过 `ts2lean@0.2.5` 的 `verifyExtension` 接口提交模型假设、Lean 声明和必验定理。修改扩展时，检查 `extensions[].artifacts` 下的 `report.json`、`Extension.lean` 和 `lean.log`。CI 将框架的定理清单与 Lake 独立审计的清单逐项对照。还要用错误实现验证对应的证明会失败。
+
+- `anseronui.framework` 验证 SDK 模型、源码回放和原生资源契约。`anseronui.application` 验证 TSX 转换与旧业务契约。`anseronui.ownership` 验证资源路径。`anseronui.interval` 为通用证明增加乘积区间引理。
+- 扩展生成器和生成的 Lean 都属于受信任代码。只显式注册 SDK 内的扩展。AST 提取、输入投影和性质清单仍需审查。Lean 核验当前模块中的定理和公理依赖，无法判断清单是否遗漏了业务要求。
 
 | 范围 | 已证明的性质 | 模型前提和未覆盖部分 |
 | --- | --- | --- |
@@ -123,5 +128,5 @@ Actions 上传 `test-*` artifacts。iOS 包含 `.xcresult`；Web 失败时包含
 | [所有权](../../formal/Ownership.lean) | [业务示例](../../scripts/testing/fixtures/business/ownership.ts) 和[反例](../../scripts/testing/fixtures/business/ownership-leaks.ts) 覆盖 ref、集合、轮询、异步恢复、转移、根引用图和容量。CI 改写声明槽位与取消策略并要求 Lean 拒绝 | 词法资源片段证明投影语义保持。其他模型依赖结构提取。[原生契约](../../scripts/agent/native-ownership.mjs) 检查选定的源码片段和顺序，另验抽象模型。更新时核对各端实际操作及变异测试 |
 | [Promise 与任务](../../formal/Jobs.lean) | 首次结算、链式转发、读取 then 抛错、重复回调、微任务优先、取消、任意有限交错下结算不可逆、原子锁互斥 | Job 原子执行。嵌套 thenable 逐次排入微任务。未覆盖回调内部重入、宿主公平性、真实时间和完整事件循环。共享内存限顺序一致的 32 位读写、加法和比较交换 |
 | [脏节点与增量渲染](../../formal/Discovery.lean) | 最近 Provider、订阅表更新、任意有限依赖图的最小可达闭包、拓扑变化和增量与全量结果相等 | 渲染纯且深度有限。输入变更和依赖边已登记，队列通知所有后继并排空。未证明生产 TS 收集所有依赖、原生布局或像素结果 |
-| [业务函数与状态机](../../formal/Business.lean) | 取余符号、乘积边界、任意有限事件序列的不变量归纳。对[业务示例](../../scripts/testing/fixtures/business/orders.tsx)逐项生成证明，并验证错误版本会失败 | 信任 AST 提取、声明的输入域和不可变数据约定。循环和递归需要在展开预算内证明退出，异步输入按已结算的两种结果建模。未证明任意 TS、网络服务和宿主交互 |
+| [业务函数与状态机](../../scripts/agent/ts2lean.mjs) | ts2lean 0.2.5 验证计算、异步路径和任意有限事件序列的归纳性质。[本地引理](../../formal/Business.lean) 补充乘积边界和旧契约。对[业务示例](../../scripts/testing/fixtures/business/orders.tsx)逐项生成证明，并验证错误版本会失败 | 信任 AST 提取、声明的输入域和不可变数据约定。循环和递归需要在展开预算内证明退出，异步输入按已结算的两种结果建模。未证明任意 TS、网络服务和宿主交互 |
 | [TSX 编译](../../formal/Compiler.lean) | 结构归纳证明所有有限描述符树的栈编译正确，模板字段模型保持动态表达式顺序、状态和异常。逐文件核对四种编译产物 | 信任 TS 解析、符号解析、归一化、模板解码和 JSX ABI。模板静态值已构造。未证明整个 lowerTSX 对所有合法 TSX 输入正确，也未证明 scriptc 后端 |

@@ -2,8 +2,8 @@ import { Button, Text, View, definePage, useRouter, useState } from "@anseronui/
 import type { UIElement } from "@anseronui/ui";
 
 /**
- * @domain 0 1000000
- * @prove result > value && result === value + 1
+ * @requires value >= 0 && value <= 1000000
+ * @prove result => result > value && result === value + 1
  */
 function increment(value: number): number {
   return value + 1;

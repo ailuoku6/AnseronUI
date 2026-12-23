@@ -22,8 +22,8 @@ export function Home(): UIElement {
 }
 
 /**
- * @domain 0 1000000
- * @prove result > value && result === value + 1
+ * @requires value >= 0 && value <= 1000000
+ * @prove result => result > value && result === value + 1
  */
 function increment(value: number): number {
   return value + 1;
@@ -64,4 +64,4 @@ export const homePage = definePage("home", Home);
 - 页面规则从[路由](../guides/navigation/routing.md)继续。
 - 界面从[样式](../guides/ui/styles.md)继续。
 - 设备能力从[系统服务](../guides/services/native-services.md)继续。
-- 想了解 `increment` 上的 `@domain` 和 `@prove`，可用[首页计数器示例](../diagnostics/agent-tools.md#用报告指导修复)尝试 Lean 校验。
+- 想了解 `increment` 上的 `@requires` 和 `@prove`，可用[首页计数器示例](../diagnostics/agent-tools.md#用报告指导修复)尝试 Lean 校验。

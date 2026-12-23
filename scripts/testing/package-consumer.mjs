@@ -189,13 +189,30 @@ async function verify(mode) {
       assert.equal(readFileSync(home, 'utf8'), original);
       if (mode === 'release') {
         step('prove');
-        const proof = invoke('prove', '--framework');
+        const proof = invoke(upgrade ? 'prove' : 'prove:ci', '--framework');
+        if (!upgrade) {
+          const coverage = proof.coverage.business.contracts;
+          assert.deepEqual([coverage.total, coverage.verified, coverage.percent, coverage.passed], [1,1,100,true]);
+          assert.equal(proof.contracts.targets[0].id, 'counter.increment');
+          scenario.businessCoverage = coverage;
+          assert.deepEqual(invoke('contracts:write').contracts.written, []);
+          assert.deepEqual(invoke('contracts:draft').contracts.draft, json(join(app,'business.contracts.json')));
+        }
         assert(proof.ok && proof.proofs.every(p => p.status === 'verified'));
         assert.equal(proof.framework.status, 'verified');
+        assert.deepEqual(proof.extensions.map(x => [x.id, x.status]), [
+          ['anseronui.framework', 'verified'], ['anseronui.application', 'verified'],
+        ]);
+        scenario.extensionProvider = proof.extensions[0].provider;
+        scenario.extensionProviderVersion = proof.extensions[0].providerVersion;
         assert.equal(proof.framework.nativeResources.contracts.length, 11);
         scenario.tsxProofs = proof.proofs.filter(p => p.kind === 'tsx').length;
         assert(scenario.tsxProofs > 0);
-        if (!legacy) assert(proof.proofs.some(p => p.name === 'increment'));
+        if (!legacy) {
+          const increment = proof.proofs.find(p => p.name === 'increment');
+          assert.equal(increment.ts2lean.status, 'verified');
+          assert.equal(increment.ts2lean.version, manifest.dependencies.ts2lean);
+        }
         step('resource ownership');
         const resourceFile = join(app, 'ownership.ts');
         writeFileSync(resourceFile, [
@@ -209,6 +226,11 @@ async function verify(mode) {
         ].join('\n'));
         const resources = invoke('prove', '--memory', '--strict', '--file', resourceFile);
         assert(resources.ok && resources.coverage.resources.complete);
+        assert(resources.extensions.some(x => x.id === 'anseronui.ownership' && x.status === 'verified'));
+        for (const extension of [...proof.extensions, ...resources.extensions]) {
+          assert.equal(extension.provider, 'ts2lean');
+          assert.equal(extension.providerVersion, manifest.dependencies.ts2lean);
+        }
         assert.equal(resources.coverage.resources.verified, 2);
         scenario.resourceProofs = resources.coverage.resources.checked;
         scenario.proofs = proof.proofs.length;

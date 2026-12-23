@@ -32,7 +32,10 @@ function classify(checker, call, ui) {
     path?.startsWith(ui) ||
     (d?.getSourceFile().isDeclarationFile && /lib\.dom\.d\.ts|@types\/node\//.test(path))
   ) {
-    if (name === 'setTimeout') return { resource: name, release: 'clearTimeout' };
+    if (name === 'setTimeout') return {
+      resource: name, release: 'clearTimeout',
+      dom: path.endsWith('/lib.dom.d.ts') && ts.isIdentifier(target) && target.text === name,
+    };
     if (name === 'clearTimeout') return { clear: true };
   }
   if (d && ts.getJSDocTags(d).some((t) => t.tagName.text === 'consumes')) return transferContract(d, checker);
@@ -110,6 +113,14 @@ export function memoryOwners(file, checker, sdk) {
       const traces = paths.map((p) => '[' + p.events.map((e) => '.' + e.op + ' ' + e.id).join(', ') + ']');
       const source = paths.map((p) => '[' + p.events.map((e) => e.source).join(', ') + ']');
       const witness = memoryFailure(paths);
+      // ts2lean models successful DOM acquisitions. With a single timer
+      // there is no previous handle to leak on an acquisition exception.
+      const domTimer = sites.length === 1 && calls.get(sites[0]).dom &&
+        ts.isFunctionDeclaration(fn) && fn.parent === file && fn.name &&
+        !fn.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) &&
+        !ts.getJSDocTags(fn).length && sites[0].arguments.length === 2 &&
+        callback(sites[0].arguments[0]) && !sites[0].arguments[0].parameters.length &&
+        ts.isNumericLiteral(sites[0].arguments[1]);
       const moves = paths.flatMap((p) => p.events.filter((e) => e.transfer));
       const moveProofs = moves.map((e) => {
         if (e.factory)
@@ -130,6 +141,7 @@ export function memoryOwners(file, checker, sdk) {
       const rule = witness ? 'reject' : 'certify';
       issues.push({
         ...meta,
+        domTimer: !!domTimer,
         paths,
         witness,
         model: moves.length ? 'transfer' : 'lexical',

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "minimumCoverage": 100,
+  "rules": [
+    {
+      "id": "counter.increment",
+      "requirement": "输入为 0 到 1000000 的整数时，计数器每次恰好增加 1。",
+      "file": "src/pages/home.tsx",
+      "name": "increment",
+      "signature": "function increment(value: number): number",
+      "requires": ["value >= 0 && value <= 1000000"],
+      "ensures": ["result > value && result === value + 1"]
+    }
+  ]
+}

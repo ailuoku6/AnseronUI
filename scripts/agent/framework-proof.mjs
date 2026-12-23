@@ -82,12 +82,11 @@ export function frameworkProof(sdk) {
   // Check the installed package with lean alone, without writing .olean
   // files into the SDK or resolving Lake dependencies from the app.
   const source =
-    'import Std\n' +
     Object.values(modules)
       .map((s) => s.replace(/^import \w+\n/gm, '').replace(/^#print axioms .*$/gm, ''))
       .join('\n') +
     '\n' +
-    audit +
+    statements.join('\n') +
     '\n';
   return { source, names, audit, contracts };
 }

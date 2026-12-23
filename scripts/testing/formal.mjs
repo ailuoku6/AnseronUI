@@ -1,10 +1,12 @@
 import { frameworkProof, dependenciesAllowed } from '../agent/framework-proof.mjs';
 import { checkReplay, generate } from './generate-replay.mjs';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdtempSync, mkdirSync } from 'node:fs';
 import { resolve, delimiter } from 'node:path';
 import assert from 'node:assert/strict';
 const local = resolve('.verification/lean/bin');
+const ts2leanVersion = JSON.parse(readFileSync('package.json', 'utf8')).dependencies.ts2lean;
+const engine = 'ts2lean@' + ts2leanVersion;
 const env = { ...process.env, PATH: [local, process.env.PATH].join(delimiter) };
 function lake(args, input) {
   const r = spawnSync('lake', args, { cwd: 'formal', encoding: 'utf8', input, env });
@@ -64,6 +66,28 @@ if (process.argv[2] !== 'replay') {
       );
     }
   }
+  // The public CLI must use the extension host, with the same independently
+  // checked theorem inventory as Lake. Verify its artifacts, not just counters.
+  function extension(report, id, root = '.') {
+    const summary = report.extensions.find(x => x.id === 'anseronui.' + id);
+    assert.equal(summary.apiVersion, 1);
+    assert.equal(summary.provider, 'ts2lean');
+    assert.equal(summary.providerVersion, ts2leanVersion);
+    const detail = JSON.parse(readFileSync(resolve(root, summary.artifacts, 'report.json'), 'utf8'));
+    assert.equal(detail.schema, 'ts2lean.extension/1');
+    assert.equal(detail.extension, summary.id);
+    assert.equal(detail.status, summary.status);
+    assert.equal(detail.obligations.length, summary.theorems);
+    assert.equal(detail.toolchain, report.toolchain);
+    return detail;
+  }
+  const sdkProof = extension(reports[1], 'framework', dir);
+  assert.equal(sdkProof.status, 'verified');
+  assert.deepEqual(sdkProof.obligations.map(o => o.theorem), names);
+  assert.equal(extension(reports[2], 'interval').status, 'verified');
+  const pageUnit = extension(reports[2], 'application');
+  assert.equal(pageUnit.status, 'verified');
+  assert.deepEqual(pageUnit.obligations.map(o => o.origin.file), Array(4).fill(business));
   const { memory, scheduling, discovery } = reports[1].coverage;
   assert.equal(memory.fullECMAScript, false);
   assert.equal(scheduling.fullHostScheduler, false);
@@ -105,6 +129,17 @@ if (process.argv[2] !== 'replay') {
     ],
   );
   assert.equal(reports[2].coverage.business.arbitraryTypeScript, false);
+  for (const proof of obligations) {
+    assert.equal(proof.engine, engine);
+    assert.equal(proof.ts2lean.version, ts2leanVersion);
+    assert.equal(proof.ts2lean.status, proof.name === 'invoice' ? 'emitted' : 'verified');
+    assert(proof.ts2lean.theorems.length > 0);
+    if (proof.history) {
+      assert(proof.ts2lean.induction);
+      assert(proof.ts2lean.theorems.some(n => n.endsWith('_invariant')));
+    }
+  }
+  assert.equal(obligations[0].ts2lean.additionalProof, 'Business.product');
   assert.deepEqual(obligations.find((p) => p.model === 'page').events, [
     'add.onClick',
     'remove.onClick',
@@ -113,7 +148,7 @@ if (process.argv[2] !== 'replay') {
   assert.equal(obligations.find((p) => p.name === 'Snapshot').capturesSnapshot, true);
   assert.deepEqual(obligations[0].calls, ['subtotal']);
   assert.equal(reports[1].framework?.theorems, names.length);
-  assert(reports[1].proofs.some((p) => p.name === 'increment'));
+  assert(reports[1].proofs.some((p) => p.name === 'increment' && p.ts2lean?.status === 'verified'));
   writeFileSync(dir + '/proofs.json', JSON.stringify({ names, reports }, null, 2));
   console.log(
     names.length + ' audited theorems and ' + reports.flatMap((r) => r.proofs).length + ' app certificates.',
@@ -125,12 +160,28 @@ if (process.argv[2] !== 'replay') {
     assert.equal(r.status, expected, r.stdout + r.stderr);
     return JSON.parse(r.stdout);
   };
+  const timers = dir + '/DomTimers.ts';
+  writeFileSync(timers, [
+    'export function release(){const id=setTimeout(()=>{},10);clearTimeout(id)}',
+    'export function leak(){const id=setTimeout(()=>{},10)}',
+    'export function twice(){const id=setTimeout(()=>{},10);clearTimeout(id);clearTimeout(id)}',
+  ].join('\n'));
+  const dom = resourceProof(timers, 1);
+  assert.deepEqual(dom.proofs.map(p => [p.status, p.ts2lean.status]), [
+    ['verified', 'verified'], ['counterexample', 'counterexample'], ['counterexample', 'verified'],
+  ]);
+  assert.equal(dom.proofs[2].witness.code, 'DOUBLE_RELEASE');
+  assert.equal(dom.proofs[1].ts2lean.violation, 'RESOURCE_LEAK');
   const good = resourceProof('scripts/testing/fixtures/business/resources.ts', 0);
   assert(good.coverage.resources.complete && good.coverage.resources.checked === 6);
   assert(good.proofs.every(p => p.status === 'verified'));
+  assert.equal(extension(good, 'ownership').status, 'verified');
   assert(good.proofs.some(p => p.paths.some(x => x.via.some(v => v.reason === 'rejected'))));
   const leaks = resourceProof('scripts/testing/fixtures/business/leaks.ts', 1);
   assert.equal(leaks.coverage.resources.counterexamples, 8);
+  // A verified violation theorem is evidence of a leak. The app must fail.
+  assert.equal(extension(leaks, 'ownership').status, 'verified');
+  assert.equal(leaks.ok, false);
   assert.equal(leaks.coverage.resources.unsupported, 1);
   assert.deepEqual(leaks.proofs.map(p => p.witness?.code), [
     'RESOURCE_LEAK', 'WRONG_HANDLE', 'RESOURCE_ESCAPE', 'DOUBLE_RELEASE', 'USE_AFTER_RELEASE',
@@ -217,6 +268,9 @@ if (process.argv[2] !== 'replay') {
     obligations.map((p) => p.name),
   );
   assert(badReport.proofs.every((p) => p.kind === 'property' || p.status === 'verified'));
+  assert.equal(extension(badReport, 'application').status, 'verified');
+  assert.equal(extension(badReport, 'interval').status, 'unknown');
+  assert(badReport.proofs.filter(p => p.kind === 'property').every(p => p.engine === engine));
   writeFileSync(dir + '/business-negative.json', mutated.stdout);
   console.log(
     'Rejected ' + obligations.length + ' invalid application properties while preserving TSX certificates.',
@@ -259,6 +313,44 @@ if (process.argv[2] !== 'replay') {
   for (const name of ['ackActions', 'scopeRestored', 'flushGate', 'registerAll'])
     assert(failed.has(name), bad.stdout);
   console.log('Production mutations rejected at ' + [...failed].join(', '));
+  // Exercise a real generated app, including a file outside the page import graph.
+  const demo = mkdtempSync(resolve(dir, 'business-app-'));
+  const cli = resolve('scripts/anseronui.mjs');
+  const created = spawnSync(process.execPath, [cli, 'create', demo, '--local-framework'], {env,encoding:'utf8'});
+  assert.equal(created.status,0,created.stderr);
+  const logic = demo + '/src/stock.ts';
+  const policy = demo + '/business.contracts.json';
+  const baseline = demo + '/baseline.json';
+  writeFileSync(baseline, readFileSync(policy));
+  function businessCommand(status, ...args) {
+    const r = spawnSync(process.execPath,[cli,'prove','--json',...args],{cwd:demo,env,encoding:'utf8'});
+    assert.equal(r.status,status,r.stdout+r.stderr);
+    return JSON.parse(r.stdout);
+  }
+  const check = status => businessCommand(status,'--ci','--baseline',baseline);
+  const wrongStock = 'export function remaining(stock: number, requested: number): number { return stock - requested; }';
+  writeFileSync(logic, wrongStock);
+  const uncovered = check(1);
+  assert.equal(uncovered.coverage.business.contracts.percent, 50);
+  assert(uncovered.diagnostics.some(d => d.code === 'CONTRACT_MISSING'));
+  const draft = businessCommand(0,'--draft').contracts.draft;
+  const stock = draft.rules.find(r => r.name === 'remaining');
+  Object.assign(stock, {requirement:'Subtract the requested units, clamping the result to zero',
+    requires:['stock >= 0 && stock <= 100','requested >= 0 && requested <= 100'],
+    ensures:['result >= 0','result === (stock < requested ? 0 : stock - requested)']});
+  writeFileSync(policy,JSON.stringify(draft));
+  assert.deepEqual(businessCommand(0,'--write-contracts').contracts.written,['src/stock.ts']);
+  const brokenStock = check(1);
+  const witness = brokenStock.diagnostics.find(d => d.code === 'CONTRACT_UNVERIFIED').witness;
+  assert(Number(witness.stock) < Number(witness.requested));
+  writeFileSync(logic,readFileSync(logic,'utf8').replace('return stock - requested;',
+    'return stock < requested ? 0 : stock - requested;'));
+  const repaired = check(0);
+  assert.equal(repaired.coverage.business.contracts.percent,100);
+  assert.equal(repaired.contracts.baselineChecked,true);
+  assert.equal(repaired.contracts.ui.length,2);
+  writeFileSync(dir+'/business-ci.json',JSON.stringify({uncovered,brokenStock,repaired},null,2));
+  console.log('Business CI rejected missing rules and a negative stock witness, then verified the repair.');
   const fixture = dir + '/Invalid.ts';
   writeFileSync(
     fixture,
@@ -270,7 +362,23 @@ if (process.argv[2] !== 'replay') {
       '/** @prove result >= 0 */',
       'export function clamp(x:number){return x<0?0:x;}',
       '/** @prove result >= 0 */',
-      'export function unsupported(x:number){return Math.abs(x);}',
+      'export function absolute(x:number){return Math.abs(x);}',
+      '/** @prove result >= 0 */',
+      'export function unsupported(x:number){return Math.random();}',
+      '/** @prove r => r === x + 1n */',
+      'export function big(x:bigint){return x + 1n;}',
+      '/** @prove r => r === x + 1n */',
+      'export function badBig(x:bigint){return x + 2n;}',
+      '/** @requires x > 0 @requires x < 0 @prove r => r === x */',
+      'export function impossible(x:number){return x;}',
+      '/** @initial 0 @domain 0 4 @invariant n >= 0 */',
+      'export function bounded(n:number, add:number){return add;}',
+      '/** @prove result === 0 */',
+      'export function callsOutside(){return bounded(0, 5);}',
+      '/** @length 33 @prove result === 33 */',
+      'export function wide(xs:number[]){return xs.length;}',
+      '/** @length 33 @prove result === 32 */',
+      'export function badWide(xs:number[]){return xs.length;}',
     ].join('\n'),
   );
   const negative = spawnSync(
@@ -279,10 +387,42 @@ if (process.argv[2] !== 'replay') {
     { encoding: 'utf8', env },
   );
   assert.equal(negative.status, 1, negative.stdout);
-  assert.deepEqual(
-    JSON.parse(negative.stdout).proofs.map((p) => p.status),
-    ['failed', 'failed', 'verified', 'unsupported'],
-  );
+  const mixedReport = JSON.parse(negative.stdout);
+  assert.equal(extension(mixedReport, 'application').status, 'unknown');
+  const mixed = mixedReport.proofs;
+  assert.deepEqual(mixed.map(p => p.status),
+    ['failed', 'failed', 'verified', 'verified', 'unsupported', 'verified', 'failed', 'failed',
+     'verified', 'failed', 'verified', 'failed']);
+  assert(mixed.slice(0,-2).every(p => p.engine === engine));
+  assert(mixed.slice(-2).every(p => p.engine === 'Business.lean'));
+  assert.equal(mixed[9].ts2lean.violation, 'CONTRACT_FAILED');
+  assert.equal(mixed[0].ts2lean.witness.x, '0');
+  assert.equal(mixed[7].ts2lean.status, 'vacuous');
+  const nativeFile = dir + '/Native.ts';
+  const nativeSource = [
+    '/** @prove r => r === x + 1n */',
+    'export function successor(x:bigint){return x + 1n;}',
+  ].join('\n');
+  writeFileSync(nativeFile, nativeSource);
+  const native = spawnSync(process.execPath, ['scripts/anseronui.mjs', 'prove', '--file', nativeFile, '--json'],
+    { encoding:'utf8', env });
+  assert.equal(native.status, 0, native.stdout + native.stderr);
+  const direct = JSON.parse(native.stdout);
+  assert.equal(direct.proofs.length, 1);
+  assert.equal(direct.proofs[0].ts2lean.status, 'verified');
+  assert.equal(readFileSync(nativeFile, 'utf8'), nativeSource);
+  // Verify the published structural contracts through our CLI, including
+  // statement annotations, quantified collections and interprocedural lemmas.
+  const structural = dir + '/Structural.ts';
+  const example = new URL('./examples/structural.ts', import.meta.resolve('ts2lean/package.json'));
+  writeFileSync(structural, readFileSync(example));
+  const integration = spawnSync(process.execPath,
+    ['scripts/anseronui.mjs', 'prove', '--file', structural, '--json'], { encoding:'utf8', env });
+  assert.equal(integration.status, 0, integration.stdout + integration.stderr);
+  const structuralReport = JSON.parse(integration.stdout);
+  assert.equal(structuralReport.proofs.length, 15);
+  assert(structuralReport.proofs.every(p => p.ts2lean?.status === 'verified'));
+  writeFileSync(dir + '/structural.json', integration.stdout);
   console.log(
     'Lean rejected inverted ACK, false postcondition and overflow. Unsupported calls failed closed.',
   );

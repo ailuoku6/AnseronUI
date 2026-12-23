@@ -151,6 +151,6 @@ function LoadMessage() {
 
 框架根 `typecheck:framework` 默认包含 `examples/`，不自动覆盖任意新建 `apps/` 目录。业务应用如需独立类型检查，应自行维护包含对应页面的 tsconfig；CLI 的 [`check`](../diagnostics/agent-tools.md) 默认检查配置、页面入口、共享 TypeScript 和 TSX。只检查配置与图标时使用 `check --config-only`。请另行构建并运行目标平台以验证 AOT 兼容性。
 
-[Lean 校验](../diagnostics/agent-tools.md#用-lean-验证页面和业务函数)有独立的语法和模型限制。例如，业务函数的 `@domain` 描述整数输入范围，`number` 类型本身没有这项限制。给函数写 `@prove` 前，先确认[支持的表达式和前提](../diagnostics/agent-tools.md#给业务逻辑写性质)。
+[Lean 校验](../diagnostics/agent-tools.md#用-lean-验证页面和业务函数)有独立的语法和模型限制。例如，业务函数可用 `@requires` 或旧注解 `@domain` 描述整数输入范围，`number` 类型本身没有这项限制。给函数写 `@prove` 前，先确认[支持的表达式和前提](../diagnostics/agent-tools.md#给业务逻辑写性质)。
 
 本页依据的项目文件：[UI compiler](../../packages/ui-compiler/src/index.ts)、[业务 profile](../../packages/core/native/business.profile.json)、[async 补丁](../../internal/toolchain/async-embedding.patch)、[编译器准备](../../scripts/prepare-compiler.mjs)、[Wasm 宿主](../../packages/render-web/src/wasm-runtime.ts)。准备编译器后还可核对本地 `library/prepare.ts` 的 `static-only` 与 `library/ir-policy.ts` 的准入规则。

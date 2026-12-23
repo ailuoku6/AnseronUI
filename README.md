@@ -12,17 +12,19 @@
 
 ```ts
 /**
- * @domain 0 1000000
- * @prove result > value && result === value + 1
+ * @requires value >= 0 && value <= 1000000
+ * @prove result => result > value && result === value + 1
  */
 function increment(value: number): number {
   return value + 1;
 }
 ```
 
-[安装 Lean](docs/diagnostics/agent-tools.md#用-lean-验证页面和业务函数) 后，在应用目录运行 `npm run prove -- --page home`。工具从 TypeScript 语法树生成 Lean 代码，证明对 0 到 1,000,000 范围内的每个整数输入，返回值都满足 `@prove`。如果 AI 把实现改成 `value + 2`，类型检查仍会通过，Lean 校验会失败。
+[安装 Lean](docs/diagnostics/agent-tools.md#用-lean-验证页面和业务函数) 后，在应用目录运行 `npm run prove -- --page home`。框架用 [ts2lean 0.2.5](https://www.npmjs.com/package/ts2lean/v/0.2.5) 从 TypeScript 语法树生成 Lean 代码，证明对 0 到 1,000,000 范围内的每个整数输入，返回值都满足 `@prove`。如果 AI 把实现改成 `value + 2`，类型检查仍会通过，Lean 校验会失败。
 
-Lean 校验可选，无需真机或模拟器。它还可以检查 [TSX 转换](docs/diagnostics/agent-tools.md#如何判断结果)、[状态更新](docs/diagnostics/agent-tools.md#页面状态)和[资源释放](docs/diagnostics/agent-tools.md#检查资源是否释放)。证明只覆盖支持的模型和声明的条件。用 `npm run verify` 检查点击、跳转和返回等交互，再到目标平台验证实际表现。
+新建应用的 [业务需求清单](scripts/templates/app/business.contracts.json) 把每条规则关联到具体函数。AI 可用 `npm run contracts:write` 生成缺失的注释，再运行 [`npm run prove:ci`](docs/diagnostics/agent-tools.md#业务契约与持续集成) 检查已证明的函数占比。默认要求纳入检查的业务函数全部通过。
+
+本地开发可选用 Lean 校验，无需真机或模拟器。它还可以检查 [TSX 转换](docs/diagnostics/agent-tools.md#如何判断结果)、[状态更新](docs/diagnostics/agent-tools.md#页面状态)和[资源释放](docs/diagnostics/agent-tools.md#检查资源是否释放)。证明只覆盖支持的模型和声明的条件。用 `npm run verify` 检查点击、跳转和返回等交互，再到目标平台验证实际表现。
 
 ## 环境
 

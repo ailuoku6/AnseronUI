@@ -189,3 +189,42 @@ test('Unsupported inputs, side effects, escaped setters and delayed mutable capt
   reject(page.replace('onClick={set}', 'onClick={()=>{set(1);set(2)}}'));
   reject(page.replace('onClick={set}', 'onClick={()=>set(1)}').replace('@anseronui/ui', 'other'));
 });
+
+test('ts2lean adapts complete input domains and preserves larger legacy contracts', async () => {
+  const { adaptContract, engine } = await import('../agent/ts2lean.mjs');
+  assert.equal(engine, 'ts2lean@0.2.5');
+  const target = code => properties(source(code), undefined, adaptContract)[0];
+  const array = target('/** @length 2 @domain -2 3 @prove result === 2 */\nfunction size(xs:{n:number}[]){return xs.length}');
+  assert.match(array.plan.contract, /^@requires xs.length === 2 /);
+  for (const i of [0,1]) assert(array.plan.contract.includes('xs[' + i + '].n >= -2 && xs[' + i + '].n <= 3'));
+  const payload = n => target('/** @domain 0 ' + n + ' @prove result >= 0 */\nasync function get(p:Promise<number>){try{const x=await p;return x}catch{return 0}}');
+  assert.equal(payload(2).plan.edits[0][2], '0 | 1 | 2');
+  assert(payload(128).statement);
+  assert(target('/** @length 33 @prove result === 33 */\nfunction len(xs:number[]){return xs.length}').statement);
+  assert.match(target('/** @pure @length 33 @prove result === 33 */\nfunction len(xs:number[]){return xs.length}').error, /unsupported domain/);
+  assert.match(target('/** @domain 9 0 @prove result === x */\nfunction bad(x:number){return x}').error, /ordered/);
+  assert.match(target('/** @unroll 33 @prove r => r === x */\nfunction bad(x:number){return x}').error, /unroll/);
+  const reducer = target('/** @domain 0 4 @initial 0 @invariant x >= 0 @prove result >= x */\nfunction step(x:number,y:number){return x}');
+  assert.match(reducer.plan.extra.join(" "), /@requires x >= 0 && x <= 4/);
+  assert.match(reducer.plan.extra.join(" "), /@prove result => !.*y >= 0 && y <= 4/);
+  assert.match(reducer.plan.extra.join(" "), /y >= 0 && y <= 4.*return x/);
+});
+
+test('framework extensions preserve origins and reject empty or forged manifests before running Lean', async () => {
+  const { applicationExtension, frameworkExtension } = await import('../agent/extensions.mjs');
+  const { verifyExtension } = await import('ts2lean');
+  const app = applicationExtension(false);
+  const unit = app.generate({
+    formal: 'formal',
+    locations: [{ id: 'proof0', meta: { kind: 'property', file: 'orders.ts', line: 9 }, statement: ': True := by trivial' }],
+  });
+  assert.deepEqual(unit.obligations, [{ theorem: 'proof0', origin: { file: 'orders.ts', line: 9, column: 1 } }]);
+  assert.doesNotMatch(unit.source, /#print axioms/);
+  const decl = 'theorem valid : True := by trivial';
+  for (const names of [[], ['valid', 'valid'], ['valid\n#eval 1']])
+    await assert.rejects(verifyExtension(frameworkExtension, { source: decl, names }), /Empty|unique/);
+  await assert.rejects(
+    verifyExtension(frameworkExtension, { source: 'theorem valid : False := by sorry', names: ['valid'] }),
+    /declarations/,
+  );
+});

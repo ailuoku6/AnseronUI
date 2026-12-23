@@ -1,10 +1,13 @@
 import * as ts from 'typescript/unstable/ast';
-import { frameworkProof, dependenciesAllowed } from './framework-proof.mjs';
+import { dependenciesAllowed } from './framework-proof.mjs';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync } from 'node:fs';
-import { delimiter, join, relative } from 'node:path';
+import { join, relative } from 'node:path';
 import { lowerTSX } from '../../packages/ui-compiler/src/index.ts';
 import { memoryOwners } from './memory.mjs';
+import { applicationExtension, extensionRunner, verifyFramework } from './extensions.mjs';
+import { adaptContract, leanBinary, engine, verifyContracts } from './ts2lean.mjs';
+import { finishBusiness } from './business.mjs';
 import { properties } from './properties.mjs';
 import { translation } from './translation.mjs';
 
@@ -28,7 +31,7 @@ export function certificate({ src, out }) {
     ').reverse := by\n  apply certified\n  rfl'
   );
 }
-export function prove(base, program, files, sdk, app, framework = false, memory = false, strict = false) {
+export async function prove(base, program, files, sdk, app, framework = false, memory = false, strict = false, options = {}) {
   const formal = join(sdk, 'formal');
   const toolchain = readFileSync(join(formal, 'lean-toolchain'), 'utf8').trim();
   const result = {
@@ -41,7 +44,7 @@ export function prove(base, program, files, sdk, app, framework = false, memory 
     coverage: {
       business: {
         model:
-          'Safe integers and exact binary fractions, immutable data, pure static calls, bounded unfolding with a proved exit, settled Promise inputs and inductive state transitions',
+          'See each ts2lean.model for specific assumptions. Safe integer and exact fraction arithmetic, bigint, structured data, bounded unfolding or induction, settled Promise inputs and inductive state transitions',
         trusted:
           'TypeScript AST translation, stable function bindings, declared parameter shapes and domains, immutable plain data and event delivery to the modeled reducer',
         arbitraryTypeScript: false,
@@ -101,37 +104,20 @@ export function prove(base, program, files, sdk, app, framework = false, memory 
     result.ok = false;
     result.diagnostics.push({ stage: 'lean', severity: 'error', file, line, column: 1, message, code });
   };
-  const body = [
-    ...(memory
-      ? [
-          readFileSync(join(formal, 'Resources.lean'), 'utf8'),
-          readFileSync(join(formal, 'Ownership.lean'), 'utf8').replace(/^import Resources\n/, ''),
-        ]
-      : [
-          readFileSync(join(formal, 'Compiler.lean'), 'utf8'),
-          readFileSync(join(formal, 'Business.lean'), 'utf8').replace(/^import Std\n/, ''),
-          'open Translation',
-        ]),
-    'set_option maxRecDepth 4096',
-    'set_option maxHeartbeats 4000000',
-  ];
+  const batches = [];
   const tables = {},
     locations = [];
   function add(meta, statement) {
     const id = 'proof' + result.proofs.length;
     meta.theorem = id;
-    const line = body.join('\n').split('\n').length + 1;
-    locations.push({ id, line, meta });
+    locations.push({ id, meta, statement });
     result.proofs.push(meta);
-    body.push(
-      'theorem ' + id + (meta.kind === 'tsx' ? ' {σ : Type} ' : ' ') + statement,
-      '#print axioms ' + id,
-    );
   }
   for (const f of files) {
     const file = relative(app, f.fileName);
     if (memory) {
-      for (const { statement, ...info } of memoryOwners(f, program.getTypeChecker(), sdk)) {
+      const timers = [];
+      for (const { statement, domTimer, ...info } of memoryOwners(f, program.getTypeChecker(), sdk)) {
         const meta = { kind: 'resource', file, ...info };
         if (!statement) {
           result.coverage.resources.unsupported++;
@@ -146,15 +132,20 @@ export function prove(base, program, files, sdk, app, framework = false, memory 
             code: 'UNSUPPORTED_RESOURCE',
           });
           if (strict) result.ok = false;
-        } else add({ ...meta, status: 'pending' }, statement);
+        } else {
+          meta.status = 'pending';
+          add(meta, statement);
+          if (domTimer) timers.push({meta, plan: {native:true}});
+        }
       }
+      if (timers.length) batches.push({file:f, group:timers, safety:true});
       continue;
     }
     const unsupported = (kind, line, message, mode, name) => {
       result.proofs.push({ kind, file, mode, name, line, reason: message, status: 'unsupported' });
       error(file, line, message, 'UNSUPPORTED_PROOF');
     };
-    const contracts = properties(f, program.getTypeChecker());
+    const contracts = properties(f, program.getTypeChecker(), adaptContract);
     for (const decl of f.statements) {
       if (
         ts.isFunctionDeclaration(decl) &&
@@ -168,10 +159,18 @@ export function prove(base, program, files, sdk, app, framework = false, memory 
           line: f.getLineAndCharacterOfPosition(decl.getStart()).line + 1,
         });
     }
-    for (const { statement, error: problem, ...info } of contracts) {
+    const groups = new Map();
+    for (const { statement, plan, error: problem, ...info } of contracts) {
       if (problem) unsupported('property', info.line, problem, undefined, info.name);
-      else add({ kind: 'property', file, ...info, status: 'pending' }, statement);
+      else if (plan) {
+        const meta = {kind: 'property', file, ...info, engine, status: 'pending'};
+        result.proofs.push(meta);
+        const key = [plan.unroll, !!plan.product].join(':');
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push({ plan, meta });
+      } else add({ kind: 'property', file, ...info, engine: 'Business.lean', status: 'pending' }, statement);
     }
+    for (const group of groups.values()) batches.push({ file: f, contracts, group });
     if (!f.fileName.endsWith('.tsx')) continue;
     for (const [mode, optimize, devtools] of [
       ['default', true, false],
@@ -206,7 +205,7 @@ export function prove(base, program, files, sdk, app, framework = false, memory 
         unsupported('tsx', 1, mode + ' ' + e.message, mode);
       }
   }
-  if (!locations.length) {
+  if (!locations.length && !batches.length) {
     if (result.ok)
       error(
         '',
@@ -214,25 +213,18 @@ export function prove(base, program, files, sdk, app, framework = false, memory 
         memory ? 'No modeled resource owner found' : 'No JSX or @prove contracts found',
         'EMPTY_PROOF',
       );
+    finishBusiness(result);
     return result;
   }
   const root = join(app, '.verification', 'proofs');
   mkdirSync(root, { recursive: true });
   const dir = mkdtempSync(join(root, 'run-'));
   result.artifacts = relative(app, dir);
-  writeFileSync(join(dir, 'App.lean'), body.join('\n') + '\n');
   writeFileSync(join(dir, 'contexts.json'), JSON.stringify(tables, null, 2));
-  function lean(args) {
-    return spawnSync('lean', args, {
-      cwd: formal,
-      encoding: 'utf8',
-      timeout: 120000,
-      maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, PATH: [join(sdk, '.verification/lean/bin'), process.env.PATH].join(delimiter) },
-    });
-  }
+  const bin = leanBinary(sdk, formal);
+  const run = extensionRunner({ result, app, dir, bin });
   if (framework) result.framework = { status: 'unavailable' };
-  const version = lean(['--version']);
+  const version = spawnSync(bin, ['--version'], { cwd: formal, encoding: 'utf8', timeout: 15000 });
   if (version.status !== 0 || !version.stdout.includes('version ' + toolchain.split(':v')[1] + ',')) {
     error(
       '',
@@ -243,17 +235,11 @@ export function prove(base, program, files, sdk, app, framework = false, memory 
         (version.error?.message ?? version.stderr ?? ''),
       'LEAN_UNAVAILABLE',
     );
-    for (const { meta } of locations) meta.status = 'unavailable';
+    for (const p of result.proofs) if (p.status === 'pending') p.status = 'unavailable';
   } else {
     if (framework) {
       try {
-        const { source, names, contracts } = frameworkProof(sdk);
-        writeFileSync(join(dir, 'Framework.lean'), source);
-        const check = lean(['-DwarningAsError=true', join(dir, 'Framework.lean')]);
-        const output = [check.stdout, check.stderr, check.error?.message].filter(Boolean).join('\n');
-        writeFileSync(join(dir, 'framework.log'), output);
-        if (check.status !== 0 || !names.every((name) => dependenciesAllowed(output, name)))
-          throw Error('Framework proof failed. See framework.log');
+        const { names, contracts } = await verifyFramework(sdk, dir, run);
         result.framework = {
           status: 'verified',
           theorems: names.length,
@@ -271,12 +257,33 @@ export function prove(base, program, files, sdk, app, framework = false, memory 
         error('Framework.lean', 1, e.message, 'FRAMEWORK_PROOF_FAILED');
       }
     }
-    const r = lean(['-DwarningAsError=true', join(dir, 'App.lean')]);
-    const log = [r.stdout, r.stderr, r.error?.message].filter(Boolean).join('\n');
-    writeFileSync(join(dir, 'lean.log'), log);
-    const messages = [...log.matchAll(/App\.lean:(\d+):\d+: error: ([^\n]*)/g)];
-    for (const [i, { line, meta, id }] of locations.entries()) {
-      const problem = messages.find((m) => +m[1] >= line && +m[1] < (locations[i + 1]?.line ?? Infinity));
+    if (locations.length) {
+      try {
+        const report = await run(applicationExtension(memory), { formal, locations },
+          join(dir, 'App.lean'), join(dir, 'lean.log'));
+        checkLocal(report);
+      } catch (e) {
+        for (const { meta } of locations) meta.status = 'failed';
+        error('App.lean', 1, e.message, 'LEAN_FAILED');
+      }
+    }
+    await verifyContracts({ batches, options, app, bin, formal, dir, run, error });
+  }
+  function checkLocal(report) {
+    if (report.obligations.length !== locations.length ||
+        !locations.every(({id}, i) => report.obligations[i].theorem === id))
+      throw Error('Incomplete application proof manifest');
+    const log = report.log ? readFileSync(report.log, 'utf8') : '';
+    const messages = [...log.matchAll(/Extension\.lean:(\d+):\d+: error: ([^\n]*)/g)];
+    const lines = readFileSync(report.leanFile, 'utf8').split('\n');
+    const starts = new Map();
+    for (const [i, line] of lines.entries()) {
+      const match = /^theorem (proof\d+) /.exec(line);
+      if (match) starts.set(match[1], i + 1);
+    }
+    for (const [i, { meta, id }] of locations.entries()) {
+      const problem = messages.find((m) => +m[1] >= starts.get(id) &&
+        +m[1] < (starts.get(locations[i + 1]?.id) ?? Infinity));
       const valid = dependenciesAllowed(log, id);
       meta.status = problem || !valid ? 'failed' : 'verified';
       if (meta.kind === 'resource' && meta.status === 'verified' && meta.witness) {
@@ -297,9 +304,10 @@ export function prove(base, program, files, sdk, app, framework = false, memory 
       if (meta.status === 'failed')
         error(meta.file, meta.line, problem?.[2] || 'Missing or invalid proof. See lean.log', 'LEAN_FAILED');
     }
-    if (r.status !== 0) {
+    if (report.status !== 'verified') {
       if (!messages.length || result.ok)
-        error('', 1, log.slice(0, 500) || 'Lean exited unexpectedly', 'LEAN_FAILED');
+        error('', 1, report.diagnostic?.message ?? 'Lean exited unexpectedly',
+          report.status === 'unavailable' ? 'LEAN_UNAVAILABLE' : 'LEAN_FAILED');
       for (const { meta } of locations)
         if (meta.status === 'verified' && !messages.length) meta.status = 'unavailable';
     }
@@ -316,6 +324,7 @@ export function prove(base, program, files, sdk, app, framework = false, memory 
     }
     coverage.complete = result.ok && coverage.unsupported === 0 && coverage.checked === result.proofs.length;
   }
+  finishBusiness(result);
   writeFileSync(join(dir, 'report.json'), JSON.stringify(result, null, 2));
   return result;
 }

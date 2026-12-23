@@ -1,0 +1,32 @@
+name: Business contracts
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  prove:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y elan
+          elan toolchain install leanprover/lean4:v4.33.1
+      - name: Check requirements and prove business rules
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE_SHA" ]; then
+            git show "$BASE_SHA:business.contracts.json" > "$RUNNER_TEMP/base.json"
+            npm run prove:ci -- --baseline "$RUNNER_TEMP/base.json"
+          else
+            npm run prove:ci
+          fi
+      - run: npm run verify

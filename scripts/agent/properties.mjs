@@ -37,12 +37,14 @@ function expression(text) {
   );
   return st.expression.expression;
 }
-const tagsOf = (n) =>
+const nativeTags = new Set(['assert', 'decreases', 'pure', 'modifies', 'lemma', 'ensures', 'external']);
+export const tagsOf = (n, adapt) =>
   ts
     .getJSDocTags(n)
     .map(t => ({ tagName: t.tagName, comment: ts.getTextOfJSDocComment(t.comment) }))
     .filter((t) =>
-      ['prove', 'domain', 'invariant', 'initial', 'unroll', 'length', 'requires'].includes(t.tagName.text),
+      ['prove', 'domain', 'invariant', 'initial', 'unroll', 'length', 'requires'].includes(t.tagName.text) ||
+      (adapt && nativeTags.has(t.tagName.text)),
     );
 const asyncFn = (n) => n.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
 function parameters(n) {
@@ -107,8 +109,16 @@ function options(tags) {
   };
 }
 
-function compile(fn, tags, checker) {
+function compile(fn, tags, checker, adapt) {
   const opts = options(tags);
+  const native = adapt && opts.claims.some((s) => s.includes('=>') && ts.isArrowFunction(expression(s)));
+  if (native && !opts.invariants.length && !opts.initial && opts.length === undefined &&
+      !tags.some(t => t.tagName.text === 'domain')) {
+    return {
+      claims: opts.claims, requires: opts.requires, model: asyncFn(fn) ? 'async' : 'function',
+      plan: { fn, native: true, unroll: tags.some(t => t.tagName.text === 'unroll') ? opts.unroll : undefined },
+    };
+  }
   const {
     domain: [lower, upper],
     claims,
@@ -231,7 +241,7 @@ function compile(fn, tags, checker) {
     function list(item, depth) {
       need(opts.length !== undefined, 'array parameters require @length N or tuple types');
       features.add('array');
-      return array(Array.from({ length: opts.length }, () => shape(item, depth + 1)));
+      return { ...array(Array.from({ length: opts.length }, () => shape(item, depth + 1))), list: true };
     }
     const inputs = types.map((t) => shape(t));
     for (const v of vars) {
@@ -652,24 +662,40 @@ function compile(fn, tags, checker) {
       proveBy(facts, '    ')
     );
   }
+  const model = page ? 'page' : stateful ? 'reducer' : asyncFn(fn) ? 'async' : 'function';
+  const info = {
+    ...opts, model,
+    capturesSnapshot: page?.captured,
+    events: page?.handlers.map((h) => h.label),
+    ...(stateful ? { history: 'all finite event sequences' } : {}),
+  };
+  if (adapt) {
+    const constrained = stateful || opts.length !== undefined || tags.some(t => t.tagName.text === 'domain');
+    const shapes = constrained ? input(page ? [page.type] : fn.parameters.map(p => p.type)).inputs : [];
+    const plan = adapt({fn, opts, page, shapes, names, resolve, expression});
+    if (plan) return { ...info, calls: plan.calls, features: [...features], plan };
+    // A local compatibility proof cannot discharge extra ts2lean annotations.
+    need(!native && !tags.some(t => nativeTags.has(t.tagName.text)), 'unsupported domain for a ts2lean contract');
+    function checkBody(n) {
+      need(!tagsOf(n, adapt).length, 'statement contracts require ts2lean');
+      n.forEachChild(checkBody);
+    }
+    checkBody(fn.body);
+  }
   const statement = stateful ? history() : ordinary();
   need(statement.length < 500000, 'generated proof too large');
   return {
     statement,
-    ...opts,
-    model: page ? 'page' : stateful ? 'reducer' : asyncFn(fn) ? 'async' : 'function',
-    capturesSnapshot: page?.captured,
-    events: page?.handlers.map((h) => h.label),
+    ...info,
     calls: [...calls],
     features: [...features],
-    ...(stateful ? { history: 'all finite event sequences' } : {}),
   };
 }
 
-export function properties(file, checker) {
+export function properties(file, checker, adapt) {
   const results = [];
   function inspect(n) {
-    const tags = tagsOf(n);
+    const tags = tagsOf(n, adapt);
     if (tags.length) {
       const line = file.getLineAndCharacterOfPosition(n.getStart()).line + 1;
       try {
@@ -677,7 +703,7 @@ export function properties(file, checker) {
           ts.isFunctionDeclaration(n) && n.parent === file && n.name,
           'contracts need a top-level function declaration',
         );
-        results.push({ line, name: n.name.text, ...compile(n, tags, checker) });
+        results.push({ line, name: n.name.text, ...compile(n, tags, checker, adapt) });
       } catch (e) {
         results.push({ line, name: n.name?.getText(), error: e.message });
       }
