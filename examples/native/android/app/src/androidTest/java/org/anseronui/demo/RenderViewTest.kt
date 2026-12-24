@@ -1066,6 +1066,30 @@ class RenderViewTest {
         } finally { renderer.clear() }
     }
 
+    // Fractional row positions exclude scroll offsets added by anchor compensation.
+    private data class ListWindow(val top: Double, val bottom: Double, val firstMounted: Int, val lastMounted: Int) {
+        fun advancedFrom(start: ListWindow, velocity: Int): Boolean = when {
+            velocity > 0 -> top >= start.bottom && lastMounted > start.lastMounted
+            velocity < 0 -> bottom <= start.top && firstMounted < start.firstMounted
+            else -> false
+        }
+    }
+
+    @Test fun flingProgressRequiresAFullViewportAndNewRowsInTheTravelDirection() {
+        val start = ListWindow(300.25, 306.5, 288, 319)
+        // A 9.92-row fling can clear the viewport, while even 11 rows can
+        // come entirely from the initial buffer if window updates stall.
+        val forward = ListWindow(start.top + 9.922619, 316.75, 298, 329)
+        val backward = ListWindow(291.5, 298.0, 279, 310)
+        assertTrue(forward.advancedFrom(start, 20000))
+        assertTrue(backward.advancedFrom(start, -20000))
+        assertFalse(forward.advancedFrom(start, -20000))
+        assertFalse(forward.copy(top = 306.25).advancedFrom(start, 20000))
+        assertFalse(backward.copy(bottom = 300.5).advancedFrom(start, -20000))
+        assertFalse(ListWindow(311.25, 317.5, 288, 319).advancedFrom(start, 20000))
+        assertFalse(backward.copy(firstMounted = start.firstMounted).advancedFrom(start, -20000))
+    }
+
     @Test fun compiledVariableListSustainsBidirectionalFlings() {
         fun descendants(root: View): List<View> = if (root is android.view.ViewGroup) (0 until root.childCount).flatMap { listOf(root.getChildAt(it)) + descendants(root.getChildAt(it)) } else emptyList()
         val activity = instrumentation.startActivitySync(android.content.Intent(instrumentation.targetContext, MainActivity::class.java).apply {
@@ -1112,6 +1136,18 @@ class RenderViewTest {
                 SystemClock.sleep(20)
             }
             assertTrue("deep jump did not settle before fling", stableSince != 0L && SystemClock.uptimeMillis() - stableSince >= 300)
+            fun listWindow(): ListWindow {
+                val document = (scroll.getChildAt(0) as android.view.ViewGroup).getChildAt(0) as android.view.ViewGroup
+                val rows = (0 until document.childCount).map { document.getChildAt(it) }.filter { it.height > 0 }
+                fun index(row: View) = (row as android.view.ViewGroup).getChildAt(0).transitionName.removePrefix("list-row-").toInt()
+                fun position(y: Int): Double {
+                    val row = rows.firstOrNull { y in it.top..it.bottom }
+                        ?: throw AssertionError("No row covers $y; viewport=${scroll.height}; rows=" + rows.joinToString { "${it.top}..${it.bottom}" })
+                    return index(row) + (y - row.top).toDouble() / row.height
+                }
+                return ListWindow(position(scroll.scrollY), position(scroll.scrollY + scroll.height),
+                    rows.minOf { index(it) }, rows.maxOf { index(it) })
+            }
             for (velocity in listOf(20000, -20000, 20000, -20000, 20000, -20000)) {
                 var samples = 0; var blankSamples = 0; var longestBlank = 0L; var blankSince = 0L; var backwards = 0
                 var previous = emptyMap<String, Int>(); var stop = false
@@ -1143,26 +1179,22 @@ class RenderViewTest {
                         scroll.postOnAnimation(this)
                     }
                 }
-                var initialTravel = 0.0; var finalTravel = 0.0
-                fun travelPosition(): Double {
-                    val document = (scroll.getChildAt(0) as android.view.ViewGroup).getChildAt(0) as android.view.ViewGroup
-                    val row = (0 until document.childCount).map { document.getChildAt(it) }.firstOrNull { it.bottom > scroll.scrollY }
-                        ?: throw AssertionError("No row covers offset ${scroll.scrollY}; viewport=${scroll.height}; rows=" + (0 until document.childCount).joinToString { val child = document.getChildAt(it); "${child.top}..${child.bottom}" })
-                    val content = row as android.view.ViewGroup
-                    val index = content.getChildAt(0).transitionName.removePrefix("list-row-").toInt()
-                    return index + (scroll.scrollY - row.top).toDouble() / maxOf(1, row.height)
-                }
-                ui { initialTravel = travelPosition(); scroll.fling(velocity); scroll.postOnAnimation(sampler) }
+                lateinit var start: ListWindow
+                lateinit var end: ListWindow
+                ui { start = listWindow(); scroll.fling(velocity); scroll.postOnAnimation(sampler) }
                 SystemClock.sleep(2500)
-                ui { stop = true; scroll.removeCallbacks(sampler); finalTravel = travelPosition() }
-                val travelledRows = (finalTravel - initialTravel) * if (velocity > 0) 1 else -1
+                ui { stop = true; scroll.removeCallbacks(sampler); end = listWindow() }
+                val travelledRows = (end.top - start.top) * if (velocity > 0) 1 else -1
                 android.util.Log.i("AnseronUIListTest", "fling=$velocity frames=$samples blankFrames=$blankSamples longestBlankMs=$longestBlank reversePixels=$backwards travelledRows=$travelledRows")
                 assertTrue("fling diagnostics: $errors", errors.isEmpty())
                 assertTrue("fling $velocity must keep sampling frames: $samples", samples >= 60)
                 assertTrue("fling $velocity left a persistent blank: $longestBlank ms", longestBlank <= 150)
                 assertTrue("fling $velocity exposed $blankSamples / $samples blank frames", blankSamples <= samples / 10)
                 assertTrue("fling $velocity moved the visible anchor backwards by $backwards px", backwards <= 2)
-                assertTrue("fling $velocity must actually travel through the list: $travelledRows rows", travelledRows >= 10)
+                // Native motion is clipped at the mounted edge while Core catches up.
+                // Require a new screen of content and replenishment beyond that edge.
+                assertTrue("fling $velocity must clear the viewport and mount new rows: $travelledRows rows, $start -> $end",
+                    end.advancedFrom(start, velocity))
             }
         } finally { ui { view.destroy(); activity.finish() } }
     }
