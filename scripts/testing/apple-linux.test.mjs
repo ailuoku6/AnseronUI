@@ -17,6 +17,10 @@ test('Linux probes compile each production renderer and execute Swift and Canvas
 
 test('only experimental pushes substitute Linux probes for the native Apple suites', () => {
   const { jobs } = parse(readFileSync('.github/workflows/tests.yml', 'utf8'));
+  assert.deepEqual(jobs && jobs.runtime.strategy['fail-fast'], false);
+  const workflow = parse(readFileSync('.github/workflows/tests.yml', 'utf8'));
+  assert.deepEqual(workflow.on.push.branches, ['**']);
+  assert.deepEqual(workflow.on.push['tags-ignore'], ['v*']);
   const condition = "github.event_name == 'push' && github.ref == 'refs/heads/experiment/linux-apple-ci'";
   const matrix = jobs.runtime.strategy.matrix.suite;
   assert.ok(matrix.startsWith('${{ fromJSON(' + condition + ' && '));

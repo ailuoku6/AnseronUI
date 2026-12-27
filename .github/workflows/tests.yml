@@ -3,6 +3,8 @@ name: Tests
 on:
   push:
     # Release tags run these same tests through Publish, once per release.
+    branches:
+      - '**'
     tags-ignore:
       - 'v*'
   pull_request:

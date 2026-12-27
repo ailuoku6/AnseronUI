@@ -1,6 +1,6 @@
 # Linux Apple renderer experiment
 
-Pushes to `experiment/linux-apple-ci` run `ios-linux` and `macos-linux` in place of the iOS Simulator and macOS runtime suites. Pull requests, manually triggered Tests, and release tests retain the native suites. The manually triggered Platform benchmarks workflow keeps its existing Apple runner jobs.
+Branch pushes trigger the Tests workflow, with release tags still delegated to Publish. Pushes to `experiment/linux-apple-ci` run `ios-linux` and `macos-linux` in place of the iOS Simulator and macOS runtime suites. Pull requests, manually triggered Tests, and release tests retain the native suites. The manually triggered Platform benchmarks workflow keeps its existing Apple runner jobs.
 
 On Ubuntu 24.04, install Node.js 24, Swift 6, a C compiler, and `libcairo2-dev`, then run:
 
