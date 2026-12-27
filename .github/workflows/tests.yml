@@ -89,24 +89,14 @@ jobs:
 
   runtime:
     name: ${{ matrix.suite }} runtime
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ (matrix.suite == 'ios' || matrix.suite == 'macos') && 'macos-15' || endsWith(matrix.suite, '-linux') && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - suite: layout
-            os: ubuntu-latest
-          - suite: native
-            os: ubuntu-latest
-          - suite: wasm
-            os: ubuntu-latest
-          - suite: web
-            os: ubuntu-latest
-          - suite: ios
-            os: macos-15
-          - suite: macos
-            os: macos-15
+        # Restrict the reduced coverage to branch pushes. PRs, manual tests
+        # and releases always exercise the original UIKit and AppKit suites.
+        suite: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/experiment/linux-apple-ci' && '["layout","native","wasm","web","ios-linux","macos-linux"]' || '["layout","native","wasm","web","ios","macos"]') }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -114,10 +104,18 @@ jobs:
           node-version: '24'
           cache: npm
       - uses: mlugg/setup-zig@v2
-        if: matrix.suite != 'web'
+        if: matrix.suite != 'web' && !endsWith(matrix.suite, '-linux')
         with:
           version: '0.15.2'
       - run: npm ci --ignore-scripts
+        if: ${{ !endsWith(matrix.suite, '-linux') }}
+      - name: Prepare Swift and Cairo for renderer tests
+        if: endsWith(matrix.suite, '-linux')
+        run: |
+          echo 'Linux experiment using Swift Foundation and Cairo. Native UIKit, AppKit and XCUITest are untested here.' >> "$GITHUB_STEP_SUMMARY"
+          swiftc --version
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcairo2-dev
       - name: Install WebKit and system dependencies
         if: matrix.suite == 'web'
         run: npx --no-install playwright install --with-deps webkit
@@ -128,6 +126,9 @@ jobs:
           name: test-${{ matrix.suite }}
           path: |
             .verification/tests/${{ matrix.suite }}/
+            !.verification/tests/*-linux/modules/**
+            !.verification/tests/*-linux/protocol
+            !.verification/tests/*-linux/canvas
             .verification/browser/*/result.json
             .verification/browser/*/failure.json
             .verification/browser/*/failure.png
@@ -253,7 +254,7 @@ jobs:
   harmony:
     name: HarmonyOS device renderer
     needs: device-config
-    if: needs.device-config.outputs.harmony == 'true' && github.event_name != 'pull_request'
+    if: needs.device-config.outputs.harmony == 'true' && github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/experiment/linux-apple-ci')
     runs-on: [self-hosted, macOS, ARM64, anseronui-harmony]
     timeout-minutes: 90
     concurrency:
@@ -278,7 +279,7 @@ jobs:
           if-no-files-found: warn
 
   complete:
-    name: Full test gate
+    name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/experiment/linux-apple-ci' && 'Linux experiment gate' || 'Full test gate' }}
     if: always()
     needs: [unit, consumer, formal, runtime, android-build, device-config, android, harmony]
     runs-on: ubuntu-latest

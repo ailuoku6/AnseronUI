@@ -2,6 +2,16 @@ import { iosBenchmarkFlag } from '../ios-benchmark.mjs';
 
 const npm = (...names) => names.map(name => ['npm', 'run', name]);
 const node = (...args) => [process.execPath, ...args];
+function appleLinux(suite, source) {
+  const out = `.verification/tests/${suite}`;
+  const fixtures = 'scripts/testing/apple-linux';
+  return [
+    ['swiftc', '-swift-version', '5', '-module-cache-path', out + '/modules', source, fixtures + '/ProtocolTests.swift', '-o', out + '/protocol'],
+    [out + '/protocol'],
+    ['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I' + fixtures, '-Ipackages/core/native/include', fixtures + '/canvas.c', '-lcairo', '-lm', '-o', out + '/canvas'],
+    [out + '/canvas', out + '/canvas.png'],
+  ];
+}
 export const browserSuites = ['contracts','extensions', 'layout', 'styles', 'routing', 'accessibility', 'accessibility-demo', 'virtual-list', 'timers', 'text-measurement'];
 // Optional browser checks for deployments that explicitly opt into Wasm.
 export const wasmBrowserSuites = ['split', 'accessibility-wasm', 'virtual-list-wasm', 'text-measurement-wasm'];
@@ -18,6 +28,8 @@ export const suites = {
   wasm: [...npm('prepare:compiler', 'build:core:wasm', 'test:core:wasm', 'test:devtools:wasm'),
     node('scripts/build-core.mjs', 'wasm', 'internal/fixtures/fine-grained/config.json'), node('--import', 'tsx', 'scripts/test-fine-grained-aot.mjs', 'wasm')],
   web: [...npm('build:web'), ...browserSuites.map(name => node('scripts/test-web-extensions.mjs', name))],
+  'ios-linux': appleLinux('ios-linux', 'packages/render-ios/Sources/AnseronUIRenderIOS/Renderer.swift'),
+  'macos-linux': appleLinux('macos-linux', 'packages/render-macos/Sources/AnseronUIRenderMacOS/Protocol.swift'),
   ios: [...npm('prepare:compiler'), node('--test', 'scripts/anseronui.test.mjs'), node('scripts/test-native-icons.mjs', 'ios'), node('scripts/test-ios.mjs')],
   macos: [...npm('prepare:compiler', 'test:macos'), ['.verification/macos-tests/integration', '--renderer-regressions'], ['.verification/macos-tests/integration', '--drag-regression'], ['.verification/macos-tests/integration', '--devtools-regression'], ['.verification/macos-tests/integration', '--text-measurement']],
   'android-build': [...npm('prepare:compiler'), node('scripts/test-native-icons.mjs', 'android'), ...npm('build:android'), ['examples/native/android/gradlew', '-p', 'examples/native/android', ':app:assembleDebugAndroidTest', '--console=plain', '--no-daemon']],

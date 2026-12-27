@@ -1,6 +1,8 @@
 import Foundation
+#if canImport(UIKit)
 import UIKit
 import AVFoundation
+#endif
 
 public struct RenderFrame: Codable {
     public let x: Double
@@ -193,6 +195,7 @@ public enum RenderError: Error {
     case wrongThread, invalidRevision, invalidCommit, invalidCommand
 }
 
+#if canImport(UIKit)
 final class TSPrimitiveView: UIVisualEffectView {
     let nodeContent = UIView()
     private var fallbackBlurRadius: Double = 0
@@ -1228,6 +1231,8 @@ private func parseColor(_ value: String?) -> UIColor? {
     let alpha = hex.count == 8 ? CGFloat(packed & 255) / 255 : 1
     return UIColor(red: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255, blue: CGFloat(rgb & 255) / 255, alpha: alpha)
 }
+
+#endif
 
 /// Owns at most one complete, bounded transaction. Chunk JSON is kept verbatim
 /// until End so UTF-8 accounting is independent of Foundation number formatting.

@@ -1,6 +1,4 @@
 import Foundation
-import AppKit
-import AVFoundation
 
 public struct RenderFrame: Codable, Sendable {
     public let x: Double
