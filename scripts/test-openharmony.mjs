@@ -68,13 +68,17 @@ export async function waitForControl(snapshot, id, value, { wait = sleep, timeou
       last = 'received ' + JSON.stringify(nodes.get(id)) + ', IDs ' + [...nodes.keys()].slice(0, 15).join(', ');
     } catch (error) {
       // The system may still be registering the app window during the first dump.
-      last = String(error).slice(-700);
+      if (/unknown option|ENOENT/.test(String(error))) throw error;
+      last = String(error).slice(0, 700);
     }
     if (Date.now() >= deadline) break;
     await wait(1500);
   } while (Date.now() < deadline);
   assert.fail(id + ' expected ' + JSON.stringify(value) + ', ' + last);
 }
+
+export const layoutArgs = target => ['dump', 'layout', '--raw', '--device', target];
+export const screenshotArgs = (target, local) => ['screenshot', '--device', target, '-o', local];
 
 async function main() {
   process.chdir(fileURLToPath(new URL('../', import.meta.url)));
@@ -109,7 +113,7 @@ async function main() {
     };
     function snapshot(name) {
       // Oniro follows the path returned by uitest; -p is not portable across images.
-      const raw = execFileSync('oniro-app', ['--device', target, 'dump', 'layout', '--raw'],
+      const raw = execFileSync('oniro-app', layoutArgs(target),
         { encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024 });
       const { tree } = JSON.parse(raw);
       assert.ok(tree && typeof tree === 'object', 'Missing raw OpenHarmony UI tree');
@@ -120,7 +124,7 @@ async function main() {
     const click = (nodes, id) => shell('uitest', 'uiInput', 'click', ...controlCenter(nodes.get(id)));
     async function screenshot(name) {
       const local = join(output, name + '.jpeg');
-      await command('oniro-app', ['--device', target, 'screenshot', '-o', local], { timeout: 120_000 });
+      await command('oniro-app', screenshotArgs(target, local), { timeout: 120_000 });
       const bytes = readFileSync(local);
       assert.ok(bytes.length > 1000 && bytes.readUInt16BE(0) === 0xffd8, 'Invalid OpenHarmony screenshot');
     }

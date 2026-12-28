@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { oniroEmulator, verifyOniroArchive, emulatorArgs, withOpenHarmonyEmulator } from '../openharmony-emulator.mjs';
-import { prepareOpenHarmonyProject, layoutNodes, controlCenter, launchProbe, waitForControl } from '../test-openharmony.mjs';
+import { prepareOpenHarmonyProject, layoutNodes, controlCenter, launchProbe, waitForControl, screenshotArgs, layoutArgs } from '../test-openharmony.mjs';
 import { withoutShareKit } from '../harmony-app.mjs';
 import { harmonySdkApi } from '../harmony-sdk.mjs';
 import { suites } from './suites.mjs';
@@ -125,4 +125,11 @@ test('empty, stale and truncated UI dumps cannot satisfy renderer checks', async
   assert.equal(await waitForControl(() => responses.shift()(), id, 'Count: 1', { wait: async () => {} }), updated);
   assert.equal(responses.length, 0);
   await assert.rejects(waitForControl(() => JSON.parse('{'), id, 'Count: 1', { timeout: 0 }), /smoke-count.*SyntaxError/);
+});
+
+test('Oniro accepts device selection on the capture subcommand', async () => {
+  const target = '127.0.0.1:55555';
+  assert.deepEqual(layoutArgs(target), ['dump', 'layout', '--raw', '--device', target]);
+  assert.deepEqual(screenshotArgs(target, 'out.jpeg'), ['screenshot', '--device', target, '-o', 'out.jpeg']);
+  await assert.rejects(waitForControl(() => { throw Error('unknown option'); }, 'counter', '1'), /unknown option/);
 });

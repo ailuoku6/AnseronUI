@@ -62,6 +62,16 @@ jobs:
           npm ci
           npm run build
           npm install --global ./packages/cli
+      - name: Check capture command syntax before SDK installation
+        run: |
+          node --input-type=module <<'JS'
+          import { execFileSync } from 'node:child_process';
+          import { layoutArgs, screenshotArgs } from './scripts/test-openharmony.mjs';
+          const target = '127.0.0.1:55555';
+          for (const args of [layoutArgs(target), screenshotArgs(target, 'check.jpeg')]) {
+            execFileSync('oniro-app', [...args, '--help'], { stdio: 'inherit' });
+          }
+          JS
       - uses: actions/cache@v4
         with:
           path: .verification/cache/oniro-v7.0.7-arm64.zip
