@@ -246,6 +246,25 @@ jobs:
           emulator-options: -no-window -accel on -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: npm run test:ci -- android
+      - name: Identify failed Android instrumentation tests
+        if: failure()
+        shell: python
+        run: |
+          from pathlib import Path
+          import re
+          import xml.etree.ElementTree as ET
+
+          reports = Path("examples/native/android/app/build/outputs/androidTest-results/connected")
+          failures = []
+          for path in reports.rglob("TEST-*.xml"):
+              for case in ET.parse(path).iter("testcase"):
+                  if case.find("failure") is not None or case.find("error") is not None:
+                      name = case.get("classname", "") + "." + case.get("name", "")
+                      failures.append(re.sub(r"[^a-zA-Z0-9_.$]", "_", name)[:180])
+          if failures:
+              print("::error::Android instrumentation failed " + ", ".join(failures[:10]))
+          else:
+              print("::error::No failing Android testcase in XML. Check the emulator log and test-android-device artifact.")
       - uses: actions/upload-artifact@v6
         if: always()
         with:
