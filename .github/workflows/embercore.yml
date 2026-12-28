@@ -1,0 +1,109 @@
+name: Embercore macOS renderer experiment
+
+on:
+  push:
+    branches: [experiment/linux-apple-ci]
+    paths: ['.github/workflows/embercore.yml', '.github/scripts/embercore/**', '.github/scripts/idroid/**']
+  workflow_dispatch:
+    inputs:
+      accept_apple_license:
+        type: boolean
+        description: Confirm authorization to run the Apple OS software in this experiment
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: embercore-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  appkit:
+    if: github.event_name == 'push' || inputs.accept_apple_license
+    name: Embercore AppKit on Intel macOS
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - name: Fetch Intel AppKit fixture
+        uses: actions/checkout@v6
+        with:
+          ref: bdde900f653cef7bde8f4d6990be3391dace7572
+          path: .verification/idroid/fixtures
+          persist-credentials: false
+      - name: Verify production renderer sources and Intel Mach-O
+        run: |
+          bash .github/scripts/idroid/fixtures.sh extract macos
+          file .verification/idroid/macos/Probe.app/Contents/MacOS/Probe | grep 'Mach-O 64-bit executable x86_64'
+      - name: Fetch Embercore
+        uses: actions/checkout@v6
+        with:
+          repository: sn1wfy/embercore
+          ref: 8ce559e433d8dc41b5e41d16a4114aa0a0439ad6
+          path: .embercore
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: .embercore/tools/fwprep/go.mod
+          cache: false
+      - name: Install LLVM and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld llvm ninja-build
+      - name: Build Embercore ikernel and session tools
+        working-directory: .embercore
+        run: |
+          for tool in kernel session fwprep; do
+            if ! "scripts/build-$tool.sh" > build-output.txt 2>&1; then
+              cat build-output.txt
+              echo "::error::Embercore $tool build failed $(grep -m1 -Ei 'error:|fatal:|failed|not found' build-output.txt | head -c 320)"
+              exit 1
+            fi
+          done
+      - name: Run x86_64 guest smoke tests without Apple firmware
+        working-directory: .embercore
+        run: |
+          build/kernel/p0probe || { echo "::error::Embercore host probe failed"; exit 1; }
+          scripts/build-guest.sh
+          scripts/test-guest.sh hello abi
+      - name: Reserve space on the disposable GitHub runner
+        run: |
+          test "${{ runner.environment }}" = github-hosted
+          if (( $(df --output=avail -B1 . | tail -1) < 49000000000 )); then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/share/chromium
+          fi
+          free=$(df --output=avail -B1 . | tail -1)
+          echo "::notice::Available bytes for Embercore $free"
+          if (( free < 47000000000 )); then echo "::error::Need 47 GB for the macOS installer and desktop"; exit 1; fi
+      - name: Download Apple Intel desktop installer from the pinned setup assistant
+        working-directory: .embercore
+        run: |
+          mkdir -p work
+          url=https://swcdn.apple.com/content/downloads/02/21/142-54128-A_OWMUBNYT6S/xlorkwl2msc8dgn34ayr8dk2jm8xka68z3/InstallAssistant.pkg
+          curl --proto '=https' --fail --location --retry 3 --silent --show-error "$url" -o work/InstallAssistant.pkg
+          test "$(stat -c %s work/InstallAssistant.pkg)" = 18388869343
+      - name: Prepare Intel macOS 26.7.3 with the Embercore graphical session
+        working-directory: .embercore
+        run: |
+          build/host/fwprep intel -root work/root-intel -session build/guest-session/apfelkern-session work/InstallAssistant.pkg
+          rm work/InstallAssistant.pkg
+      - name: Stage the AppKit probe in the guest
+        run: python3 .github/scripts/embercore/stage.py
+      - name: Boot Embercore and verify AppKit bitmap and panel pixels
+        run: bash .github/scripts/embercore/capture.sh
+      - name: Upload only probe screenshots and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: embercore-macos
+          path: .verification/tests/embercore-macos/
+          if-no-files-found: ignore
+          retention-days: 5

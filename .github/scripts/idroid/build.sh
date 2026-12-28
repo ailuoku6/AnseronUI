@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../../.."
 case "${1-}" in
   ios) sdk=iphoneos; target=arm64-apple-ios15.0; module=AnseronUIRenderIOS ;;
   simulator) sdk=iphonesimulator; target=arm64-apple-ios15.0-simulator; module=AnseronUIRenderIOS ;;
-  macos) sdk=macosx; target=arm64-apple-macosx14.0; module=AnseronUIRenderMacOS ;;
+  macos) sdk=macosx; target=x86_64-apple-macosx14.0; module=AnseronUIRenderMacOS ;;
   *) echo 'Usage: build.sh ios|simulator|macos' >&2; exit 1 ;;
 esac
 platform=${1/simulator/ios}

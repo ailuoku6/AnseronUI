@@ -23,13 +23,9 @@ jobs:
   renderer:
     # The owner authorized the experiment branch. Manual runs require opt-in.
     if: github.event_name == 'push' || inputs.accept_apple_license
-    name: iDroid ${{ matrix.system }}
+    name: iDroid ios
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        system: [ios, macos]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -38,14 +34,14 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci --ignore-scripts
-      - name: Fetch the two renderer apps built on Apple Silicon
+      - name: Fetch ARM64 UIKit fixture
         uses: actions/checkout@v6
         with:
-          ref: 86b595d2c503e6b33ec1c9f02599c0ab89a39a7d
+          ref: bdde900f653cef7bde8f4d6990be3391dace7572
           path: .verification/idroid/fixtures
           persist-credentials: false
       - name: Check renderer source digest and extract the app
-        run: bash .github/scripts/idroid/fixtures.sh extract ${{ matrix.system }}
+        run: bash .github/scripts/idroid/fixtures.sh extract ios
       - name: Fetch pinned iDroid Action
         uses: actions/checkout@v6
         with:
@@ -55,30 +51,27 @@ jobs:
           persist-credentials: false
       - name: Report the failing boot stage as an Actions annotation
         run: cp .github/scripts/idroid/report-failure.py .idroid-action/sitecustomize.py
-      - name: Start the AppKit probe in the guest graphical session
-        if: matrix.system == 'macos'
-        run: python3 .github/scripts/idroid/mac-guest.py
       - name: Boot iDroid and capture the guest display
         id: guest
         uses: ./.idroid-action/actions/boot-and-test
         with:
           accept-apple-license: 'true'
-          system: ${{ matrix.system }}
-          app-path: .verification/idroid/${{ matrix.system }}/Probe.app
+          system: ios
+          app-path: .verification/idroid/ios/Probe.app
           bundle-id: org.anseronui.renderprobe
           inject-ui-probe: 'false'
           gpu-record: 'false'
           cache-ikernel: 'false'
-          output-dir: .verification/tests/idroid-${{ matrix.system }}
+          output-dir: .verification/tests/idroid-ios
           ui-script: |
-            wait ${{ matrix.system == 'ios' && 8 || 60 }}
+            wait 8
             shot boot.png
-            wait ${{ matrix.system == 'ios' && 16 || 90 }}
+            wait 16
             shot renderer.png
       - name: Check the app's native view bitmap before screen composition
         if: "!cancelled() && steps.guest.outcome != 'skipped'"
         run: |
-          out=.verification/tests/idroid-${{ matrix.system }}
+          out=.verification/tests/idroid-ios
           mkdir -p "$out"
           root=/tmp/idroid-work/root
           shopt -s nullglob
@@ -99,12 +92,12 @@ jobs:
         if: "!cancelled() && steps.guest.outcome != 'skipped'"
         env:
           GUEST_CRASH: ${{ steps.guest.outputs.crash-detected }}
-        run: node .github/scripts/idroid/verify.mjs .verification/tests/idroid-${{ matrix.system }}/renderer.png
+        run: node .github/scripts/idroid/verify.mjs .verification/tests/idroid-ios/renderer.png
       - name: Upload guest screenshots and diagnostics
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: idroid-${{ matrix.system }}
-          path: .verification/tests/idroid-${{ matrix.system }}/
+          name: idroid-ios
+          path: .verification/tests/idroid-ios/
           if-no-files-found: warn
           retention-days: 5

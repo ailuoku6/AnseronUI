@@ -30,17 +30,33 @@ test('iDroid rejects blank, swapped, unpatched and missing-text frames', () => {
   assert.throws(() => verify(display(3, { text:false })), /text pixels/);
 });
 
-test('iDroid boots each guest and requires its final screenshot before success', () => {
+test('iDroid boots iOS and requires its final screenshot before success', () => {
   const workflow = parse(readFileSync('.github/workflows/idroid.yml', 'utf8'));
   assert.deepEqual(workflow.on.push.branches, ['experiment/linux-apple-ci']);
   assert.equal(workflow.on.pull_request, undefined);
   const job = workflow.jobs.renderer;
   assert.equal(job['runs-on'], 'ubuntu-24.04-arm');
-  assert.deepEqual(job.strategy.matrix.system, ['ios', 'macos']);
   const boot = job.steps.findIndex(s => s.uses?.endsWith('/actions/boot-and-test'));
   assert.ok(boot > 0);
+  assert.equal(job.steps[boot].with.system, 'ios');
   assert.match(job.steps[boot].with['ui-script'], /shot renderer\.png/);
   assert.match(job.steps[boot + 1].run, /verify\.mjs .*view\.png/);
   assert.match(job.steps[boot + 2].run, /verify\.mjs .*renderer\.png/);
   assert.ok(!job.steps.some(s => s['continue-on-error']));
+});
+
+test('Embercore runs the Intel guest and checks both AppKit and panel pixels', () => {
+  const workflow = parse(readFileSync('.github/workflows/embercore.yml', 'utf8'));
+  assert.deepEqual(workflow.on.push.branches, ['experiment/linux-apple-ci']);
+  assert.equal(workflow.on.pull_request, undefined);
+  const job = workflow.jobs.appkit;
+  assert.equal(job['runs-on'], 'ubuntu-24.04');
+  const source = job.steps.find(s => s.with?.repository === 'sn1wfy/embercore');
+  assert.match(source.with.ref, /^[a-f0-9]{40}$/);
+  assert.ok(job.steps.some(s => s.run?.includes('capture.sh')));
+  assert.ok(!job.steps.some(s => s['continue-on-error']));
+  const capture = readFileSync('.github/scripts/embercore/capture.sh', 'utf8');
+  assert.match(capture, /scripts\/boot\.sh --panel/);
+  assert.match(capture, /scripts\/dev\/grab\.py "\$out\/renderer.png"/);
+  for (const file of ['view', 'renderer']) assert.ok(capture.includes('node "$verify" "$out/' + file + '.png"'));
 });
