@@ -7,7 +7,11 @@ import { buildHarmony, harmonyTools, readHarmonyJSON5 } from './harmony-app.mjs'
 import { command } from './testing/process.mjs';
 import { withOpenHarmonyEmulator } from './openharmony-emulator.mjs';
 
-export function prepareOpenHarmonyProject(project) {
+export function prepareOpenHarmonyProject(project, bundleName = 'org.anseronui.openharmony') {
+  const appFile = join(project, 'AppScope/app.json5');
+  const appMetadata = readHarmonyJSON5(appFile);
+  appMetadata.app.bundleName = bundleName;
+  writeFileSync(appFile, JSON.stringify(appMetadata, null, 2) + '\n');
   const edit = (file, update) => {
     const path = join(project, file), value = readHarmonyJSON5(path);
     update(value); writeFileSync(path, JSON.stringify(value, null, 2) + '\n');
@@ -49,10 +53,11 @@ async function main() {
   const app = join(output, 'app'), project = join(app, 'platforms/harmony');
   mkdirSync(app, { recursive: true });
   cpSync('scripts/templates/app/platforms/harmony', project, { recursive: true });
-  prepareOpenHarmonyProject(project);
+  const bundleName = 'org.anseronui.openharmony';
+  prepareOpenHarmonyProject(project, bundleName);
   const configFile = 'examples/harmony-smoke/anseronui.config.json';
   const config = JSON.parse(readFileSync(configFile, 'utf8'));
-  config.app = { applicationId: 'org.anseronui.openharmony', name: 'AnseronUI OpenHarmony CI' };
+  config.app = { applicationId: bundleName, name: 'AnseronUI OpenHarmony CI' };
   config.harmony.showPageTabs = false;
   // Compile the same TSX, Core runtime and C++/ArkTS renderer as the device suite.
   await command(process.execPath, ['scripts/build-core.mjs', 'harmony', configFile]);

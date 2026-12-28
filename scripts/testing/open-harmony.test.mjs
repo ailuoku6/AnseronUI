@@ -46,7 +46,8 @@ test('the isolated test project uses OpenHarmony and packages ARM64 only', () =>
   const original = readFileSync('scripts/templates/app/platforms/harmony/build-profile.json5', 'utf8');
   try {
     cpSync('scripts/templates/app/platforms/harmony', directory, {recursive:true});
-    prepareOpenHarmonyProject(directory);
+    prepareOpenHarmonyProject(directory, 'org.anseronui.ci');
+    assert.equal(JSON.parse(readFileSync(join(directory, 'AppScope/app.json5'), 'utf8')).app.bundleName, 'org.anseronui.ci');
     const profile = JSON.parse(readFileSync(join(directory, 'build-profile.json5'), 'utf8')).app.products[0];
     assert.equal(profile.runtimeOS, 'OpenHarmony');
     assert.equal(profile.compileSdkVersion, 23);
