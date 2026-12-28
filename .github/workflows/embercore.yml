@@ -57,14 +57,19 @@ jobs:
       - name: Install LLVM and Ninja
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang lld llvm ninja-build
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 llvm-18 ninja-build
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
       - name: Build Embercore ikernel and session tools
         working-directory: .embercore
         run: |
+          # LLD selects its Mach-O driver from argv[0]. Ubuntu may only install versioned aliases.
+          ln -s /usr/lib/llvm-18/bin/lld "$RUNNER_TEMP/ld64.lld"
+          export LD64="$RUNNER_TEMP/ld64.lld"
+          "$LD64" --version
           for tool in kernel session fwprep; do
             if ! "scripts/build-$tool.sh" > build-output.txt 2>&1; then
               cat build-output.txt
-              echo "::error::Embercore $tool build failed $(grep -m1 -Ei 'error:|fatal:|failed|not found' build-output.txt | head -c 320)"
+              echo "::error::Embercore $tool build failed $(tail -5 build-output.txt | tr '\n' ' ' | head -c 480)"
               exit 1
             fi
           done
