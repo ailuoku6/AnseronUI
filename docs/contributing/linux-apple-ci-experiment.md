@@ -1,6 +1,8 @@
-# Linux Apple renderer experiment
+# Apple renderer CI on Linux
 
-Branch pushes trigger the Tests workflow, with release tags still delegated to Publish. Pushes to `experiment/linux-apple-ci` run `ios-linux` and `macos-linux` in place of the iOS Simulator and macOS runtime suites. Pull requests, manually triggered Tests, and release tests retain the native suites. The manually triggered Platform benchmarks workflow keeps its existing Apple runner jobs.
+[Tests](../../.github/workflows/tests.yml) runs on branch pushes, pull requests, non-release tags and manual dispatch. Publish calls the same workflow for releases. The required gate includes two Swift and Cairo suites and two native guest jobs. Failure, cancellation or absence of either guest blocks the gate. [Platform benchmarks](../../.github/workflows/platform-benchmarks.yml) calls the same guest workflows with longer artifact retention.
+
+## Protocol and Canvas checks
 
 On Ubuntu 24.04, install Node.js 24, Swift 6, a C compiler, and `libcairo2-dev`, then run:
 
@@ -21,7 +23,9 @@ All shared unit, formal, consumer, WebKit, Native, Wasm, layout, and Android job
 
 ## Apple guest rendering on Ubuntu
 
-The two workflows run independently of the Tests gate. Changes to each workflow or its support scripts on `experiment/linux-apple-ci` start that experiment. Changes under `.github/scripts/idroid/` trigger both because the apps share their build and verification scripts. Manual dispatch requires confirming Apple OS authorization and becomes available once the workflow exists on the default branch. No pull request or publish job invokes these experiments.
+[Apple build](../../.github/workflows/apple-build.yml) runs once per target on Ubuntu x64. It uses a pinned [apple-cross-action](https://github.com/ShintoKosei/apple-cross-action/tree/28b9257b7a1e3605aae98864d1dd5141203909a5) to download Command Line Tools from Apple and install matching Swift tools. The iOS probe targets iOS 17 with the action's synthesized SDK from iOSSupport. This setting only affects the Linux test app. The build compiles the checked-out Swift renderer and test host, ad-hoc signs the app with rcodesign, and transfers only a tar archive of Probe.app within the run. No Xcode build runner or prebuilt fixture branch is required.
+
+The repository owner confirmed authorization for Apple SDK and system software use on these runners. The workflows enable the corresponding license inputs. Anyone reusing these workflows must verify their own authorization before enabling them. Do not upload SDKs, Apple system images, provisioning profiles or signing keys.
 
 | Workflow | Runner | Guest and probe |
 | --- | --- | --- |
@@ -30,12 +34,8 @@ The two workflows run independently of the Tests gate. Changes to each workflow 
 
 Embercore builds its kernel, desktop session and installer tools first. After the host and Mach-O smoke tests, the disposable runner checks for space to hold the Apple installer and extracted desktop. The guest image stays on that runner. The capture script polls the panel for up to four minutes and stops the guest on exit. This experiment does not test Vulkan, Metal or GPU performance.
 
-[Probe.swift](../../.github/scripts/idroid/Probe.swift) sends two JSON commits directly to the production Swift renderer. The first positions two colored views and an empty text node. The next changes the text and background. The final screen must contain a red left block, blue right block and white text pixels on green. The checker allows color differences across profiles and measures display scale. It checks the presence of glyphs without recognizing the string. A guest boot or desktop screenshot alone cannot pass. Each job independently checks the application view bitmap (UIKit layer rendering or AppKit display caching) and the final panel screenshot. Both must pass. Inspect `view.png`, `boot.png`, `renderer.png`, the measurement JSON and available guest diagnostics in the `idroid-ios` and `embercore-macos` artifacts. Early setup errors may only appear in the job log.
+[Probe.swift](../../.github/scripts/idroid/Probe.swift) sends JSON commits directly to the production Swift renderer. The first positions two colored views and an empty text node. Subsequent patches turn the background green and alternate the text. The final screen must contain a red left block, blue right block and white text pixels on green. The checker allows color differences across profiles and measures display scale. It checks the presence of glyphs without recognizing the string. A guest boot or desktop screenshot alone cannot pass. Each job independently checks the application view bitmap (UIKit layer rendering or AppKit display caching) and the final panel screenshot. Both must pass. Inspect `view.png`, `boot.png`, `renderer.png`, the measurement JSON and available guest diagnostics in the `idroid-ios` and `embercore-macos` artifacts. Early setup errors may only appear in the job log.
 
-The test covers this scene only. The app is prebuilt on a Mac and does not contain the AOT Core, exercise XCUITest, or measure performance. Production iOS and macOS suites remain separate. To rebuild fixtures on Apple Silicon with Xcode, use a clean checkout and run:
+Both jobs record the time to decode each prepared JSON patch, apply it and request synchronous layout. After eight warm-up updates, the checker requires 64 finite positive samples. It saves the raw milliseconds and nearest-rank p50 and p95 in `benchmark.json`. The manual benchmark artifacts are named `benchmark-ios` and `benchmark-macos`. The samples exclude image capture and display presentation.
 
-```sh
-bash .github/scripts/idroid/fixtures.sh prepare
-```
-
-Publish only `ios.tgz`, `macos.tgz` and `sources.sha256` from `.verification/idroid/fixtures/` to a separate fixture ref (currently `experiment/idroid-render-probes`). Check the archives before publishing and update the pinned fixture commit in both workflows. Each guest verifies the checkout against the source digest before extracting the corresponding app. A change to the renderer requires new fixtures before it can be evaluated in either guest. Never commit firmware, SDKs, credentials or private signing material.
+This scene covers production renderer updates, layout and native text pixels. AOT host integration, XCUITest, drag, DevTools and full text measurement regressions remain in the local Xcode suites. Run `npm run test:ci -- ios`, `npm run test:ci -- macos` and, for the original virtual-list sampling, `npm run test:ci -- ios --benchmark-virtual-list` on a supported Mac. Guest microbenchmarks cannot be compared with virtual-list FPS or RSS.

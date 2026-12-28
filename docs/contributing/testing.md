@@ -15,11 +15,12 @@
 | `npm run test:ci -- native` | 当前 Native Core、五类示例协议、错误堆栈、细粒度更新预算 | C/C++ 工具链 |
 | `npm run test:ci -- wasm` | 当前 Wasm Core、五类示例协议、DevTools、细粒度更新预算 | Zig |
 | `npm run test:ci -- web` | JS Web 生产构建、10 个 Playwright WebKit 套件 | Linux / macOS、Playwright WebKit 及系统依赖 |
+| `npm run test:ci -- ios-linux` / `macos-linux` | 生产 Swift 协议测试和 Canvas 像素断言 | Ubuntu 24.04、Swift、C 编译器、libcairo2-dev |
 | `npm run test:ci -- ios` | macOS 专属 CLI 路径、原生图标编译、当前 AOT 构建、UIKit transport 测试、XCUITest | Apple Silicon Mac、Xcode、已安装 iPhone simulator runtime |
 | `npm run test:ci -- macos` | 当前 AOT/AppKit 集成、Renderer 回归、DevTools 截图 | Apple Silicon macOS 15+、Xcode、图形会话 |
 | `npm run test:ci -- android-build` | 原生图标资源编译、当前 arm64 APK、instrumentation APK | JDK 17、SDK 35、NDK、Zig |
 | `npm run test:ci -- android` | 当前 AOT 构建、全部 instrumentation 用例 | 上述工具与已连接 arm64-v8a / x86_64 设备或模拟器；x86_64 需要 LLVM 22+ |
-| `npm run test:ci -- harmony` | smoke 和主示例的构建、安装、UI 验收 | Apple Silicon Mac、DevEco API 21 SDK、LLVM、已连接模拟器/已签名设备 |
+| `npm run test:ci -- harmony` | smoke 和主示例的构建、安装、UI 验收 | 已配置 DevEco 工具的主机、API 21 SDK、LLVM、已连接模拟器/已签名设备 |
 
 Web 测试首次运行前执行 `npx playwright install --with-deps webkit`，安装锁定版本的浏览器和 Linux 系统库。测试使用无头 WebKit 和本地 HTTP 资源服务，无需 Xcode 或桌面会话。
 
@@ -29,7 +30,7 @@ iOS 自动选择可用 iPhone。用 `IOS_SIMULATOR_UDID` 指定设备。Android 
 
 iOS、Android、macOS 自动提供端口 5174 的 HTTP fixture。端口被占用时立即失败。Android 自动设置和释放 `adb reverse`。每条命令有超时；失败返回非零退出码。`.verification/tests/<suite>/` 保存逐步日志与 `results.json`，未执行步骤记录为 `not-run`。
 
-iOS 默认 suite 不编译 benchmark。使用 `npm run test:ci -- ios --benchmark-virtual-list` 显式编译并运行虚拟列表 FPS/帧时间/RSS 采样；相同参数会传给 app 构建与 XCTest 编译。两种模式均检查 app 的 Mach-O 符号，防止复用 DerivedData 时误包含或遗漏采集器。手动 Platform benchmarks 工作流开启此参数，常规 Tests 工作流保持默认模式。
+iOS 默认 suite 不编译 benchmark。使用 `npm run test:ci -- ios --benchmark-virtual-list` 显式编译并运行虚拟列表 FPS/帧时间/RSS 采样；相同参数会传给 app 构建与 XCTest 编译。两种模式均检查 app 的 Mach-O 符号，防止复用 DerivedData 时误包含或遗漏采集器。该参数仅用于本机 Xcode 性能套件。
 
 Harmony 虚拟列表专项使用真实 ArkUI 布局坐标检查反向滚动、惯性补偿、可见区域空白、头插和展开/收起。设备 suite 自动启用诊断并执行专项。单独运行：
 
@@ -43,17 +44,21 @@ npm run test:harmony:virtual-list -- <hdc-target>
 
 ## GitHub runner
 
-跨端性能结果通过手动触发的 [Platform benchmarks 工作流](../../.github/workflows/platform-benchmarks.yml)生成。它复用 `ios`、`macos`、`android` runtime suite，执行于 macOS 15 上的 iOS/macOS 环境和 API 35 Android x86_64 emulator；每个平台上传独立 artifact，另有包含 job 状态的 `benchmark-index`。性能报告的指标边界和 simulator/emulator 限制见[渲染链路性能验证](../diagnostics/performance.md#三端-github-actions-结果包)。此工作流补充普通测试工作流，不替代 `npm test` 或 `npm run test:ci -- <suite>`。
+Tests、发布前验证和[手动性能测试](../../.github/workflows/platform-benchmarks.yml)均在 Linux 上调度。共享测试、布局、Native Core、Wasm、WebKit 和 Android 使用 GitHub 托管的 Ubuntu。Android 每次使用 KVM 启动 API 35 x86_64 模拟器。
 
-共享测试、布局、Native Core、Wasm 和 WebKit 使用 `ubuntu-latest`。仅 iOS/UIKit 和 macOS/AppKit 使用 `macos-15`（Apple Silicon），分别依赖 Xcode 模拟器和 AppKit。全部套件在每次 push、PR 和手动运行时触发。Android 使用 `ubuntu-latest`、KVM 和 API 35 Google APIs 模拟器，每次 push、PR 和手动运行都会执行，无需仓库开关或自托管 runner。HarmonyOS 的设备执行需要自托管 runner：
+Apple 必跑项包含 `ios-linux`、`macos-linux` 和[两项原生渲染检查](linux-apple-ci-experiment.md)。Ubuntu x64 从本次提交交叉编译应用。iDroid 在 Ubuntu ARM64 运行 UIKit，Embercore 在 Ubuntu x64 运行 Intel AppKit。两端均要求应用内位图、系统截图和更新耗时样本通过验证。手动性能测试统计 PatchProps 与同步布局的耗时，详见[指标边界](../diagnostics/performance.md#三端-github-actions-结果包)。
+
+本地 `ios` 和 `macos` 套件仍覆盖完整 AOT 集成、XCUITest、拖拽、文本测量和 DevTools 等额外场景。下方功能覆盖表包含这些本机套件，CI 的原生截图检查只验证指定场景。
+
+HarmonyOS 的设备执行需要自托管 runner：
 
 | 平台 | Runner 标签 | 工具与设备 | 仓库 Actions 变量 |
 | --- | --- | --- | --- |
-| HarmonyOS | `self-hosted`, `macOS`, `ARM64`, `anseronui-harmony` | Node 24、Python、Xcode、Zig、DevEco Studio、API 21 SDK、LLVM、已启动的 API 21 模拟器 | `ANSERONUI_HARMONY_CI=true` |
+| HarmonyOS | `self-hosted`, `Linux`, `X64`, `anseronui-harmony` | Node 24、Python、Zig、DevEco 工具、API 21 SDK、LLVM、JDK、已连接设备 | `ANSERONUI_HARMONY_LINUX_CI=true` |
 
 按[设备 runner 接入](device-runners.md)安装工具、启动模拟器、注册 runner、设置进程环境并验证首轮运行，再开启表中的变量。
 
-HarmonyOS runner 进程需能读取工具环境。默认使用 `/Applications/DevEco-Studio.app/Contents`，自定义安装设置 `DEVECO_STUDIO_HOME`、`DEVECO_SDK_HOME`、`HARMONY_NATIVE_SDK`、`HARMONY_LLVM_CLANG`。设备序列号通过 runner 的 `HARMONY_DEVICE` 环境变量设置。
+HarmonyOS runner 进程需能读取工具环境。Linux 上需设置 `JAVA_HOME`、`HARMONY_HDC`、`DEVECO_STUDIO_HOME`、`DEVECO_SDK_HOME`、`HARMONY_NATIVE_SDK`、`HARMONY_LLVM_CLANG`。设备序列号通过 runner 的 `HARMONY_DEVICE` 环境变量设置。
 
 HarmonyOS 设备任务在启用后于 push 和手动运行时执行，并串行使用设备。未启用或处于 PR 时，该任务可跳过，summary 会记录跳过状态。`Full test gate` 要求全部必跑任务成功；任一任务失败或取消均会失败，包括已启用的 HarmonyOS 测试。允许跳过不代表该平台已完成设备验证。
 
@@ -89,7 +94,7 @@ Harmony 验收报告中的 `blocked` 会使全量设备套件失败，避免把�
 
 ## 失败报告
 
-Actions 上传 `test-*` artifacts。iOS 包含 `.xcresult`；Web 失败时包含截图、浏览器日志和 Playwright trace；Android 包含 KVM 诊断日志与 HTML/XML instrumentation 结果；Harmony 包含布局 JSON、截图和验收结果。Android 在构建前验证 KVM，设备缺失、权限错误、虚拟机创建失败和模拟器加速检查结果写入 `.verification/android-kvm.log`。每个 suite 的步骤状态也写入 Actions summary。下载失败任务的 artifact，从首个 `failed` 步骤开始排查。
+Actions 上传 `test-*` artifacts。另有 `idroid-ios` 和 `embercore-macos`，包含截图、像素检查结果和 `benchmark.json`。Web 失败时包含截图、浏览器日志和 Playwright trace；Android 包含 KVM 诊断日志与 HTML/XML instrumentation 结果；Harmony 包含布局 JSON、截图和验收结果。Android 在构建前验证 KVM，设备缺失、权限错误、虚拟机创建失败和模拟器加速检查结果写入 `.verification/android-kvm.log`。每个 suite 的步骤状态也写入 Actions summary。下载失败任务的 artifact，从首个 `failed` 步骤开始排查。
 
 ## 组件契约与协议证明
 

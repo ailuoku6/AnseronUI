@@ -26,7 +26,8 @@ jobs:
           install-swift: 'true'
           enable-ios: ${{ inputs.platform == 'ios' && 'true' || 'false' }}
           deployment-target: '14.0'
-          ios-deployment-target: '15.0'
+          # CLT lacks the Swift 5.6 back-deployment archive required by iOS 15.
+          ios-deployment-target: '17.0'
       - name: Compile and sign the current renderer
         env:
           PLATFORM: ${{ inputs.platform }}

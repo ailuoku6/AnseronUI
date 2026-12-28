@@ -4,22 +4,17 @@ Android 设备测试由 GitHub 托管 Ubuntu runner 自动创建 API 35 x86_64 �
 
 ## 准备公共工具
 
-1. 安装完整 Xcode。首次启动并接受许可。执行 `xcode-select -p`，确认路径指向 Xcode。
-2. 安装 Node.js 24+、Python 3 和 Zig 0.15.2。HarmonyOS 还需要 Homebrew LLVM。
-3. 在已登录的桌面用户下运行测试。启动设备模拟器。关闭主机自动睡眠。
-4. 检查工具：
+使用 Linux x64 主机，安装 Node.js 24+、Python 3、Zig 0.15.2、LLVM 和兼容 DevEco 工具的 JDK。确保 runner 用户能访问 npm 和 pnpm registry。运行以下命令检查环境。
 
 ```sh
-uname -m
+uname -sm
 node --version
 python3 --version
 zig version
-xcrun clang --version
+java -version
 ```
 
-`uname -m` 必须输出 `arm64`。测试会安装编译器依赖，因此首次执行需要 npm/pnpm registry 网络访问。pnpm 已列为项目依赖，无需全局安装。
-
-## 本地 Android 测试（可选）
+## 在 Apple Silicon Mac 上本地测试 Android（可选）
 
 安装 JDK 17、Android Studio 和 SDK Command-line Tools。Android Studio 的 SDK Manager 中安装 Platform 35、Build Tools 35.0.0、NDK 27.2.12479018、Platform Tools 与 Emulator。默认 SDK 位置示例：
 
@@ -45,16 +40,16 @@ ABI 必须包含 `arm64-v8a` 或 `x86_64`；启动状态应为 `1`。Intel/AMD �
 
 ## HarmonyOS
 
-1. 安装 DevEco Studio 与 HarmonyOS 6.0.1（API 21）SDK。
-2. 用 DevEco Device Manager 创建并启动 API 21 的 arm64 模拟器。
-3. 安装 Homebrew LLVM，确认 `/opt/homebrew/opt/llvm/bin/clang` 可用。
-4. 检查 SDK 与目标。默认安装位置示例：
+Linux 设备任务需要 DevEco 命令行工具、HarmonyOS 6.0.1（API 21）SDK、可执行的 hdc 和已连接的 ARM64 测试设备。下面以工具根目录 `/opt/deveco` 为例，按实际安装设置路径与 JAVA_HOME。启用前必须在该主机上验证整个套件。
 
 ```sh
-export DEVECO_STUDIO_HOME='/Applications/DevEco-Studio.app/Contents'
+export DEVECO_STUDIO_HOME=/opt/deveco
+export JAVA_HOME=/opt/deveco/jbr
+test -x "$DEVECO_STUDIO_HOME/tools/hvigor/bin/hvigorw"
+test -x "$DEVECO_STUDIO_HOME/tools/node/bin/node"
 export DEVECO_SDK_HOME="$DEVECO_STUDIO_HOME/sdk"
 export HARMONY_NATIVE_SDK="$DEVECO_SDK_HOME/default/openharmony/native"
-export HARMONY_LLVM_CLANG='/opt/homebrew/opt/llvm/bin/clang'
+export HARMONY_LLVM_CLANG="/usr/bin/clang-22"
 export HARMONY_HDC="$DEVECO_SDK_HOME/default/openharmony/toolchains/hdc"
 "$HARMONY_LLVM_CLANG" --version
 "$HARMONY_HDC" list targets
@@ -68,14 +63,14 @@ HarmonyOS 构建使用 DevEco 自带 Java。若与 Android 共用一台主机，
 
 ## 注册与启动 runner
 
-1. 打开仓库 Settings → Actions → Runners → New self-hosted runner，选择 macOS / ARM64。
+1. 打开仓库 Settings → Actions → Runners → New self-hosted runner，选择 Linux / x64。
 2. 在源码 checkout 以外的目录执行 GitHub 页面给出的下载、解压与 `config.sh` 命令。页面生成的注册 token 仅用于注册，不写入仓库。
-3. 注册时添加 `anseronui-harmony` 标签。保留默认的 `self-hosted`、`macOS`、`ARM64` 标签。
-4. 在启动 runner 的终端中设置上述平台环境变量。运行 `./run.sh`。保持终端与桌面登录会话开启，确认页面显示 **Idle**。
+3. 注册时添加 `anseronui-harmony` 标签。保留默认的 `self-hosted`、`Linux`、`X64` 标签。
+4. 在启动 runner 的终端中设置上述平台环境变量。运行 `./run.sh`。保持终端开启和设备在线，确认页面显示 **Idle**。
 
-需要后台常驻时，使用 runner 自带的 `svc.sh` 为当前登录用户安装服务。安装前在同一终端执行 `./env.sh`，保存 PATH。平台变量写入 runner 目录的 `.env`，使用真实绝对路径，不写 `$HOME` 等 shell 表达式。修改 `.env` 后重启服务。模拟器仍需已启动，图形会话仍需保持登录。
+需要后台常驻时，使用 runner 自带的 `svc.sh` 为当前登录用户安装服务。安装前在同一终端执行 `./env.sh`，保存 PATH。平台变量写入 runner 目录的 `.env`，使用真实绝对路径，不写 `$HOME` 等 shell 表达式。修改 `.env` 后重启服务。保持设备可访问。
 
-同一主机只启动一个 HarmonyOS runner 进程，避免争用设备和图形会话。
+同一主机只启动一个 HarmonyOS runner 进程，避免争用设备。
 
 ## 验证并启用
 
@@ -90,7 +85,7 @@ npm run test:ci -- harmony
 
 | 变量 | 值 | 启用条件 |
 | --- | --- | --- |
-| `ANSERONUI_HARMONY_CI` | `true` | HarmonyOS runner 在线且本地 suite 通过 |
+| `ANSERONUI_HARMONY_LINUX_CI` | `true` | HarmonyOS runner 在线且本地 suite 通过 |
 
 在 Actions → Tests → Run workflow 手动运行一次。检查 Android 和 HarmonyOS 设备 job、上传的 artifacts 与 `Full test gate`。随后每次 push 自动执行同一工作流。将 `Full test gate` 加入分支保护的 required checks。
 
@@ -100,7 +95,7 @@ HarmonyOS 变量未启用时，该设备 job 可跳过，不阻止测试 gate �
 
 | 现象 | 检查 |
 | --- | --- |
-| job 一直 queued | runner 在线状态、五个标签、仓库/runner group 的访问权限 |
+| job 一直 queued | runner 在线状态、四个标签、仓库/runner group 的访问权限 |
 | JDK 错误 | runner 进程内的 `JAVA_HOME` 与 `java -version`；Android 必须可找到 JDK 17 |
 | 找不到设备 | `ANDROID_SERIAL` / `HARMONY_DEVICE`、USB 授权、模拟器是否启动 |
 | 找不到工具 | runner 保存的 PATH 与 `.env`；修改后重启 runner |
