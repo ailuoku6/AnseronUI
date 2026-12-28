@@ -2,6 +2,16 @@
 from pathlib import Path
 import plistlib
 import shutil
+import struct
+import sys
+
+
+def check_app(app):
+    # Little-endian MH_MAGIC_64, CPU_TYPE_X86_64 and MH_EXECUTE.
+    with (app / "Contents/MacOS/Probe").open("rb") as binary:
+        magic, cpu, _, kind = struct.unpack("<IIII", binary.read(16))
+    if (magic, cpu, kind) != (0xfeedfacf, 0x01000007, 2):
+        raise ValueError(f"Expected an Intel Mach-O executable, got {magic:#x} {cpu:#x} {kind}")
 
 
 def stage(root, app):
@@ -34,4 +44,7 @@ def stage(root, app):
 
 
 if __name__ == "__main__":
-    stage(Path(".embercore/work/root-intel"), Path(".verification/idroid/macos/Probe.app"))
+    app = Path(".verification/idroid/macos/Probe.app")
+    check_app(app)
+    if sys.argv[1:] != ["--check"]:
+        stage(Path(".embercore/work/root-intel"), app)

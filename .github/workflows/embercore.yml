@@ -42,7 +42,7 @@ jobs:
       - name: Verify production renderer sources and Intel Mach-O
         run: |
           bash .github/scripts/idroid/fixtures.sh extract macos
-          file .verification/idroid/macos/Probe.app/Contents/MacOS/Probe | grep 'Mach-O 64-bit executable x86_64'
+          python3 .github/scripts/embercore/stage.py --check
       - name: Fetch Embercore
         uses: actions/checkout@v6
         with:
@@ -71,9 +71,11 @@ jobs:
       - name: Run x86_64 guest smoke tests without Apple firmware
         working-directory: .embercore
         run: |
-          build/kernel/p0probe || { echo "::error::Embercore host probe failed"; exit 1; }
+          build/kernel/p0probe >host.log 2>&1 || { echo "::error::Host checks $(grep -i fail host.log | head -3 | xargs)"; exit 1; }
+          cat host.log
           scripts/build-guest.sh
-          scripts/test-guest.sh hello abi
+          scripts/test-guest.sh hello abi >smoke.log 2>&1 || { echo "::error::$(grep FAIL smoke.log | xargs)"; exit 1; }
+          cat smoke.log
       - name: Reserve space on the disposable GitHub runner
         run: |
           test "${{ runner.environment }}" = github-hosted
@@ -93,7 +95,10 @@ jobs:
       - name: Prepare Intel macOS 26.7.3 with the Embercore graphical session
         working-directory: .embercore
         run: |
-          build/host/fwprep intel -root work/root-intel -session build/guest-session/apfelkern-session work/InstallAssistant.pkg
+          build/host/fwprep intel -root work/root-intel -session build/guest-session/apfelkern-session work/InstallAssistant.pkg >install.log 2>&1 || {
+            echo "::error::Intel desktop setup failed $(tail -2 install.log | xargs -0 | tr '\n' ' ' | head -c 300)"
+            exit 1
+          }
           rm work/InstallAssistant.pkg
       - name: Stage the AppKit probe in the guest
         run: python3 .github/scripts/embercore/stage.py
