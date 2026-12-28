@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run from the checkout. Only the two measured images and diagnostics leave CI.
+# Run from the checkout. Only test images, timing samples and diagnostics leave CI.
 set -euo pipefail
 out="$PWD/.verification/tests/embercore-macos"
 verify="$PWD/.github/scripts/idroid/verify.mjs"
@@ -17,6 +17,9 @@ while ((SECONDS < deadline)); do
     echo "::notice::Embercore panel is responding"
   fi
   if [[ -s "$bitmap" && "$(realpath "$bitmap")" == "$root/"* ]]; then
+    samples="${bitmap%.png}.json"
+    [[ -f "$samples" && "$(realpath "$samples")" == "$root/"* ]]
+    node "$(dirname "$verify")/benchmark.mjs" "$samples" "$out/benchmark.json"
     cp "$bitmap" "$out/view.png"
     node "$verify" "$out/view.png"
     if timeout 12 python3 scripts/dev/grab.py "$out/renderer.png" &&

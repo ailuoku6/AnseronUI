@@ -89,16 +89,20 @@ jobs:
           name: test-formal
           path: .verification/tests/formal
 
+  ios:
+    uses: ./.github/workflows/idroid.yml
+
+  macos:
+    uses: ./.github/workflows/embercore.yml
+
   runtime:
     name: ${{ matrix.suite }} runtime
-    runs-on: ${{ (matrix.suite == 'ios' || matrix.suite == 'macos') && 'macos-15' || endsWith(matrix.suite, '-linux') && 'ubuntu-24.04' || 'ubuntu-latest' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        # Restrict the reduced coverage to branch pushes. PRs, manual tests
-        # and releases always exercise the original UIKit and AppKit suites.
-        suite: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/experiment/linux-apple-ci' && '["layout","native","wasm","web","ios-linux","macos-linux"]' || '["layout","native","wasm","web","ios","macos"]') }}
+        suite: [layout, native, wasm, web, ios-linux, macos-linux]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -114,7 +118,7 @@ jobs:
       - name: Prepare Swift and Cairo for renderer tests
         if: endsWith(matrix.suite, '-linux')
         run: |
-          echo 'Linux experiment using Swift Foundation and Cairo. Native UIKit, AppKit and XCUITest are untested here.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Swift protocol and Cairo checks. Separate iDroid and Embercore jobs verify native pixels.' >> "$GITHUB_STEP_SUMMARY"
           swiftc --version
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libcairo2-dev
@@ -184,11 +188,11 @@ jobs:
     steps:
       - id: config
         env:
-          HARMONY_ENABLED: ${{ vars.ANSERONUI_HARMONY_CI }}
+          HARMONY_ENABLED: ${{ vars.ANSERONUI_HARMONY_LINUX_CI }}
         run: |
           echo "harmony=$HARMONY_ENABLED" >> "$GITHUB_OUTPUT"
           if [ "$HARMONY_ENABLED" != true ]; then
-            echo 'HarmonyOS device tests are optional and will be skipped. Enable ANSERONUI_HARMONY_CI with a matching runner to execute them.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'HarmonyOS device tests are optional and will be skipped. Enable ANSERONUI_HARMONY_LINUX_CI with a matching runner to execute them.' >> "$GITHUB_STEP_SUMMARY"
           fi
 
   android:
@@ -256,8 +260,8 @@ jobs:
   harmony:
     name: HarmonyOS device renderer
     needs: device-config
-    if: needs.device-config.outputs.harmony == 'true' && github.event_name != 'pull_request' && !(github.event_name == 'push' && github.ref == 'refs/heads/experiment/linux-apple-ci')
-    runs-on: [self-hosted, macOS, ARM64, anseronui-harmony]
+    if: needs.device-config.outputs.harmony == 'true' && github.event_name != 'pull_request'
+    runs-on: [self-hosted, Linux, X64, anseronui-harmony]
     timeout-minutes: 90
     concurrency:
       group: anseronui-harmony-device
@@ -281,9 +285,9 @@ jobs:
           if-no-files-found: warn
 
   complete:
-    name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/experiment/linux-apple-ci' && 'Linux experiment gate' || 'Full test gate' }}
+    name: Full test gate
     if: always()
-    needs: [unit, consumer, formal, runtime, android-build, device-config, android, harmony]
+    needs: [unit, consumer, formal, runtime, ios, macos, android-build, device-config, android, harmony]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

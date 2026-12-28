@@ -39,8 +39,20 @@ cat > "$dir/Info.plist" <<PLIST
 $scene
 </dict></plist>
 PLIST
-xcrun --sdk "$sdk" swiftc -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "$target" \
-    -parse-as-library -swift-version 5 -module-cache-path "$out/cache" -Osize -whole-module-optimization \
+if [[ $(uname -s) == Linux ]]; then
+  case "$1" in
+    ios) compiler=(ios-arm64-swiftc) ;;
+    macos) compiler=(macos-x64-swiftc) ;;
+    *) echo 'Simulator builds require Xcode' >&2; exit 1 ;;
+  esac
+else
+  compiler=(xcrun --sdk "$sdk" swiftc -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "$target")
+fi
+"${compiler[@]}" -parse-as-library -swift-version 5 -module-cache-path "$out/cache" -Osize -whole-module-optimization \
     -I "packages/render-$platform/Sources/AnseronUICoreC" "${files[@]}" .github/scripts/idroid/Probe.swift -o "$dir/$exe"
-xcrun strip -x "$dir/$exe"
-codesign -fs - --timestamp=none "$bundle"
+if [[ $(uname -s) == Linux ]]; then
+  rcodesign sign "$bundle"
+else
+  xcrun strip -x "$dir/$exe"
+  codesign -fs - --timestamp=none "$bundle"
+fi

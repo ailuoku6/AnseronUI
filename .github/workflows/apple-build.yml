@@ -1,0 +1,46 @@
+name: Build Apple renderer probe
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Apple SDK and matching Swift cross compiler
+        uses: ShintoKosei/apple-cross-action/actions/setup@28b9257b7a1e3605aae98864d1dd5141203909a5
+        with:
+          accept-apple-sdk-license: 'true'
+          sdk-major-version: latest-universal
+          install-swift: 'true'
+          enable-ios: ${{ inputs.platform == 'ios' && 'true' || 'false' }}
+          deployment-target: '14.0'
+          ios-deployment-target: '15.0'
+      - name: Compile and sign the current renderer
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          if ! bash .github/scripts/idroid/build.sh "$PLATFORM" > build.log 2>&1; then
+            cat build.log
+            grep -E 'error:|ld64.lld:|not found' build.log | head -8 | cut -c1-450 | sed 's/^/::error::/' || true
+            echo "::error::Build failed $(tail -3 build.log | tr '\n' ' ' | head -c 500)"
+            exit 1
+          fi
+          tar -C ".verification/idroid/$PLATFORM" -czf probe.tgz Probe.app
+      - uses: actions/upload-artifact@v6
+        with:
+          name: probe-${{ inputs.platform }}
+          path: probe.tgz
+          if-no-files-found: error
+          retention-days: 1

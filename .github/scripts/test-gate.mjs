@@ -1,7 +1,7 @@
 import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
-const requiredJobs = ['unit', 'consumer', 'formal', 'runtime', 'android-build', 'device-config', 'android'];
+const requiredJobs = ['unit', 'consumer', 'formal', 'runtime', 'ios', 'macos', 'android-build', 'device-config', 'android'];
 const optionalJobs = new Set(['harmony']);
 
 export function evaluateTestGate(needs) {

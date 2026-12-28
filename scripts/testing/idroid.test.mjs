@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parse } from 'yaml';
+import { measure } from '../../.github/scripts/idroid/benchmark.mjs';
 import { verify } from '../../.github/scripts/idroid/verify.mjs';
 
 function display(scale, { patch = true, text = true, swap = false } = {}) {
@@ -32,7 +33,7 @@ test('iDroid rejects blank, swapped, unpatched and missing-text frames', () => {
 
 test('iDroid boots iOS and requires its final screenshot before success', () => {
   const workflow = parse(readFileSync('.github/workflows/idroid.yml', 'utf8'));
-  assert.deepEqual(workflow.on.push.branches, ['experiment/linux-apple-ci']);
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_call']);
   assert.equal(workflow.on.pull_request, undefined);
   const job = workflow.jobs.renderer;
   assert.equal(job['runs-on'], 'ubuntu-24.04-arm');
@@ -47,7 +48,7 @@ test('iDroid boots iOS and requires its final screenshot before success', () => 
 
 test('Embercore runs the Intel guest and checks both AppKit and panel pixels', () => {
   const workflow = parse(readFileSync('.github/workflows/embercore.yml', 'utf8'));
-  assert.deepEqual(workflow.on.push.branches, ['experiment/linux-apple-ci']);
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_call']);
   assert.equal(workflow.on.pull_request, undefined);
   const job = workflow.jobs.appkit;
   assert.equal(job['runs-on'], 'ubuntu-24.04');
@@ -59,4 +60,13 @@ test('Embercore runs the Intel guest and checks both AppKit and panel pixels', (
   assert.match(capture, /scripts\/boot\.sh --panel/);
   assert.match(capture, /scripts\/dev\/grab\.py "\$out\/renderer.png"/);
   for (const file of ['view', 'renderer']) assert.ok(capture.includes('node "$verify" "$out/' + file + '.png"'));
+});
+
+test('guest benchmark checks the sample count, values and nearest-rank percentiles', () => {
+  const values = Array.from({ length:64 }, (_, i) => 64 - i);
+  assert.deepEqual(measure({ patchLayoutMs:values }), { samples:64, p50Ms:32, p95Ms:61 });
+  assert.equal(values[0], 64);
+  for (const bad of [[], values.slice(1), ...[0, -1, null, Infinity, '1'].map(v => [v, ...values.slice(1)])]) {
+    assert.throws(() => measure({ patchLayoutMs:bad }), /64 positive/);
+  }
 });

@@ -1,27 +1,23 @@
-name: Embercore macOS renderer experiment
+name: Embercore AppKit on Intel macOS
 
 on:
-  push:
-    branches: [experiment/linux-apple-ci]
-    paths: ['.github/workflows/embercore.yml', '.github/scripts/embercore/**', '.github/scripts/idroid/**']
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      accept_apple_license:
+      benchmark:
         type: boolean
-        description: Confirm authorization to run the Apple OS software in this experiment
-        required: true
         default: false
 
 permissions:
   contents: read
 
-concurrency:
-  group: embercore-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
+  build:
+    uses: ./.github/workflows/apple-build.yml
+    with:
+      platform: macos
+
   appkit:
-    if: github.event_name == 'push' || inputs.accept_apple_license
+    needs: build
     name: Embercore AppKit on Intel macOS
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -33,15 +29,13 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci --ignore-scripts
-      - name: Fetch Intel AppKit fixture
-        uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
-          ref: bdde900f653cef7bde8f4d6990be3391dace7572
-          path: .verification/idroid/fixtures
-          persist-credentials: false
-      - name: Verify production renderer sources and Intel Mach-O
+          name: probe-macos
+      - name: Extract current macos renderer
         run: |
-          bash .github/scripts/idroid/fixtures.sh extract macos
+          mkdir -p .verification/idroid/macos
+          tar xzf probe.tgz -C .verification/idroid/macos
           python3 .github/scripts/embercore/stage.py --check
       - name: Fetch Embercore
         uses: actions/checkout@v6
@@ -113,7 +107,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: embercore-macos
+          name: ${{ inputs.benchmark && 'benchmark-macos' || 'embercore-macos' }}
           path: .verification/tests/embercore-macos/
           if-no-files-found: ignore
-          retention-days: 5
+          retention-days: ${{ inputs.benchmark && 30 || 5 }}

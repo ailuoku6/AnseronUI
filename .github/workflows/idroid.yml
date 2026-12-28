@@ -1,29 +1,24 @@
-name: iDroid renderer experiment
+name: iDroid UIKit
 
 on:
-  push:
-    branches: [experiment/linux-apple-ci]
-    paths: ['.github/workflows/idroid.yml', '.github/scripts/idroid/**']
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      accept_apple_license:
+      benchmark:
         type: boolean
-        description: Confirm authorization for the Apple OS firmware used by iDroid
-        required: true
         default: false
 
 permissions:
   contents: read
 
-concurrency:
-  group: idroid-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
+  build:
+    uses: ./.github/workflows/apple-build.yml
+    with:
+      platform: ios
+
   renderer:
-    # The owner authorized the experiment branch. Manual runs require opt-in.
-    if: github.event_name == 'push' || inputs.accept_apple_license
-    name: iDroid ios
+    needs: build
+    name: iDroid UIKit
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 50
     steps:
@@ -34,14 +29,13 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci --ignore-scripts
-      - name: Fetch ARM64 UIKit fixture
-        uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
         with:
-          ref: bdde900f653cef7bde8f4d6990be3391dace7572
-          path: .verification/idroid/fixtures
-          persist-credentials: false
-      - name: Check renderer source digest and extract the app
-        run: bash .github/scripts/idroid/fixtures.sh extract ios
+          name: probe-ios
+      - name: Extract current ios renderer
+        run: |
+          mkdir -p .verification/idroid/ios
+          tar xzf probe.tgz -C .verification/idroid/ios
       - name: Fetch pinned iDroid Action
         uses: actions/checkout@v6
         with:
@@ -86,6 +80,9 @@ jobs:
             echo "::error::Expected a single guest view bitmap, found ${#files[@]}"
             exit 1
           fi
+          samples="${files[0]%.png}.json"
+          [[ -f "$samples" && "$(realpath "$samples")" == "$root/"* ]]
+          node .github/scripts/idroid/benchmark.mjs "$samples" "$out/benchmark.json"
           cp "${files[0]}" "$out/view.png"
           node .github/scripts/idroid/verify.mjs "$out/view.png"
       - name: Check real screen pixels after PatchProps
@@ -97,7 +94,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: idroid-ios
+          name: ${{ inputs.benchmark && 'benchmark-ios' || 'idroid-ios' }}
           path: .verification/tests/idroid-ios/
           if-no-files-found: warn
-          retention-days: 5
+          retention-days: ${{ inputs.benchmark && 30 || 5 }}
