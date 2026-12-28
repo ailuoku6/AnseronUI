@@ -16,8 +16,8 @@ export function harmonyTools() {
   const sdk = process.env.DEVECO_SDK_HOME ?? join(studio, 'sdk');
   const native = process.env.HARMONY_NATIVE_SDK ?? join(sdk, 'default/openharmony/native');
   if (!existsSync(join(native,'oh-uni-package.json'))) throw new Error('Install DevEco Studio and HarmonyOS 6.0.1 (API 21) SDK, or set HARMONY_NATIVE_SDK/DEVECO_SDK_HOME.');
-  harmonySdkApi(JSON.parse(readFileSync(join(native,'oh-uni-package.json'),'utf8')));
-  return { studio, sdk, native, hvigor: process.env.HARMONY_HVIGOR ?? join(studio,'tools/hvigor/bin/hvigorw'), hdc: process.env.HARMONY_HDC ?? join(dirname(native),'toolchains/hdc'), java: process.env.JAVA_HOME ? join(process.env.JAVA_HOME,'bin/java') : join(studio,'jbr/Contents/Home/bin/java'), env: {...process.env, DEVECO_SDK_HOME:sdk, NODE_HOME:process.env.HARMONY_NODE_HOME ?? join(studio,'tools/node')} };
+  const api = harmonySdkApi(JSON.parse(readFileSync(join(native,'oh-uni-package.json'),'utf8')));
+  return { openHarmony: api === 23, studio, sdk, native, hvigor: process.env.HARMONY_HVIGOR ?? join(studio,'tools/hvigor/bin/hvigorw'), hdc: process.env.HARMONY_HDC ?? join(dirname(native),'toolchains/hdc'), java: process.env.JAVA_HOME ? join(process.env.JAVA_HOME,'bin/java') : join(studio,'jbr/Contents/Home/bin/java'), env: {...process.env, DEVECO_SDK_HOME:sdk, NODE_HOME:process.env.HARMONY_NODE_HOME ?? join(studio,'tools/node')} };
 }
 export function harmonyPermissionResources(permissions, generated, previous = []) {
   const resources = new Map([...previous, ...generated].map(item => [item.name, item]));
@@ -34,7 +34,17 @@ export function harmonyIndexSource(config, manifest) {
   if (config.harmony?.showPageTabs !== undefined && typeof config.harmony.showPageTabs !== 'boolean') throw new Error('harmony.showPageTabs must be boolean');
   return `import { AnseronView, HarmonyController } from '../anseronui/AnseronView';\n@Entry\n@Component\nstruct Index {\n  private controller: HarmonyController = new HarmonyController();\n  onBackPress(): boolean { this.controller.back(); return true; }\n  build() { Stack() { AnseronView({controller:this.controller,buildId:${JSON.stringify(manifest.buildId)},initialPage:${JSON.stringify(page)},pages:${JSON.stringify(manifest.pages.map(p=>p.name))},showPageTabs:${JSON.stringify(config.harmony?.showPageTabs ?? true)},maxRetainedPages:${limit}}) }.width('100%').height('100%') }\n}\n`;
 }
-export function buildHarmony({framework,app,config,core,standalone=false,release=false,requireSignature=false,plugins=[],openHarmonyServicesSource}) {
+// Only commercial HarmonyOS provides ShareKit. Strip its import, capability
+// declarations and invocation together in the generated OpenHarmony project.
+export function withoutShareKit(source, file) {
+  let result = source.replace(/^import \{ systemShare \} from '@kit\.ShareKit';\r?\n/m, '')
+    .replace(/^      case 'share': methods = \['text','file'\]; break;\r?\n/m, '');
+  if (file === 'HarmonyServices.ets') {
+    result = result.replace(/    if \(module === 'share'\) \{[\s\S]*?\n    \}\n(?=    if \(module === 'haptics'\))/, '');
+  }
+  return result;
+}
+export function buildHarmony({framework,app,config,core,standalone=false,release=false,requireSignature=false,plugins=[]}) {
   const tools=harmonyTools();
   const project=join(app,standalone?'platforms/harmony':'examples/native/harmony');
   if (!existsSync(join(project,'hvigorfile.ts'))) {
@@ -50,9 +60,12 @@ export function buildHarmony({framework,app,config,core,standalone=false,release
   if(existsSync(join(project,'AppScope/resources/base/media/app_icon_custom.png'))) {metadata.app.icon='$media:app_icon_custom';write(appFile,JSON.stringify(metadata,null,2)+'\n');}
   const ets=join(project,'entry/src/main/ets');
   cpSync(join(framework,'packages/render-harmony/src/main/ets'),join(ets,'anseronui'),{recursive:true});
-  // OpenHarmony has a smaller system-service surface than commercial HarmonyOS.
-  // The Linux renderer probe can supply a CI-only adapter for those services.
-  if (openHarmonyServicesSource !== undefined) writeFileSync(join(ets,'anseronui/HarmonyServices.ets'),openHarmonyServicesSource);
+  if (tools.openHarmony) {
+    for (const name of ['HarmonyServices.ets', 'HarmonyHost.ets']) {
+      const file = join(ets, 'anseronui', name);
+      writeFileSync(file, withoutShareKit(readFileSync(file, 'utf8'), name));
+    }
+  }
   // Release ArkTS inputs contain no capture code, imports or snapshot IDs.
   if (release) for (const name of ['HarmonyHost.ets','AnseronView.ets']) {
     const file = join(ets,'anseronui',name);

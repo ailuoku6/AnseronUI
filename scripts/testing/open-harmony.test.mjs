@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { oniroEmulator, verifyOniroArchive, emulatorArgs, withOpenHarmonyEmulator } from '../openharmony-emulator.mjs';
-import { prepareOpenHarmonyProject, layoutNodes, controlCenter, openHarmonyServicesSource } from '../test-openharmony.mjs';
+import { prepareOpenHarmonyProject, layoutNodes, controlCenter } from '../test-openharmony.mjs';
+import { withoutShareKit } from '../harmony-app.mjs';
 import { harmonySdkApi } from '../harmony-sdk.mjs';
 import { suites } from './suites.mjs';
 
@@ -66,10 +67,18 @@ test('interaction helpers read real native bounds and reject absent controls', (
   for (const node of [undefined, {}, {bounds:'[0,0][0,0]'}, {bounds:'[10,10][1,1]'}]) assert.throws(() => controlCenter(node), /visible bounds/);
 });
 
-test('OpenHarmony probe narrows only unused system-service APIs', () => {
-  assert.doesNotMatch(openHarmonyServicesSource, /@kit\.|unknown|\bany\b/);
-  assert.match(openHarmonyServicesSource, /UNSUPPORTED: /);
-  assert.match(openHarmonyServicesSource, /dispose\(\): void/);
+test('OpenHarmony omits ShareKit capability and invocation but retains other services', () => {
+  for (const file of ['HarmonyServices', 'HarmonyHost']) {
+    const source = readFileSync('packages/render-harmony/src/main/ets/' + file + '.ets', 'utf8');
+    if (file === 'HarmonyServices') { assert.match(source, /@kit.ShareKit/); assert.match(source, /case 'share'/); }
+    const generated = withoutShareKit(source, file + '.ets');
+    assert.doesNotMatch(generated, /@kit.ShareKit|systemShare|case 'share'/);
+    for (const name of ['secureStorage', 'location', 'transfers', 'haptics']) {
+      assert.ok(generated.includes("case '" + name + "'"));
+    }
+    if (file === 'HarmonyServices') assert.match(generated, /await asset.add/);
+    assert.equal(withoutShareKit(generated), generated);
+  }
 });
 
 test('the Linux experiment runs a registered runtime suite and retains diagnostic evidence', () => {
@@ -87,7 +96,7 @@ test('the Linux experiment runs a registered runtime suite and retains diagnosti
   assert.ok(upload.with.path.includes('.verification/openharmony/*.jpeg'));
   assert.ok(!upload.with.path.includes('emulator/'));
   assert.ok(suites.openharmony.some(step => step.includes('scripts/test-openharmony.mjs')));
-  assert.ok(suites.unit.some(step => step.includes('scripts/testing/open-harmony.test.mjs')));
+  assert.ok(suites.unit.some(step => step.includes('test:build')));
 });
 
 test('unsupported hosts fail before downloading or starting a guest', {skip:process.platform === 'linux'}, async () => {

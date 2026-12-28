@@ -22,7 +22,7 @@ async function run() {
     const log = createWriteStream(step.log);
     const started = Date.now();
     console.log(`\n[${name} ${index + 1}/${steps.length}] ${step.command.join(' ')}`);
-    try { await command(step.command[0], step.command.slice(1), { log }); step.status = 'passed'; }
+    try { await command(step.command[0], step.command.slice(1), { log, timeout: name === 'openharmony' ? 65 * 60_000 : undefined }); step.status = 'passed'; }
     catch (error) { step.status = 'failed'; step.error = String(error); throw error; }
     finally { step.durationMs = Date.now() - started; log.end(); await finished(log); await save(); }
   }
