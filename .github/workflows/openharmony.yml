@@ -1,0 +1,111 @@
+name: OpenHarmony Linux experiment
+
+on:
+  push:
+    branches: [experiment/linux-apple-ci]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: openharmony-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  renderer:
+    name: OpenHarmony ARM64 renderer on Ubuntu
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CI: 'true'
+      ANSERONUI_OPENHARMONY_CI: '1'
+      ANSERONUI_DEBUG_BUILD: '1'
+      HARMONY_LLVM_CLANG: clang-22
+      ONIRO_SDK_ROOT_DIR: ${{ github.workspace }}/.verification/oniro-sdk
+      ONIRO_CMD_TOOLS_PATH: ${{ github.workspace }}/.verification/oniro-cmdtools
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Linux host dependencies
+        run: |
+          # The public SDK archive includes Windows and Linux. Free preinstalled
+          # Android tools in this disposable job before unpacking it.
+          sudo rm -rf /usr/local/lib/android
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-arm ipxe-qemu libatomic1 unzip
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo tee /usr/share/keyrings/llvm-archive-keyring.gpg > /dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/llvm-22.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-22
+          if [ ! -d /dev/bus/usb ]; then
+            sudo mkdir -p /dev/bus/usb/001
+            sudo mknod /dev/bus/usb/001/001 c 189 0
+            sudo chmod 666 /dev/bus/usb/001/001
+          fi
+      - name: Checkout pinned official Oniro tooling
+        uses: actions/checkout@v6
+        with:
+          repository: eclipse-oniro4openharmony/oniro-app-builder
+          ref: 815e2f150314b6791389adc7e72fe5e926132df6
+          path: .verification/oniro-tools
+          persist-credentials: false
+      - name: Build Oniro CLI
+        working-directory: .verification/oniro-tools
+        run: |
+          npm ci
+          npm run build
+          npm install --global ./packages/cli
+      - uses: actions/cache@v4
+        with:
+          path: .verification/cache/oniro-v7.0.7-arm64.zip
+          key: oniro-v7.0.7-arm64-8f7b373fc3068bb3
+      - name: Install OpenHarmony SDK and command-line tools
+        run: |
+          oniro-app sdk install 6.1
+          oniro-app cmdtools install
+          echo "HARMONY_NATIVE_SDK=$ONIRO_SDK_ROOT_DIR/linux/23/native" >> "$GITHUB_ENV"
+          echo "OHOS_BASE_SDK_HOME=$ONIRO_SDK_ROOT_DIR/linux" >> "$GITHUB_ENV"
+          echo "HARMONY_HDC=$ONIRO_CMD_TOOLS_PATH/sdk/default/openharmony/toolchains/hdc" >> "$GITHUB_ENV"
+          echo "HARMONY_HVIGOR=$ONIRO_CMD_TOOLS_PATH/bin/hvigorw" >> "$GITHUB_ENV"
+          echo "HARMONY_OHPM=$ONIRO_CMD_TOOLS_PATH/bin/ohpm" >> "$GITHUB_ENV"
+          echo "HARMONY_NODE_HOME=$(dirname "$(dirname "$(command -v node)")")" >> "$GITHUB_ENV"
+          echo "$ONIRO_CMD_TOOLS_PATH/bin" >> "$GITHUB_PATH"
+      - run: npm ci --ignore-scripts
+      - run: npm run test:ci -- openharmony
+      - name: Show first failing suite step
+        if: failure()
+        shell: python
+        run: |
+          from pathlib import Path
+          import json
+          path = Path('.verification/tests/openharmony/results.json')
+          if path.exists():
+              result = json.loads(path.read_text())
+              for step in result['steps']:
+                  if step['status'] == 'failed':
+                      lines = Path(step['log']).read_text(errors='replace').splitlines()
+                      errors = [line for line in lines if any(word in line.lower() for word in ['error', 'failed', 'not found'])]
+                      for line in errors[:8]:
+                          print('::error::' + line.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))
+          else:
+              print('::error::OpenHarmony setup failed before the runtime suite started')
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: test-openharmony-linux
+          path: |
+            .verification/tests/openharmony/
+            .verification/openharmony/*.json
+            .verification/openharmony/*.jpeg
+            .verification/openharmony/*.log
+            .verification/openharmony/hilog.txt
+          if-no-files-found: warn

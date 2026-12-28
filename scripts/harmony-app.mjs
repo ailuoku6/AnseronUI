@@ -4,6 +4,7 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { generateNativePlugins } from './native-plugins.mjs';
 import { createRequire } from 'node:module';
+import { harmonySdkApi } from './harmony-sdk.mjs';
 const require = createRequire(import.meta.url);
 export function readHarmonyJSON5(path) {
   const source = readFileSync(path, 'utf8');
@@ -14,8 +15,9 @@ export function harmonyTools() {
   const studio = process.env.DEVECO_STUDIO_HOME ?? '/Applications/DevEco-Studio.app/Contents';
   const sdk = process.env.DEVECO_SDK_HOME ?? join(studio, 'sdk');
   const native = process.env.HARMONY_NATIVE_SDK ?? join(sdk, 'default/openharmony/native');
-  if (!existsSync(join(native,'oh-uni-package.json')) || Number(JSON.parse(readFileSync(join(native,'oh-uni-package.json'),'utf8')).apiVersion) !== 21) throw new Error('Install DevEco Studio and HarmonyOS 6.0.1 (API 21) SDK, or set HARMONY_NATIVE_SDK/DEVECO_SDK_HOME.');
-  return { studio, sdk, native, hdc: process.env.HARMONY_HDC ?? join(dirname(native),'toolchains/hdc'), java: process.env.JAVA_HOME ? join(process.env.JAVA_HOME,'bin/java') : join(studio,'jbr/Contents/Home/bin/java'), env: {...process.env, DEVECO_SDK_HOME:sdk, NODE_HOME:join(studio,'tools/node')} };
+  if (!existsSync(join(native,'oh-uni-package.json'))) throw new Error('Install DevEco Studio and HarmonyOS 6.0.1 (API 21) SDK, or set HARMONY_NATIVE_SDK/DEVECO_SDK_HOME.');
+  harmonySdkApi(JSON.parse(readFileSync(join(native,'oh-uni-package.json'),'utf8')));
+  return { studio, sdk, native, hvigor: process.env.HARMONY_HVIGOR ?? join(studio,'tools/hvigor/bin/hvigorw'), hdc: process.env.HARMONY_HDC ?? join(dirname(native),'toolchains/hdc'), java: process.env.JAVA_HOME ? join(process.env.JAVA_HOME,'bin/java') : join(studio,'jbr/Contents/Home/bin/java'), env: {...process.env, DEVECO_SDK_HOME:sdk, NODE_HOME:process.env.HARMONY_NODE_HOME ?? join(studio,'tools/node')} };
 }
 export function harmonyPermissionResources(permissions, generated, previous = []) {
   const resources = new Map([...previous, ...generated].map(item => [item.name, item]));
@@ -120,7 +122,7 @@ export function buildHarmony({framework,app,config,core,standalone=false,release
     const profile=readHarmonyJSON5(join(project,'build-profile.json5'));
     if(!profile.app.signingConfigs?.length)throw new Error('Configure production signingConfigs in platforms/harmony/build-profile.json5 with DevEco Studio before --signed.');
   }
-  run(join(tools.studio,'tools/hvigor/bin/hvigorw'),['assembleHap','--mode','module','-p','product=default','-p','module=entry@default','-p',`buildMode=${release?'release':'debug'}`,'--no-daemon'],{cwd:project,env:tools.env});
+  run(tools.hvigor,['assembleHap','--mode','module','-p','product=default','-p','module=entry@default','-p',`buildMode=${release?'release':'debug'}`,'--no-daemon'],{cwd:project,env:tools.env});
   const output=join(project,'entry/build/default/outputs/default');
   const files=readdirSync(output);const signed=files.find(f=>f.endsWith('-signed.hap'));const hap=join(output,signed??files.find(f=>f.endsWith('-unsigned.hap'))??'missing.hap');
   if(!existsSync(hap))throw new Error('Hvigor produced no HAP');

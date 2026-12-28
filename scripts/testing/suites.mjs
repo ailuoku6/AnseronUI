@@ -21,7 +21,7 @@ export const wasmBrowserSuites = ['split', 'accessibility-wasm', 'virtual-list-w
 export const suites = {
   consumer: [node('scripts/testing/package-consumer.mjs', 'release')],
   formal: npm('test:formal','test:formal:replay'),
-  unit: [...npm('typecheck:framework', 'typecheck:layout', 'test:framework', 'test:build', 'test:tooling', 'test:devtools', 'test:harmony', 'test:layout:upstream', 'test:package','test:mutation')],
+  unit: [node('--test', 'scripts/testing/open-harmony.test.mjs'), ...npm('typecheck:framework', 'typecheck:layout', 'test:framework', 'test:build', 'test:tooling', 'test:devtools', 'test:harmony', 'test:layout:upstream', 'test:package','test:mutation')],
   layout: [...npm('prepare:compiler', 'test:layout:wasm')],
   native: [...npm('prepare:compiler', 'build:core:native', 'test:core:native'), node('scripts/test-core-lifecycle.mjs'), ...npm('test:stacks'),
     node('scripts/build-core.mjs', 'native', 'internal/fixtures/fine-grained/config.json'), node('--import', 'tsx', 'scripts/test-fine-grained-aot.mjs', 'native')],
@@ -35,6 +35,7 @@ export const suites = {
   'android-build': [...npm('prepare:compiler'), node('scripts/test-native-icons.mjs', 'android'), ...npm('build:android'), ['examples/native/android/gradlew', '-p', 'examples/native/android', ':app:assembleDebugAndroidTest', '--console=plain', '--no-daemon']],
   android: [...npm('prepare:compiler'), node('scripts/test-android.mjs')],
   harmony: [...npm('prepare:compiler'), node('scripts/test-harmony-ci.mjs')],
+  openharmony: [...npm('prepare:compiler'), node('scripts/test-openharmony.mjs')],
 };
 
 export function validateSuite(name, args = []) {

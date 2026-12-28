@@ -10,11 +10,12 @@ import { loadProgram } from '../internal/toolchain/scriptc/packages/compiler/dis
 import { LIB_RUNTIME_SOURCES, runtimeSrcDir } from '../internal/toolchain/scriptc/packages/compiler/dist/backend/native/runtime-inputs.js';
 import { moduleRuntimeFeatures } from '../internal/toolchain/scriptc/packages/compiler/dist/ir/runtime-features.js';
 import { localizeElfObject } from '../internal/toolchain/scriptc/packages/compiler/dist/backend/object-localize.js';
+import { harmonySdkApi } from './harmony-sdk.mjs';
 
 export function compileHarmonyLibrary(profileArg, outArg) {
 const sdk = process.env.HARMONY_NATIVE_SDK ?? '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native';
 const metadata = JSON.parse(readFileSync(join(sdk, 'oh-uni-package.json'), 'utf8'));
-if (Number(metadata.apiVersion) !== 21) throw new Error('HarmonyOS builds require the API 21 SDK to enforce the 6.0.1 compatibility floor');
+harmonySdkApi(metadata);
 const clang = join(sdk, 'llvm/bin/clang');
 const ar = join(sdk, 'llvm/bin/llvm-ar');
 const out = resolve(outArg);
