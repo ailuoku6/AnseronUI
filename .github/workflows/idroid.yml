@@ -1,0 +1,86 @@
+name: iDroid renderer experiment
+
+on:
+  push:
+    branches: [experiment/linux-apple-ci]
+    paths: ['.github/workflows/idroid.yml', '.github/scripts/idroid/**']
+  workflow_dispatch:
+    inputs:
+      accept_apple_license:
+        type: boolean
+        description: Confirm authorization for the Apple OS firmware used by iDroid
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: idroid-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  renderer:
+    # The owner authorized the experiment branch. Manual runs require opt-in.
+    if: github.event_name == 'push' || inputs.accept_apple_license
+    name: iDroid ${{ matrix.system }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        system: [ios, macos]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - name: Fetch the two renderer apps built on Apple Silicon
+        uses: actions/checkout@v6
+        with:
+          ref: 42fc4fe348517df03abe6957b69d080376cff0f7
+          path: .verification/idroid/fixtures
+          persist-credentials: false
+      - name: Check renderer source digest and extract the app
+        run: bash .github/scripts/idroid/fixtures.sh extract ${{ matrix.system }}
+      - name: Fetch pinned iDroid Action
+        uses: actions/checkout@v6
+        with:
+          repository: ShintoKosei/xcode-linux-arm-action
+          ref: 722e10eae4c7c2e28ad460541923e37dbd68cb49
+          path: .idroid-action
+          persist-credentials: false
+      - name: Report the failing boot stage as an Actions annotation
+        run: cp .github/scripts/idroid/report-failure.py .idroid-action/sitecustomize.py
+      - name: Start the AppKit probe in the guest graphical session
+        if: matrix.system == 'macos'
+        run: python3 .github/scripts/idroid/mac-guest.py
+      - name: Boot iDroid and capture the guest display
+        uses: ./.idroid-action/actions/boot-and-test
+        with:
+          accept-apple-license: 'true'
+          system: ${{ matrix.system }}
+          app-path: .verification/idroid/${{ matrix.system }}/Probe.app
+          bundle-id: org.anseronui.renderprobe
+          inject-ui-probe: 'false'
+          gpu-record: 'false'
+          cache-ikernel: 'false'
+          output-dir: .verification/tests/idroid-${{ matrix.system }}
+          ui-script: |
+            wait 60
+            shot boot.png
+            wait 90
+            shot renderer.png
+      - name: Check real screen pixels after PatchProps
+        run: node .github/scripts/idroid/verify.mjs .verification/tests/idroid-${{ matrix.system }}/renderer.png
+      - name: Upload guest screenshots and diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: idroid-${{ matrix.system }}
+          path: .verification/tests/idroid-${{ matrix.system }}/
+          if-no-files-found: warn
+          retention-days: 5
