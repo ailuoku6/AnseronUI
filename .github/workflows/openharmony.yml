@@ -23,10 +23,6 @@ jobs:
       ANSERONUI_OPENHARMONY_CI: '1'
       ANSERONUI_DEBUG_BUILD: '1'
       HARMONY_LLVM_CLANG: clang-22
-      # Keep Huawei's CommonJS tools outside the checkout's type=module package
-      # scope. Node otherwise loads hvigor's extensionless launcher as ESM.
-      ONIRO_SDK_ROOT_DIR: ${{ runner.temp }}/setup-ohos-sdk
-      ONIRO_CMD_TOOLS_PATH: ${{ runner.temp }}/command-line-tools
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -72,6 +68,12 @@ jobs:
           key: oniro-v7.0.7-arm64-8f7b373fc3068bb3
       - name: Install OpenHarmony SDK and command-line tools
         run: |
+          # Keep Huawei's CommonJS tools outside the checkout's type=module
+          # package scope. Node otherwise loads hvigor's extensionless launcher as ESM.
+          export ONIRO_SDK_ROOT_DIR="$RUNNER_TEMP/setup-ohos-sdk"
+          export ONIRO_CMD_TOOLS_PATH="$RUNNER_TEMP/command-line-tools"
+          echo "ONIRO_SDK_ROOT_DIR=$ONIRO_SDK_ROOT_DIR" >> "$GITHUB_ENV"
+          echo "ONIRO_CMD_TOOLS_PATH=$ONIRO_CMD_TOOLS_PATH" >> "$GITHUB_ENV"
           oniro-app sdk install 6.1
           oniro-app cmdtools install
           echo "HARMONY_NATIVE_SDK=$ONIRO_SDK_ROOT_DIR/linux/23/native" >> "$GITHUB_ENV"
