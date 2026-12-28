@@ -41,7 +41,7 @@ test('packed SDK creates a portable app with all native templates and no private
       'formal/Replay.lean', 'formal/Resources.lean', 'formal/Ownership.lean', 'scripts/agent/ownership.mjs', 'scripts/agent/native-ownership.mjs', 'scripts/agent/memory.mjs', 'formal/Compiler.lean', 'formal/Business.lean', 'scripts/agent/terms.mjs', 'scripts/agent/state-proof.mjs', 'formal/lean-toolchain', 'scripts/agent/prove.mjs', 'scripts/agent/ts2lean.mjs',
       'scripts/agent/extensions.mjs', 'scripts/agent/business.mjs',
       'scripts/templates/app/business.contracts.json', 'scripts/templates/app/.github/workflows/business.yml',
-      'scripts/anseronui.mjs', 'scripts/templates/app/gitignore', 'scripts/harmony-app.mjs', 'scripts/harmony-library.mjs',
+      'scripts/anseronui.mjs', 'scripts/templates/app/gitignore', 'scripts/harmony-app.mjs', 'scripts/harmony-library.mjs', 'scripts/harmony-sdk.mjs',
       'packages/render-harmony/src/main/ets/HarmonyMedia.ets', 'packages/render-harmony/src/main/ets/HarmonyVideoSurface.ets',
       'packages/render-harmony/src/main/ets/HarmonyApplicationServices.ets', 'packages/render-harmony/src/main/ets/HarmonyRadioServices.ets',
       'packages/render-harmony/src/main/cpp/bridge.cpp', 'packages/render-harmony/src/main/cpp/touch_policy.h',
