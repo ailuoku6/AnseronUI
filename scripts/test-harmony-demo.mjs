@@ -139,6 +139,8 @@ async function reveal(id) {
   }
   assert.fail('Could not reveal ' + id);
 }
+// The play button can be visible while the progress label is still off screen.
+await reveal('video-progress');
 let media = await reveal('video-play');
 click(media, 'video-play');
 await expect('main-video-playing', 'video-state', 'playing');

@@ -97,17 +97,17 @@ Harmony 验收报告中的 `blocked` 会使全量设备套件失败，避免把�
 
 [OpenHarmony Linux experiment](../../.github/workflows/openharmony.yml) 在 `experiment/linux-apple-ci` 分支 push、手动触发或被其他工作流调用时运行。它使用 GitHub 托管的 `ubuntu-24.04`，无需自建 runner 或 macOS。实验通过前，保留 `Tests` 中原有的可选 HarmonyOS 设备任务。
 
-`npm run test:ci -- openharmony` 从当前 checkout 编译 Harmony smoke TSX、AOT Core 和生产 C++/ArkTS renderer，离线测试签名后安装到 Oniro OpenHarmony 模拟器。检查初始布局、原生点击后的计数、受控输入、路由参数和返回后的状态保留，并保存布局与截图。套件失败会阻断该实验工作流，构建成功不能单独作为渲染验收通过。
+`npm run test:ci -- openharmony` 从当前 checkout 编译 Harmony smoke TSX、AOT Core 和生产 C++/ArkTS renderer，离线测试签名后安装到 Oniro OpenHarmony 模拟器。检查初始布局、原生点击后计数文本及其截图区域的像素变化、受控输入、路由参数和返回后的状态保留，并保存布局与截图。套件失败会阻断该实验工作流，构建成功不能单独作为渲染验收通过。
 
 - 使用 OpenHarmony 6.1 API 23 SDK 构建 ARM64 HAP，最低 API 21。在 Oniro `v7.0.7`、OpenHarmony API 26 ARM64 guest 中执行。
 - Ubuntu x86_64 通过 QEMU TCG 模拟 ARM64，冷启动最长等待 30 分钟。此路径不用于评估真机性能。
 - 模拟器下载地址与 SHA-256 固定。缓存仅保存校验后的 ZIP，每次重新解压 guest。Oniro CLI 从固定 Git commit 构建。SDK 安装器验证官方归档校验和。
 - `ANSERONUI_OPENHARMONY_CI=1` 仅允许实验使用 API 23 SDK。原有 HarmonyOS 构建仍要求 API 21。测试使用 `.verification/openharmony/app/` 独立项目，不改写应用模板或真机示例。
-- Linux 前置工具包括 Node 24、JDK 17、LLVM 22、QEMU ARM64、Oniro CLI 与 OpenHarmony SDK。工作流负责安装。自备环境还需配置 `HARMONY_NATIVE_SDK`、`OHOS_BASE_SDK_HOME`、`HARMONY_HDC`、`HARMONY_HVIGOR`、`HARMONY_OHPM`、`HARMONY_NODE_HOME` 和 `HARMONY_LLVM_CLANG`，具体路径见工作流。
+- Linux 前置工具包括 Node 24、JDK 17、LLVM 22、QEMU ARM64、python3-pil、Oniro CLI 与 OpenHarmony SDK。工作流负责安装。自备环境还需配置 `HARMONY_NATIVE_SDK`、`OHOS_BASE_SDK_HOME`、`HARMONY_HDC`、`HARMONY_HVIGOR`、`HARMONY_OHPM`、`HARMONY_NODE_HOME` 和 `HARMONY_LLVM_CLANG`，具体路径见工作流。
 
 `.verification/tests/openharmony/results.json` 记录套件步骤，`.verification/openharmony/renderer.json` 记录实际交互检查，`emulator.json` 记录 guest 信息。Artifacts 只上传报告、布局、截图和日志，排除 SDK、系统镜像、签名密钥及生成工程。
 
-OpenHarmony 结果覆盖其开源系统上的 ArkUI renderer。商业 HarmonyOS 专属服务、授权配额、相机、蓝牙、NFC、真机 GPU 行为和性能仍需对应系统或设备验收，报告单列未覆盖范围。
+OpenHarmony 6.1 SDK 缺少 ShareKit，生成测试工程时一同移除分享能力声明与调用代码，保留其他系统服务实现。OpenHarmony 结果覆盖其开源系统上的 ArkUI renderer。商业 HarmonyOS 专属服务、授权配额、相机、蓝牙、NFC、真机 GPU 行为和性能仍需对应系统或设备验收，报告单列未覆盖范围。
 
 ## 失败报告
 

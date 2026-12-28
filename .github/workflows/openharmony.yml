@@ -29,7 +29,7 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -39,7 +39,7 @@ jobs:
           # Android tools in this disposable job before unpacking it.
           sudo rm -rf /usr/local/lib/android
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-arm ipxe-qemu libatomic1 unzip
+          sudo apt-get install -y --no-install-recommends qemu-system-arm ipxe-qemu libatomic1 unzip python3-pil
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor | sudo tee /usr/share/keyrings/llvm-archive-keyring.gpg > /dev/null
           echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/llvm-22.list
           sudo apt-get update
@@ -84,6 +84,7 @@ jobs:
           echo "HARMONY_NODE_HOME=$(dirname "$(dirname "$(command -v node)")")" >> "$GITHUB_ENV"
           echo "$ONIRO_CMD_TOOLS_PATH/bin" >> "$GITHUB_PATH"
       - run: npm ci --ignore-scripts
+      - run: /usr/bin/python3 scripts/testing/test-openharmony-pixels.py
       - run: npm run test:ci -- openharmony
       - name: Show first failing suite step
         if: failure()

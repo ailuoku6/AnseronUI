@@ -40,8 +40,7 @@ export async function installOpenHarmonyEmulator(output = resolve('.verification
     await command('curl', ['--fail', '--location', '--retry', '3', '--connect-timeout', '30', '--output', partial, oniroEmulator.url]);
     await verifyOniroArchive(partial);
     renameSync(partial, archive);
-  }
-  await verifyOniroArchive(archive);
+  } else await verifyOniroArchive(archive);
   // Only the verified archive is cached. Never reuse a previous guest's userdata.
   const root = join(output, 'emulator');
   rmSync(root, { recursive: true, force: true });
@@ -96,15 +95,7 @@ export async function withOpenHarmonyEmulator(run, { hdcPath, output = resolve('
     result.system = shell('uname', '-a');
     if (!/aarch64/.test(result.system)) throw new Error('OpenHarmony guest architecture does not match ARM64 HAP.');
     result.checks.push('ARM64 guest booted with expected API');
-    ready = false;
-    for (let attempt = 0; attempt < 120; attempt++) {
-      assertAlive();
-      shell('power-shell', 'wakeup');
-      if (/success/i.test(shell('aa', 'start', '-b', 'com.ohos.settings', '-a', 'MainAbility'))) { ready = true; break; }
-      await sleep(3_000);
-    }
-    if (!ready) throw new Error('OpenHarmony keyguard did not become ready for application launch.');
-    result.checks.push('guest accepts native ability launches');
+    console.log('::notice::OpenHarmony boot complete, API ' + api + ', ' + result.system);
     report();
     await run({ target: result.target, shell, hdc: args => hdcCommand(hdcPath, ['-t', result.target, ...args]), output });
     assertAlive();

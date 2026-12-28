@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { oniroEmulator, verifyOniroArchive, emulatorArgs, withOpenHarmonyEmulator } from '../openharmony-emulator.mjs';
-import { prepareOpenHarmonyProject, layoutNodes, controlCenter } from '../test-openharmony.mjs';
+import { prepareOpenHarmonyProject, layoutNodes, controlCenter, launchProbe } from '../test-openharmony.mjs';
 import { withoutShareKit } from '../harmony-app.mjs';
 import { harmonySdkApi } from '../harmony-sdk.mjs';
 import { suites } from './suites.mjs';
@@ -101,4 +101,19 @@ test('the Linux experiment runs a registered runtime suite and retains diagnosti
 
 test('unsupported hosts fail before downloading or starting a guest', {skip:process.platform === 'linux'}, async () => {
   await assert.rejects(withOpenHarmonyEmulator(() => {}), /Linux host/);
+});
+
+test('the probe retries a locked screen and surfaces other native launch failures', async () => {
+  const build = { ability:'EntryAbility', bundleName:'org.anseronui.openharmony' };
+  const responses = ['Error Code:10106102', 'start ability successfully.'];
+  const shell = (...args) => {
+    if (args[0] === 'power-shell') return '';
+    assert.deepEqual(args, ['aa', 'start', '-a', build.ability, '-b', build.bundleName]);
+    return responses.shift();
+  };
+  let waits = 0;
+  await launchProbe(shell, build, async () => { waits++; });
+  assert.equal(waits, 1);
+  responses.push('Error Message: missing ability');
+  await assert.rejects(launchProbe(shell, build), /missing ability/);
 });
