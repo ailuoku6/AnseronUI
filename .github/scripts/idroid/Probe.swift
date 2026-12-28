@@ -38,10 +38,20 @@ typealias Renderer = MacOSRenderer
 
 #if os(iOS)
 @main @MainActor final class Probe: UIResponder, UIApplicationDelegate {
+    func application(_ application: UIApplication, configurationForConnecting session: UISceneSession,
+                     options: UIScene.ConnectionOptions) -> UISceneConfiguration {
+        let configuration = UISceneConfiguration(name:nil, sessionRole:session.role)
+        configuration.delegateClass = ProbeScene.self
+        return configuration
+    }
+}
+
+@MainActor final class ProbeScene: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
     var renderer: Renderer?
-    func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey:Any]?) -> Bool {
-        let window = UIWindow(frame: UIScreen.main.bounds)
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene else { return }
+        let window = UIWindow(windowScene:scene)
         self.window = window
         let controller = UIViewController()
         window.rootViewController = controller
@@ -51,7 +61,15 @@ typealias Renderer = MacOSRenderer
         let renderer = Renderer(root:root)
         self.renderer = renderer
         try! render(renderer, size:root.bounds.size)
-        return true
+        root.layoutIfNeeded()
+        // Capture the actual UIKit layers independently of SpringBoard and
+        // display composition. A panel screenshot is still required in CI.
+        let image = UIGraphicsImageRenderer(bounds:root.bounds).image { context in
+            root.layer.render(in:context.cgContext)
+        }
+        let output = FileManager.default.urls(for:.documentDirectory, in:.userDomainMask)[0]
+            .appendingPathComponent("AnseronRenderProbe.png")
+        try? image.pngData()?.write(to:output, options:.atomic)
     }
 }
 #else
@@ -69,12 +87,15 @@ typealias Renderer = MacOSRenderer
         window.orderFrontRegardless()
         root.layoutSubtreeIfNeeded()
         root.displayIfNeeded()
-        if let path = ProcessInfo.processInfo.environment["PROBE_OUTPUT"] {
+        let env = ProcessInfo.processInfo.environment
+        if let path = env["PROBE_OUTPUT"] {
             let bitmap = root.bitmapImageRepForCachingDisplay(in:root.bounds)!
             root.cacheDisplay(in:root.bounds, to:bitmap)
             try bitmap.representation(using:.png, properties:[:])!.write(to:URL(fileURLWithPath:path))
-            window.orderOut(nil)
-            return
+            if env["PROBE_STAY_OPEN"] != "1" {
+                window.orderOut(nil)
+                return
+            }
         }
         withExtendedLifetime((renderer,window)) { app.run() }
     }

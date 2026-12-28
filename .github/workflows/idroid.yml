@@ -41,7 +41,7 @@ jobs:
       - name: Fetch the two renderer apps built on Apple Silicon
         uses: actions/checkout@v6
         with:
-          ref: 42fc4fe348517df03abe6957b69d080376cff0f7
+          ref: 86b595d2c503e6b33ec1c9f02599c0ab89a39a7d
           path: .verification/idroid/fixtures
           persist-credentials: false
       - name: Check renderer source digest and extract the app
@@ -75,6 +75,26 @@ jobs:
             shot boot.png
             wait ${{ matrix.system == 'ios' && 16 || 90 }}
             shot renderer.png
+      - name: Check the app's native view bitmap before screen composition
+        if: "!cancelled() && steps.guest.outcome != 'skipped'"
+        run: |
+          out=.verification/tests/idroid-${{ matrix.system }}
+          mkdir -p "$out"
+          root=/tmp/idroid-work/root
+          shopt -s nullglob
+          candidates=("$root"/private/{tmp,var/mobile/Containers/Data/Application/*/Documents,var/mobile/Documents}/AnseronRenderProbe.png)
+          files=()
+          for file in "${candidates[@]}"; do
+            if [[ -f "$file" && "$(realpath "$file")" == "$root/"* ]]; then
+              files+=("$file")
+            fi
+          done
+          if [[ ${#files[@]} != 1 ]]; then
+            echo "::error::Expected a single guest view bitmap, found ${#files[@]}"
+            exit 1
+          fi
+          cp "${files[0]}" "$out/view.png"
+          node .github/scripts/idroid/verify.mjs "$out/view.png"
       - name: Check real screen pixels after PatchProps
         if: "!cancelled() && steps.guest.outcome != 'skipped'"
         env:

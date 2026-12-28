@@ -14,6 +14,8 @@ def stage(root):
         raise FileNotFoundError(exe)
     label = "org.anseronui.renderprobe"
     job = dict(Label=label, ProgramArguments=[exe], RunAtLoad=True,
+               EnvironmentVariables=dict(PROBE_OUTPUT="/private/tmp/AnseronRenderProbe.png",
+                                         PROBE_STAY_OPEN="1"),
                LimitLoadToSessionType=["LoginWindow", "Aqua"])
     key = f"/System/Library/LaunchAgents/{label}.plist"
     cache = root / "System/Library/xpc/launchd.plist"
@@ -39,6 +41,6 @@ if __name__ == "__main__":
     mobile_override = '        "--device-model",\n        model,\n        "--panel-port",'
     if code.count(mobile_override) != 1:
         raise RuntimeError("Recheck iDroid model override against upstream")
-    code = code.replace(mobile_override, '        "--panel-port",')
+    code = code.replace(mobile_override, '        "--panel", "1440x900@144",\n        "--panel-port",')
     shutil.copyfile(__file__, src / "mac_guest.py")
     path.write_text(code.replace(anchor, "    from src.mac_guest import stage\n    stage(env.root_dir)\n" + anchor))

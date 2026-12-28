@@ -40,6 +40,7 @@ test('iDroid boots each guest and requires its final screenshot before success',
   const boot = job.steps.findIndex(s => s.uses?.endsWith('/actions/boot-and-test'));
   assert.ok(boot > 0);
   assert.match(job.steps[boot].with['ui-script'], /shot renderer\.png/);
-  assert.match(job.steps[boot + 1].run, /verify\.mjs .*renderer\.png/);
+  assert.match(job.steps[boot + 1].run, /verify\.mjs .*view\.png/);
+  assert.match(job.steps[boot + 2].run, /verify\.mjs .*renderer\.png/);
   assert.ok(!job.steps.some(s => s['continue-on-error']));
 });

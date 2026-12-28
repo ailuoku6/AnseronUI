@@ -10,6 +10,10 @@ case "${1-}" in
   *) echo 'Usage: build.sh ios|simulator|macos' >&2; exit 1 ;;
 esac
 platform=${1/simulator/ios}
+scene=""
+if [[ $platform == ios ]]; then
+  scene='<key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>'
+fi
 out=.verification/idroid/$1
 bundle=$out/Probe.app
 dir=$bundle
@@ -32,6 +36,7 @@ cat > "$dir/Info.plist" <<PLIST
 <key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>1.0</string>
 <key>UILaunchScreen</key><dict/>
+$scene
 </dict></plist>
 PLIST
 xcrun --sdk "$sdk" swiftc -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" -target "$target" \
