@@ -77,8 +77,8 @@ test('the Linux experiment runs a registered runtime suite and retains diagnosti
   assert.equal(job['runs-on'], 'ubuntu-24.04');
   assert.equal(job['continue-on-error'], undefined);
   const install = job.steps.find(step => step.name === 'Install OpenHarmony SDK and command-line tools');
-  assert.match(install.run, /ONIRO_CMD_TOOLS_PATH="\$RUNNER_TEMP\/command-line-tools"/);
-  assert.match(install.run, /ONIRO_SDK_ROOT_DIR="\$RUNNER_TEMP\/setup-ohos-sdk"/);
+  assert.match(install.run, /export ONIRO_CMD_TOOLS_PATH="\$RUNNER_TEMP\/command-line-tools"/);
+  assert.match(install.run, /export ONIRO_SDK_ROOT_DIR="\$RUNNER_TEMP\/setup-ohos-sdk"/);
   assert.equal(job.env.ONIRO_CMD_TOOLS_PATH, undefined);
   assert.ok(job.steps.some(step => step.run === 'npm run test:ci -- openharmony'));
   assert.ok(job.steps.some(step => step.with?.ref === '815e2f150314b6791389adc7e72fe5e926132df6'));
