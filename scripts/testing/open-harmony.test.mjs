@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { oniroEmulator, verifyOniroArchive, emulatorArgs, withOpenHarmonyEmulator } from '../openharmony-emulator.mjs';
-import { prepareOpenHarmonyProject, layoutNodes, controlCenter, launchProbe } from '../test-openharmony.mjs';
+import { prepareOpenHarmonyProject, layoutNodes, controlCenter, launchProbe, waitForControl } from '../test-openharmony.mjs';
 import { withoutShareKit } from '../harmony-app.mjs';
 import { harmonySdkApi } from '../harmony-sdk.mjs';
 import { suites } from './suites.mjs';
@@ -116,4 +116,13 @@ test('the probe retries a locked screen and surfaces other native launch failure
   assert.equal(waits, 1);
   responses.push('Error Message: missing ability');
   await assert.rejects(launchProbe(shell, build), /missing ability/);
+});
+
+test('empty, stale and truncated UI dumps cannot satisfy renderer checks', async () => {
+  const id = 'smoke-count';
+  const updated = new Map([[id, { text: 'Count: 1' }]]);
+  const responses = [() => JSON.parse(''), () => new Map(), () => new Map([[id, { text: 'Count: 10' }]]), () => updated];
+  assert.equal(await waitForControl(() => responses.shift()(), id, 'Count: 1', { wait: async () => {} }), updated);
+  assert.equal(responses.length, 0);
+  await assert.rejects(waitForControl(() => JSON.parse('{'), id, 'Count: 1', { timeout: 0 }), /smoke-count.*SyntaxError/);
 });

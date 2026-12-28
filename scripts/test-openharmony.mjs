@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -56,6 +57,25 @@ export async function launchProbe(shell, build, wait = sleep) {
   }
 }
 
+export async function waitForControl(snapshot, id, value, { wait = sleep, timeout = 120_000 } = {}) {
+  const deadline = Date.now() + timeout;
+  let last = 'No layout';
+  do {
+    try {
+      const nodes = snapshot();
+      const text = nodes.get(id)?.text?.replace(/\s/g, '');
+      if (id === 'smoke-detail' ? text?.includes(value) : text === value.replace(/\s/g, '')) return nodes;
+      last = 'received ' + JSON.stringify(nodes.get(id)) + ', IDs ' + [...nodes.keys()].slice(0, 15).join(', ');
+    } catch (error) {
+      // The system may still be registering the app window during the first dump.
+      last = String(error).slice(-700);
+    }
+    if (Date.now() >= deadline) break;
+    await wait(1500);
+  } while (Date.now() < deadline);
+  assert.fail(id + ' expected ' + JSON.stringify(value) + ', ' + last);
+}
+
 async function main() {
   process.chdir(fileURLToPath(new URL('../', import.meta.url)));
   if (process.platform !== 'linux') throw new Error('OpenHarmony runtime CI requires Linux, QEMU ARM64 and OpenHarmony 6.1 SDK.');
@@ -87,41 +107,32 @@ async function main() {
       writeFileSync(join(output, 'renderer.json'), JSON.stringify(result, null, 2) + '\n');
       console.log('::notice::OpenHarmony ' + result.status + ' ' + (checks.at(-1) ?? 'waiting for renderer'));
     };
-    let capture = 0;
     function snapshot(name) {
-      const remote = '/data/local/tmp/anseronui-ci-' + (++capture) + '.json', local = join(output, name + '.json');
-      const dump = shell('uitest', 'dumpLayout', '-p', remote);
-      rmSync(local, {force:true});
-      const received = hdc(['file', 'recv', remote, local]);
-      if (/\[Fail\]|failed/i.test(received)) throw new Error('Layout capture failed: ' + dump + ' ' + received);
-      return layoutNodes(JSON.parse(readFileSync(local, 'utf8')));
+      // Oniro follows the path returned by uitest; -p is not portable across images.
+      const raw = execFileSync('oniro-app', ['--device', target, 'dump', 'layout', '--raw'],
+        { encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024 });
+      const { tree } = JSON.parse(raw);
+      assert.ok(tree && typeof tree === 'object', 'Missing raw OpenHarmony UI tree');
+      writeFileSync(join(output, name + '.json'), JSON.stringify(tree, null, 2) + '\n');
+      return layoutNodes(tree);
     }
-    async function expect(name, id, value) {
-      const deadline = Date.now() + 120_000;
-      let nodes;
-      do {
-        nodes = snapshot(name);
-        const text = nodes.get(id)?.text?.replace(/\s/g, '');
-        if (id === 'smoke-detail' ? text?.includes(value) : text === value.replace(/\s/g, '')) return nodes;
-        await sleep(1_000);
-      } while (Date.now() < deadline);
-      assert.fail(`${id} expected ${JSON.stringify(value)}, received ${JSON.stringify(nodes.get(id))}, IDs ${[...nodes.keys()].slice(0, 15).join(', ')}`);
-    }
+    const expect = (name, id, value) => waitForControl(() => snapshot(name), id, value);
     const click = (nodes, id) => shell('uitest', 'uiInput', 'click', ...controlCenter(nodes.get(id)));
-    function screenshot(name) {
-      const remote = '/data/local/tmp/anseronui-ci-' + name + '.jpeg';
-      shell('snapshot_display', '-f', remote); hdc(['file', 'recv', remote, join(output, name + '.jpeg')]);
-      assert.ok(readFileSync(join(output, name + '.jpeg')).length > 1000, 'Screenshot is missing or empty');
+    async function screenshot(name) {
+      const local = join(output, name + '.jpeg');
+      await command('oniro-app', ['--device', target, 'screenshot', '-o', local], { timeout: 120_000 });
+      const bytes = readFileSync(local);
+      assert.ok(bytes.length > 1000 && bytes.readUInt16BE(0) === 0xffd8, 'Invalid OpenHarmony screenshot');
     }
     try {
       assert.match(hdc(['install', '-r', build.hap]), /success/i);
       await launchProbe(shell, build);
       console.log('::notice::Signed HAP installed and EntryAbility started');
       let nodes = await expect('initial', 'smoke-count', 'Count: 0');
-      screenshot('initial'); checks.push('production ArkUI renderer displays initial AOT state'); save();
+      await screenshot('initial'); checks.push('production ArkUI renderer displays initial AOT state'); save();
       click(nodes, 'smoke-increment');
       nodes = await expect('increment', 'smoke-count', 'Count: 1');
-      screenshot('increment');
+      await screenshot('increment');
       await command('/usr/bin/python3', ['scripts/testing/openharmony-pixels.py', output]);
       checks.push('native click reaches Core and updates rendered state'); save();
       const center = controlCenter(nodes.get('smoke-input'));
@@ -138,11 +149,11 @@ async function main() {
       nodes = await expect('retained', 'smoke-count', 'Count: 2');
       assert.equal(nodes.get('smoke-echo').text.replace(/\s/g, ''), 'Input:123');
       checks.push('router pop retains count and input state');
-      screenshot('retained');
+      await screenshot('retained');
       result.status = 'passed';
     } catch (error) {
       result.status = 'failed'; result.error = String(error);
-      try { screenshot('failure'); } catch {}
+      try { await screenshot('failure'); } catch {}
       throw error;
     }
     finally { result.finishedAt = new Date().toISOString(); save(); }
