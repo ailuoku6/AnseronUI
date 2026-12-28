@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { oniroEmulator, verifyOniroArchive, emulatorArgs, withOpenHarmonyEmulator } from '../openharmony-emulator.mjs';
-import { prepareOpenHarmonyProject, layoutNodes, controlCenter } from '../test-openharmony.mjs';
+import { prepareOpenHarmonyProject, layoutNodes, controlCenter, openHarmonyServicesSource } from '../test-openharmony.mjs';
 import { harmonySdkApi } from '../harmony-sdk.mjs';
 import { suites } from './suites.mjs';
 
@@ -63,6 +63,12 @@ test('interaction helpers read real native bounds and reject absent controls', (
   assert.equal(nodes.get('smoke-count').text, 'Count: 1');
   assert.deepEqual(controlCenter(nodes.get('button')), ['60','40']);
   for (const node of [undefined, {}, {bounds:'[0,0][0,0]'}, {bounds:'[10,10][1,1]'}]) assert.throws(() => controlCenter(node), /visible bounds/);
+});
+
+test('OpenHarmony probe narrows only unused system-service APIs', () => {
+  assert.doesNotMatch(openHarmonyServicesSource, /@kit\.|unknown|\bany\b/);
+  assert.match(openHarmonyServicesSource, /UNSUPPORTED: /);
+  assert.match(openHarmonyServicesSource, /dispose\(\): void/);
 });
 
 test('the Linux experiment runs a registered runtime suite and retains diagnostic evidence', () => {

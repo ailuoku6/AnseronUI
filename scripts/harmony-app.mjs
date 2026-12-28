@@ -34,7 +34,7 @@ export function harmonyIndexSource(config, manifest) {
   if (config.harmony?.showPageTabs !== undefined && typeof config.harmony.showPageTabs !== 'boolean') throw new Error('harmony.showPageTabs must be boolean');
   return `import { AnseronView, HarmonyController } from '../anseronui/AnseronView';\n@Entry\n@Component\nstruct Index {\n  private controller: HarmonyController = new HarmonyController();\n  onBackPress(): boolean { this.controller.back(); return true; }\n  build() { Stack() { AnseronView({controller:this.controller,buildId:${JSON.stringify(manifest.buildId)},initialPage:${JSON.stringify(page)},pages:${JSON.stringify(manifest.pages.map(p=>p.name))},showPageTabs:${JSON.stringify(config.harmony?.showPageTabs ?? true)},maxRetainedPages:${limit}}) }.width('100%').height('100%') }\n}\n`;
 }
-export function buildHarmony({framework,app,config,core,standalone=false,release=false,requireSignature=false,plugins=[]}) {
+export function buildHarmony({framework,app,config,core,standalone=false,release=false,requireSignature=false,plugins=[],openHarmonyServicesSource}) {
   const tools=harmonyTools();
   const project=join(app,standalone?'platforms/harmony':'examples/native/harmony');
   if (!existsSync(join(project,'hvigorfile.ts'))) {
@@ -50,6 +50,9 @@ export function buildHarmony({framework,app,config,core,standalone=false,release
   if(existsSync(join(project,'AppScope/resources/base/media/app_icon_custom.png'))) {metadata.app.icon='$media:app_icon_custom';write(appFile,JSON.stringify(metadata,null,2)+'\n');}
   const ets=join(project,'entry/src/main/ets');
   cpSync(join(framework,'packages/render-harmony/src/main/ets'),join(ets,'anseronui'),{recursive:true});
+  // OpenHarmony has a smaller system-service surface than commercial HarmonyOS.
+  // The Linux renderer probe can supply a CI-only adapter for those services.
+  if (openHarmonyServicesSource !== undefined) writeFileSync(join(ets,'anseronui/HarmonyServices.ets'),openHarmonyServicesSource);
   // Release ArkTS inputs contain no capture code, imports or snapshot IDs.
   if (release) for (const name of ['HarmonyHost.ets','AnseronView.ets']) {
     const file = join(ets,'anseronui',name);

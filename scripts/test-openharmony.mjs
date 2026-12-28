@@ -38,6 +38,8 @@ export function controlCenter(node) {
   return [String(Math.round((b[0] + b[2]) / 2)), String(Math.round((b[1] + b[3]) / 2))];
 }
 
+export const openHarmonyServicesSource = `export interface StandardArgs { namespace?: string; key?: string; value?: string; text?: string; url?: string; taskId?: string; id?: string; module?: string; method?: string; file?: Object; headers?: Object; style?: string; type?: string; }\nexport class HarmonyServices {\n  constructor(context: Object, emit: (module: string, value: Object) => void) {}\n  supports(module: string, method?: string): boolean { return false; }\n  async invoke(module: string, method: string, args: StandardArgs, setCancel: (cancel: () => void) => void): Promise<Object | null> { throw new Error('UNSUPPORTED: ' + module + '.' + method); }\n  watchLocation(enabled: boolean): void {}\n  dispose(): void {}\n}\n`;
+
 async function main() {
   process.chdir(fileURLToPath(new URL('../', import.meta.url)));
   if (process.platform !== 'linux') throw new Error('OpenHarmony runtime CI requires Linux, QEMU ARM64 and OpenHarmony 6.1 SDK.');
@@ -56,13 +58,13 @@ async function main() {
   await command(process.execPath, ['scripts/build-core.mjs', 'harmony', configFile]);
   await command('oniro-app', ['sign'], { cwd: project });
   await command(process.env.HARMONY_OHPM ?? 'ohpm', ['install'], { cwd: project, env: tools.env });
-  buildHarmony({ framework: root, app, config, core: resolve('.verification/core-harmony'), standalone: true });
+  buildHarmony({ framework: root, app, config, core: resolve('.verification/core-harmony'), standalone: true, openHarmonyServicesSource });
   const build = JSON.parse(readFileSync(join(app, '.verification/harmony/build.json'), 'utf8'));
   assert.ok(build.signed, 'OpenHarmony CI requires an offline SDK-test-signed HAP');
   await withOpenHarmonyEmulator(async ({ shell, hdc, target }) => {
     const checks = [];
     const result = { status: 'running', target, sdkApi: 23, guestApi: 26, checks,
-      unavailable: ['commercial HarmonyOS services and entitlement checks', 'camera, Bluetooth, NFC and physical-device performance'] };
+      unavailable: ['OpenHarmony system-service bridges not used by this renderer suite', 'HarmonyOS-only APIs and entitlements', 'camera, Bluetooth, NFC and physical-device performance'] };
     const save = () => writeFileSync(join(output, 'renderer.json'), JSON.stringify(result, null, 2) + '\n');
     function snapshot(name) {
       const remote = '/data/local/tmp/anseronui-ci-layout.json', local = join(output, name + '.json');
