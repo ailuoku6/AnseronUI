@@ -34,5 +34,11 @@ if __name__ == "__main__":
     anchor = "    panel_port = _allocate_free_port()"
     if code.count(anchor) != 1:
         raise RuntimeError("Recheck iDroid boot hook against upstream")
+    # tiann/iDroid@1a7bdada kernel/identity.cpp accepts --device-model
+    # only for mobile guests. Let ikernel read the Mac identity from the image.
+    mobile_override = '        "--device-model",\n        model,\n        "--panel-port",'
+    if code.count(mobile_override) != 1:
+        raise RuntimeError("Recheck iDroid model override against upstream")
+    code = code.replace(mobile_override, '        "--panel-port",')
     shutil.copyfile(__file__, src / "mac_guest.py")
     path.write_text(code.replace(anchor, "    from src.mac_guest import stage\n    stage(env.root_dir)\n" + anchor))

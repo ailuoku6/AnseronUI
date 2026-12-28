@@ -59,6 +59,7 @@ jobs:
         if: matrix.system == 'macos'
         run: python3 .github/scripts/idroid/mac-guest.py
       - name: Boot iDroid and capture the guest display
+        id: guest
         uses: ./.idroid-action/actions/boot-and-test
         with:
           accept-apple-license: 'true'
@@ -70,11 +71,14 @@ jobs:
           cache-ikernel: 'false'
           output-dir: .verification/tests/idroid-${{ matrix.system }}
           ui-script: |
-            wait 60
+            wait ${{ matrix.system == 'ios' && 8 || 60 }}
             shot boot.png
-            wait 90
+            wait ${{ matrix.system == 'ios' && 16 || 90 }}
             shot renderer.png
       - name: Check real screen pixels after PatchProps
+        if: "!cancelled() && steps.guest.outcome != 'skipped'"
+        env:
+          GUEST_CRASH: ${{ steps.guest.outputs.crash-detected }}
         run: node .github/scripts/idroid/verify.mjs .verification/tests/idroid-${{ matrix.system }}/renderer.png
       - name: Upload guest screenshots and diagnostics
         if: always()

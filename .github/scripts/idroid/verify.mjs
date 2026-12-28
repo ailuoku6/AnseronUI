@@ -1,5 +1,6 @@
 import { PNG } from 'pngjs';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
@@ -41,7 +42,36 @@ export function verify({ width, height, data }) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const file = process.argv[2];
-  const result = verify(PNG.sync.read(readFileSync(file)));
-  writeFileSync(file + '.json', JSON.stringify(result, null, 2));
-  console.log('PASS: native renderer layout, patched background and text pixels', result);
+  const dir = dirname(file);
+  mkdirSync(dir, { recursive: true });
+  const log = join(dir, 'os_log.txt');
+  const install = join(dir, 'install-diag.log');
+  const diagnostics = {
+    bootFrame: existsSync(join(dir, 'boot.png')),
+    crash: process.env.GUEST_CRASH || 'unknown',
+    probeInLog: existsSync(log) && /org\.anseronui\.renderprobe|Probe\.app/.test(readFileSync(log, 'utf8')),
+  };
+  if (existsSync(install)) {
+    diagnostics.launch = readFileSync(install, 'utf8').match(/step5_done: [\w=. ()-]+/)?.[0] || 'incomplete';
+  }
+  try {
+    assert.ok(existsSync(file), 'No final screenshot');
+    const frame = PNG.sync.read(readFileSync(file));
+    diagnostics.size = [frame.width, frame.height];
+    const colors = new Map();
+    for (let i = 0; i < frame.data.length; i += 4 * 17) {
+      const rgb = (frame.data[i] >> 4) * 256 + (frame.data[i+1] >> 4) * 16 + (frame.data[i+2] >> 4);
+      colors.set(rgb, (colors.get(rgb) || 0) + 1);
+    }
+    diagnostics.sampledColors = colors.size;
+    diagnostics.dominant = [...colors].sort((a,b) => b[1] - a[1]).slice(0, 6)
+      .map(([rgb, count]) => [rgb.toString(16).padStart(3, '0'), count]);
+    diagnostics.pixels = verify(frame);
+    console.log('::notice::Renderer pixels passed ' + JSON.stringify(diagnostics.pixels));
+  } catch (error) {
+    diagnostics.error = error.message;
+    console.error('::error::' + JSON.stringify(diagnostics).replaceAll('%', '%25'));
+    process.exitCode = 1;
+  }
+  writeFileSync(file + '.json', JSON.stringify(diagnostics, null, 2));
 }
