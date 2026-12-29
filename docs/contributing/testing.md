@@ -20,6 +20,7 @@
 | `npm run test:ci -- macos` | 当前 AOT/AppKit 集成、Renderer 回归、DevTools 截图 | Apple Silicon macOS 15+、Xcode、图形会话 |
 | `npm run test:ci -- android-build` | 原生图标资源编译、当前 arm64 APK、instrumentation APK | JDK 17、SDK 35、NDK、Zig |
 | `npm run test:ci -- android` | 当前 AOT 构建、全部 instrumentation 用例 | 上述工具与已连接 arm64-v8a / x86_64 设备或模拟器；x86_64 需要 LLVM 22+ |
+| `npm run test:ci -- openharmony` | ARM64 HAP 构建、安装、ArkUI 交互与截图像素验证 | Linux x86_64、OpenHarmony API 23 SDK、QEMU、Oniro ARM64 模拟器 |
 | `npm run test:ci -- harmony` | smoke 和主示例的构建、安装、UI 验收 | 已配置 DevEco 工具的主机、API 21 SDK、LLVM、已连接模拟器/已签名设备 |
 
 Web 测试首次运行前执行 `npx playwright install --with-deps webkit`，安装锁定版本的浏览器和 Linux 系统库。测试使用无头 WebKit 和本地 HTTP 资源服务，无需 Xcode 或桌面会话。
@@ -50,7 +51,7 @@ Apple 必跑项包含 `ios-linux`、`macos-linux` 和[两项原生渲染检查](
 
 本地 `ios` 和 `macos` 套件仍覆盖完整 AOT 集成、XCUITest、拖拽、文本测量和 DevTools 等额外场景。下方功能覆盖表包含这些本机套件，CI 的原生截图检查只验证指定场景。
 
-HarmonyOS 的设备执行需要自托管 runner：
+[OpenHarmony 渲染测试](#linux-上的-openharmony-渲染测试)每次都在 GitHub 托管的 Ubuntu 上运行。只有可选的商业 HarmonyOS 设备测试需要自托管 runner。
 
 | 平台 | Runner 标签 | 工具与设备 | 仓库 Actions 变量 |
 | --- | --- | --- | --- |
@@ -93,19 +94,19 @@ Harmony 验收报告中的 `blocked` 会使全量设备套件失败，避免把�
 新增回归优先放在所属包的 `test/` 或原生测试 target 中。新增 JS 浏览器入口须加入 `scripts/testing/suites.mjs` 的 `browserSuites`。可选 Wasm 浏览器入口登记在 `wasmBrowserSuites`，先执行 `npm run build:core:wasm`，再用 `node scripts/test-web-extensions.mjs <入口>` 手动运行。新增独立测试脚本须加入 suite；先用本地 suite 验证，再确认 Actions 中存在对应日志。
 
 
-## Linux 上的 OpenHarmony 实验
+## Linux 上的 OpenHarmony 渲染测试
 
-[OpenHarmony Linux experiment](../../.github/workflows/openharmony.yml) 在 `experiment/linux-apple-ci` 分支 push、手动触发或被其他工作流调用时运行。它使用 GitHub 托管的 `ubuntu-24.04`，无需自建 runner 或 macOS。实验通过前，保留 `Tests` 中原有的可选 HarmonyOS 设备任务。
+`Tests` 在分支 push、非发布 tag push、PR、手动运行和 `Publish` 发布前验证时都调用 [OpenHarmony Linux](../../.github/workflows/openharmony.yml)。`openharmony` 任务使用 GitHub 托管的 `ubuntu-24.04`，无需配置 `ANSERONUI_HARMONY_LINUX_CI`。任务失败、取消、跳过或缺少结果都会阻止 `Full test gate` 通过，发布流程也会停止。
 
-`npm run test:ci -- openharmony` 从当前 checkout 编译 Harmony smoke TSX、AOT Core 和生产 C++/ArkTS renderer，离线测试签名后安装到 Oniro OpenHarmony 模拟器。检查初始布局、原生点击后计数文本及其截图区域的像素变化、受控输入、路由参数和返回后的状态保留，并保存布局与截图。套件失败会阻断该实验工作流，构建成功不能单独作为渲染验收通过。
+`npm run test:ci -- openharmony` 从当前 checkout 编译 Harmony smoke TSX、AOT Core 和生产 C++/ArkTS renderer，离线测试签名后安装到 Oniro OpenHarmony 模拟器。检查初始布局、原生点击后计数文本及其截图区域的像素变化、受控输入、路由参数和返回后的状态保留，并保存布局与截图。只有构建和模拟器上的渲染检查全部成功，任务才会通过。
 
 - 使用 OpenHarmony 6.1 API 23 SDK 构建 ARM64 HAP，最低 API 21。在 Oniro `v7.0.7`、OpenHarmony API 26 ARM64 guest 中执行。
 - Ubuntu x86_64 通过 QEMU TCG 模拟 ARM64，冷启动最长等待 30 分钟。此路径不用于评估真机性能。
 - 模拟器下载地址与 SHA-256 固定。缓存仅保存校验后的 ZIP，每次重新解压 guest。Oniro CLI 从固定 Git commit 构建。SDK 安装器验证官方归档校验和。
-- `ANSERONUI_OPENHARMONY_CI=1` 仅允许实验使用 API 23 SDK。原有 HarmonyOS 构建仍要求 API 21。测试使用 `.verification/openharmony/app/` 独立项目，不改写应用模板或真机示例。
+- 工作流在 OpenHarmony 任务内设置 `ANSERONUI_OPENHARMONY_CI=1`，要求使用 API 23 SDK。原有 HarmonyOS 构建仍要求 API 21。测试使用 `.verification/openharmony/app/` 独立项目，不改写应用模板或真机示例。
 - Linux 前置工具包括 Node 24、JDK 17、LLVM 22、QEMU ARM64、python3-pil、Oniro CLI 与 OpenHarmony SDK。工作流负责安装。自备环境还需配置 `HARMONY_NATIVE_SDK`、`OHOS_BASE_SDK_HOME`、`HARMONY_HDC`、`HARMONY_HVIGOR`、`HARMONY_OHPM`、`HARMONY_NODE_HOME` 和 `HARMONY_LLVM_CLANG`，具体路径见工作流。
 
-`.verification/tests/openharmony/results.json` 记录套件步骤，`.verification/openharmony/renderer.json` 记录实际交互检查，`emulator.json` 记录 guest 信息。Artifacts 只上传报告、布局、截图和日志，排除 SDK、系统镜像、签名密钥及生成工程。
+`.verification/tests/openharmony/results.json` 记录套件步骤，`.verification/openharmony/renderer.json` 记录实际交互检查，`emulator.json` 记录 guest 信息。`test-openharmony-linux` 只上传报告、布局、截图和日志，排除 SDK、系统镜像、签名密钥及生成工程。
 
 OpenHarmony 6.1 SDK 缺少 ShareKit，生成测试工程时一同移除分享能力声明与调用代码，保留其他系统服务实现。OpenHarmony 结果覆盖其开源系统上的 ArkUI renderer。商业 HarmonyOS 专属服务、授权配额、相机、蓝牙、NFC、真机 GPU 行为和性能仍需对应系统或设备验收，报告单列未覆盖范围。
 
@@ -120,7 +121,7 @@ Actions 上传 `test-*` artifacts。另有 `idroid-ios` 和 `embercore-macos`，
 每端在同一个场景中批量验收这些断言。一次失败可能导致该端整组缺少通过证据。每项标识必须恰好出现一次。运行前后源码摘要不一致、整套测试失败、缺项或重复均无法通过严格汇总。报告保存在 `.verification/contracts/report.json`。Native 和 Wasm 套件还用相同的计数器输入比较 JS 参考实现的初始及更新节点、布局和跳转参数。
 
 
-- `npm run test:contracts -- --platform web` 使用实际平台套件。`npm run test:contracts -- --all --strict` 串行运行五端。`npm run test:contracts:report -- --strict` 只汇总同一源码和契约版本的本地报告。缺少平台或报告过期时严格验收失败。PR 继续按现有条件跳过 HarmonyOS。
+- `npm run test:contracts -- --platform web` 使用实际平台套件。`npm run test:contracts -- --all --strict` 串行运行五端。`npm run test:contracts:report -- --strict` 只汇总同一源码和契约版本的本地报告。缺少平台或报告过期时严格验收失败。PR 跳过商业 HarmonyOS 设备测试，仍执行 OpenHarmony 渲染测试。
 - `npm run test:mutation` 在独立 Vitest 进程中变换源码，检查指定故障能否被行为断言发现。`-- --full` 增加变异。`npm run test:differential` 运行扩展随机种子。报告在 `.verification/tests/unit/mutation`。
 - 安装 elan 后运行 `elan toolchain install leanprover/lean4:v4.33.1`，或把同版本 Lean 发行包解压到 `.verification/lean`。执行 `npm run test:ci -- formal` 验证无界协议模型及实现回放。CI 独立运行并纳入 Full test gate。
 - [协议模型](../../formal/Protocol.lean) 假设输入已通过协议校验。自然数表示未溢出的标识符，ACK 抽象成功的 FinalizeRender 往返，重放允许返回已完成结果。证明覆盖模型的安全性质。实际 TS 的整数范围、传输时序和原生执行仍需运行时测试。

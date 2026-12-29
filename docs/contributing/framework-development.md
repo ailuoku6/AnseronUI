@@ -153,7 +153,7 @@ AnseronUI 自有代码采用 MIT。第三方许可见根目录 `THIRD_PARTY_NOTI
 
 [Publish 工作流](../../.github/workflows/publish.yml) 使用 GitHub 托管的 Ubuntu runner 和 Node.js 24。推送 `v*` 标签时自动触发，也可以在仓库 Actions → Publish → Run workflow 手动触发。标签触发时，标签去掉 `v` 后必须与根目录 `package.json` 的版本完全相同。
 
-工作流先校验 tag 与包版本，再调用 [Tests 工作流](../../.github/workflows/tests.yml)，测试与发布使用同一 ref 的源码。共享测试、布局、Native/Wasm、Web、iOS、macOS、Android 构建与模拟器测试全部完成且成功后，才启动发布 job。HarmonyOS 可跳过；实际运行后失败或取消仍会阻止发布。必跑任务缺失或跳过也会阻止发布。`v*` tag 不会另启一轮独立 Tests，以免重复占用 runner。
+工作流先校验 tag 与包版本，再调用 [Tests 工作流](../../.github/workflows/tests.yml)，测试与发布使用同一 ref 的源码。共享测试、布局、Native/Wasm、Web、iOS、macOS、Android 构建与模拟器测试、OpenHarmony 的 ARM64 模拟器渲染测试全部成功后，才启动发布 job。商业 HarmonyOS 设备测试可跳过，实际运行后失败或取消仍会阻止发布。必跑任务缺失或跳过也会阻止发布。`v*` tag 不会另启一轮独立 Tests，以免重复占用 runner。
 
 发布 job 下载同一次运行的 `test-consumer` 产物，核对版本、两种安装场景的结果和归档的 SHA-512 摘要。检查通过后，直接执行 `npm publish <已验证的归档> --access public --provenance`。只有发布 job 获取 npm Trusted Publishing 所需的 OIDC 权限。
 

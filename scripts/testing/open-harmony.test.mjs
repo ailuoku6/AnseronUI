@@ -81,7 +81,17 @@ test('OpenHarmony omits ShareKit capability and invocation but retains other ser
   }
 });
 
-test('the Linux experiment runs a registered runtime suite and retains diagnostic evidence', () => {
+test('Tests always requires OpenHarmony independently of the optional HarmonyOS device', () => {
+  const { jobs } = parse(readFileSync('.github/workflows/tests.yml', 'utf8'));
+  assert.deepEqual(jobs.openharmony, { uses: './.github/workflows/openharmony.yml' });
+  assert.ok(jobs.complete.needs.includes('openharmony'));
+  const workflow = parse(readFileSync(jobs.openharmony.uses, 'utf8'));
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_call']);
+  assert.equal(workflow.concurrency, undefined);
+  assert.equal(workflow.jobs.renderer.if, undefined);
+});
+
+test('OpenHarmony on Ubuntu runs the registered runtime suite and retains diagnostic evidence', () => {
   const workflow = parse(readFileSync('.github/workflows/openharmony.yml', 'utf8'));
   const job = workflow.jobs.renderer;
   assert.equal(job['runs-on'], 'ubuntu-24.04');
@@ -90,9 +100,13 @@ test('the Linux experiment runs a registered runtime suite and retains diagnosti
   assert.match(install.run, /export ONIRO_CMD_TOOLS_PATH="\$RUNNER_TEMP\/command-line-tools"/);
   assert.match(install.run, /export ONIRO_SDK_ROOT_DIR="\$RUNNER_TEMP\/setup-ohos-sdk"/);
   assert.equal(job.env.ONIRO_CMD_TOOLS_PATH, undefined);
-  assert.ok(job.steps.some(step => step.run === 'npm run test:ci -- openharmony'));
+  const runtime = job.steps.find(step => step.run === 'npm run test:ci -- openharmony');
+  assert.equal(runtime.if, undefined);
+  assert.equal(runtime['continue-on-error'], undefined);
   assert.ok(job.steps.some(step => step.with?.ref === '815e2f150314b6791389adc7e72fe5e926132df6'));
   const upload = job.steps.find(step => step.with?.name === 'test-openharmony-linux');
+  assert.equal(upload.if, 'always()');
+  assert.ok(upload.with.path.includes('.verification/tests/openharmony/'));
   assert.ok(upload.with.path.includes('.verification/openharmony/*.jpeg'));
   assert.ok(!upload.with.path.includes('emulator/'));
   assert.ok(suites.openharmony.some(step => step.includes('scripts/test-openharmony.mjs')));

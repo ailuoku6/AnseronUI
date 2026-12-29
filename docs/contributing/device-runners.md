@@ -1,6 +1,6 @@
 # 设备测试 runner 接入
 
-Android 设备测试由 GitHub 托管 Ubuntu runner 自动创建 API 35 x86_64 模拟器，使用 KVM 加速，每次 push 和 PR 执行，无需注册 runner 或设置 `ANSERONUI_ANDROID_CI`。本页的自托管接入步骤用于 HarmonyOS。测试入口与报告见[自动测试](testing.md)。
+Android 设备测试由 GitHub 托管 Ubuntu runner 自动创建 API 35 x86_64 模拟器，使用 KVM 加速，每次 push 和 PR 执行，无需注册 runner 或设置 `ANSERONUI_ANDROID_CI`。OpenHarmony 渲染测试也在托管 Ubuntu 上必跑，由 QEMU 启动 Oniro ARM64 模拟器。本页的自托管接入步骤仅用于可选的商业 HarmonyOS 设备测试。测试入口与报告见[自动测试](testing.md)。
 
 ## 准备公共工具
 

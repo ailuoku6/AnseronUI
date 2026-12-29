@@ -95,6 +95,9 @@ jobs:
   macos:
     uses: ./.github/workflows/embercore.yml
 
+  openharmony:
+    uses: ./.github/workflows/openharmony.yml
+
   runtime:
     name: ${{ matrix.suite }} runtime
     runs-on: ubuntu-24.04
@@ -179,7 +182,7 @@ jobs:
             examples/native/android/app/build/outputs/apk/
           if-no-files-found: warn
 
-  # HarmonyOS still needs a configured device runner. Android uses a hosted AVD.
+  # Only the optional HarmonyOS suite needs a device runner. OpenHarmony runs on hosted Ubuntu.
   device-config:
     name: Check device runner configuration
     runs-on: ubuntu-latest
@@ -306,7 +309,7 @@ jobs:
   complete:
     name: Full test gate
     if: always()
-    needs: [unit, consumer, formal, runtime, ios, macos, android-build, device-config, android, harmony]
+    needs: [unit, consumer, formal, runtime, ios, macos, openharmony, android-build, device-config, android, harmony]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
