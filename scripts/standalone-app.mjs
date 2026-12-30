@@ -112,7 +112,7 @@ export function createStandalone(targetPath, { name, applicationId, force = fals
   const scripts = {
     setup: `${forward} setup`, check: `${forward} check`, typecheck: `${forward} typecheck`,
     'contracts:draft': `${forward} prove --draft`, 'contracts:write': `${forward} prove --write-contracts`,
-    'prove:ci': `${forward} prove --ci`,
+    'prove:ci': `${forward} prove --ci`, 'prove:certify': `${forward} prove --certify`,
     prove: `${forward} prove`, simulate: `${forward} simulate flows/home.flow.yaml`, verify: `${forward} verify`,
     devtools: `${forward} devtools`,
     'dev:web': `${forward} dev web`,

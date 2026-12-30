@@ -4,6 +4,8 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdtempSync, mkdirSync } from 'node:fs';
 import { resolve, delimiter } from 'node:path';
 import assert from 'node:assert/strict';
+import * as provider from 'ts2lean';
+const next = provider.certificateFeatures?.includes('safeInteger');
 const local = resolve('.verification/lean/bin');
 const ts2leanVersion = JSON.parse(readFileSync('package.json', 'utf8')).dependencies.ts2lean;
 const engine = 'ts2lean@' + ts2leanVersion;
@@ -59,6 +61,11 @@ if (process.argv[2] !== 'replay') {
   for (const report of reports) {
     assert.equal(report.coverage.compiler.fullTSXCompiler, false);
     const pages = report.proofs.filter((p) => p.kind === 'tsx');
+    if (next && pages.length) {
+      assert.equal(report.coverage.compiler.lowering.status,'verified');
+      assert.equal(report.coverage.compiler.lowering.selected,pages.length);
+      assert(pages.every((p,i) => p.lowering === 'Lowering.artifact'+i));
+    }
     for (const page of new Set(pages.map((p) => p.file))) {
       assert.deepEqual(
         pages.filter((p) => p.file === page).map((p) => p.mode),
@@ -74,6 +81,20 @@ if (process.argv[2] !== 'replay') {
     assert.equal(summary.provider, 'ts2lean');
     assert.equal(summary.providerVersion, ts2leanVersion);
     const detail = JSON.parse(readFileSync(resolve(root, summary.artifacts, 'report.json'), 'utf8'));
+    if (id === 'interval') {
+      assert.equal(summary.backend,'defineRules');
+      assert.equal(detail.schema,'ts2lean.report/1');
+      assert.equal(detail.proofs.length,1);
+      assert.equal(detail.proofs[0].symbolic.extension,summary.id);
+      assert.equal(detail.ok,summary.status==='verified');
+      if(detail.ok) assert(detail.proofs[0].theorems.includes('RuleCert.product_range'));
+      return summary;
+    }
+    {
+      assert.equal(summary.backend,'defineRules');
+      assert.deepEqual(summary.rules,detail.rules);
+      assert.equal(detail.rules.ok, !report.proofs.some(p=>p.kind==='resource' && p.witness));
+    }
     assert.equal(detail.schema, 'ts2lean.extension/1');
     assert.equal(detail.extension, summary.id);
     assert.equal(detail.status, summary.status);
@@ -93,21 +114,16 @@ if (process.argv[2] !== 'replay') {
   assert.equal(scheduling.fullHostScheduler, false);
   assert.equal(scheduling.fullPromises, false);
   assert.equal(discovery.productionGraphComplete, false);
-  const { certificate } = await import('../agent/prove.mjs');
-  const src = [
-    ['element', 0, 0],
-    ['element', 1, 0],
-    ['context', 2, 2],
-  ];
-  const obligation = (out) =>
-    'import Compiler\nopen Translation\ntheorem checkArtifact {σ : Type} ' + certificate({ src, out }) + '\n';
-  lake(['env', 'lean', '--stdin'], obligation(src));
-  for (const out of [
-    [src[1], src[0], src[2]],
-    [...src.slice(0, 2), ['context', 2, 1]],
-  ]) {
-    assert.throws(() => lake(['env', 'lean', '--stdin'], obligation(out)), /rfl.*failed/);
+  const src = [['element:0', 0], ['element:1', 0], ['context:2', 2]];
+  async function lowering(target) {
+    const batch = provider.defineRules({mode:'model',apiVersion:1,id:'anseronui.application',
+      rules:[{id:'checkArtifact',kind:'lowering',source:src,target}]});
+    const report = await provider.verifyModelRules(batch, {out:dir,lean:lake(['env','which','lean']).trim()});
+    return report.status;
   }
+  assert.equal(await lowering(src),'verified');
+  for (const out of [[src[1],src[0],src[2]],[...src.slice(0,2),['context:2',1]]])
+    assert.equal(await lowering(out),'unknown');
   const obligations = reports[2].proofs.filter((p) => p.kind === 'property');
   assert.deepEqual(
     obligations.map((p) => p.name),
@@ -131,15 +147,20 @@ if (process.argv[2] !== 'replay') {
   assert.equal(reports[2].coverage.business.arbitraryTypeScript, false);
   for (const proof of obligations) {
     assert.equal(proof.engine, engine);
+    {
+      assert.equal(proof.ts2lean.input,proof.history?'adapted':'source');
+      assert.equal(proof.ts2lean.symbolic.extension,proof.name==='invoice'?'anseronui.interval':'anseronui.application');
+    }
     assert.equal(proof.ts2lean.version, ts2leanVersion);
-    assert.equal(proof.ts2lean.status, proof.name === 'invoice' ? 'emitted' : 'verified');
+    assert.equal(proof.ts2lean.status, 'verified');
     assert(proof.ts2lean.theorems.length > 0);
     if (proof.history) {
       assert(proof.ts2lean.induction);
       assert(proof.ts2lean.theorems.some(n => n.endsWith('_invariant')));
     }
   }
-  assert.equal(obligations[0].ts2lean.additionalProof, 'Business.product');
+  assert.equal(obligations[0].ts2lean.additionalProof,
+    'RuleCert.product_range');
   assert.deepEqual(obligations.find((p) => p.model === 'page').events, [
     'add.onClick',
     'remove.onClick',
@@ -351,6 +372,111 @@ if (process.argv[2] !== 'replay') {
   assert.equal(repaired.contracts.ui.length,2);
   writeFileSync(dir+'/business-ci.json',JSON.stringify({uncovered,brokenStock,repaired},null,2));
   console.log('Business CI rejected missing rules and a negative stock witness, then verified the repair.');
+  // Require both the ordinary check and a certificate in a mixed application.
+  const amount = demo + '/src/amount.ts';
+  const twice = 'export function twice(x: bigint) { return x + x }';
+  writeFileSync(amount, twice);
+  draft.rules.push({id:'billing.twice', requirement:'Double the input', file:'src/amount.ts', name:'twice',
+    signature:'export function twice(x: bigint)', ensures:['result === x + x'], certify:true});
+  writeFileSync(policy,JSON.stringify(draft));
+  businessCommand(0,'--write-contracts');
+  const certified = check(0);
+  assert.equal(certified.coverage.business.contracts.verified,3);
+  assert.equal(certified.coverage.business.certificates.verified,1);
+  assert.equal(certified.contracts.targets.find(t => t.name === 'twice').certificate,'verified');
+  stock.certify = true;
+  writeFileSync(policy,JSON.stringify(draft));
+  if (next) {
+    const numeric = check(0);
+    assert.equal(numeric.coverage.business.certificates.verified,2);
+    assert.equal(numeric.contracts.targets.find(t => t.name === 'remaining').certificate,'verified');
+    writeFileSync(logic,readFileSync(logic,'utf8').replace('return stock < requested ? 0 : stock - requested;',
+      'return stock < requested ? 0 : stock - requested + (0.5 - 0.5);'));
+  }
+  const denied = check(1);
+  assert.equal(denied.contracts.targets.find(t => t.name === 'remaining').status,'uncertified');
+  assert.equal(denied.coverage.business.contracts.verified,2);
+  if (next) {
+    const path = demo+'/src/events.ts';
+    const source = [
+      'function init(){return 0n}',
+      '/** @requires s>=0n @prove r=>r>=0n */',
+      'export function step(s:bigint,e:boolean){return e?s+1n:0n}',
+      '/** @prove r=>r===x */',
+      'export function identity(x:number){return x}',
+    ].join('\n');
+    const events = status => businessCommand(status,'--certify','--file','src/events.ts','--compose','--induct','step=init');
+    writeFileSync(path,source);
+    const combined = events(0);
+    assert.equal(combined.coverage.business.certificates.composition.claims.length,2);
+    assert(combined.proofs[0].ts2lean.induction);
+    writeFileSync(path,source.replace('return 0n','return -1n'));
+    assert.equal(events(1).coverage.business.certificates.composition,undefined);
+    const region = [
+      'declare function take():bigint',
+      'declare function drop(h:bigint):void',
+      '/** @prove r=>r===x */',
+      'export function use(x:bigint){const h=take();const alias=h;drop(alias);return x}',
+    ].join('\n');
+    const ownership = status => businessCommand(status,'--certify','--file','src/events.ts','--resource','take=drop');
+    writeFileSync(path,region);
+    assert(ownership(0).proofs[0].ts2lean.theorems.some(t=>t.endsWith('_ownership')));
+    writeFileSync(path,region.replace('drop(alias);',''));
+    assert.equal(ownership(1).proofs[0].ts2lean.certificate.kernelChecked,false);
+    writeFileSync(dir+'/composition.json',JSON.stringify(combined,null,2));
+  } else {
+    assert(businessCommand(1,'--certify','--file','src/amount.ts','--compose').diagnostics.some(d=>d.code==='SOURCE_PROOF_FAILED'));
+  }
+
+  const charge = demo + '/src/charge.ts';
+  writeFileSync(charge, [
+    "import {twice as double} from './amount.js';",
+    '/** @prove r => r === (enabled ? x + x : 0n) */',
+    'export function charge(x: bigint, enabled: boolean) { return enabled ? double(x) : 0n }',
+  ].join('\n'));
+  const certify = (status, ...args) => businessCommand(status,'--certify','--file','src/charge.ts',...args);
+  const linked = certify(0);
+  const entry = linked.proofs[0].ts2lean;
+  const [dependency,root] = entry.certificate.functions;
+  assert(entry.certificate.kernelChecked && entry.theorems.includes(root.translation));
+  assert(dependency.key.endsWith('src/amount.ts#twice') && entry.theorems.includes(dependency.claims[0].theorem));
+  const moduleDir = resolve(demo,entry.artifacts);
+  const downstream = moduleDir + '/Consumer.lean';
+  writeFileSync(downstream, 'import F0\n#check ' + root.claims[0].theorem + '\n');
+  const imported = spawnSync('lean', [downstream], {cwd:moduleDir,encoding:'utf8',env:{...env,LEAN_PATH:moduleDir}});
+  assert.equal(imported.status,0,imported.stdout+imported.stderr);
+  writeFileSync(amount,readFileSync(amount,'utf8').replace('return x + x','return x - x'));
+  const mutation = certify(1).proofs[0].ts2lean;
+  assert.equal(mutation.certificate.kernelChecked,false);
+  assert.notEqual(mutation.certificate.functions[0].sha256,dependency.sha256);
+  assert.equal(mutation.leanModule,undefined);
+  writeFileSync(amount,'/** @requires x >= 0n @prove r => r === x + x */\n' + twice);
+  assert.equal(certify(1).proofs[0].status,'unknown');
+
+  const proofFile = demo + '/trusted.json';
+  writeFileSync(charge,'/** @requires b !== 0n @prove r => r === a */\nexport function reconstruct(a: bigint,b: bigint){return (a/b)*b + a%b}');
+  writeFileSync(proofFile,JSON.stringify({'src/charge.ts#reconstruct#0':'exact decide_eq_true (Int.tdiv_mul_add_tmod x0 x1)'}));
+  assert(certify(0,'--proofs',proofFile).proofs[0].ts2lean.certificate.kernelChecked);
+  writeFileSync(proofFile,JSON.stringify({'src/charge.ts#reconstruct#0':'sorry'}));
+  assert(certify(1,'--proofs',proofFile).diagnostics.some(d => d.code === 'SOURCE_PROOF_FAILED'));
+
+  const inspectOwner = (status, ...args) => businessCommand(status,'--memory','--strict','--file','src/owner.ts',...args);
+  const owner = demo + '/src/owner.ts';
+  writeFileSync(owner,'export function run(item:{n:bigint}){ const t=setTimeout(()=>item.n,1); clearTimeout(t); }');
+  const safe = inspectOwner(0,'--target-object','item','--max-live','1');
+  assert(safe.coverage.resources.complete);
+  assert.deepEqual(safe.proofs.map(p => p.model), ['heapReachability','capacity','lexical']);
+  const peak = inspectOwner(1,'--max-live','0');
+  assert(peak.diagnostics.some(d => d.code === 'CAPACITY_EXCEEDED'));
+  assert(peak.proofs.some(p => p.model === 'lexical' && p.status === 'verified'));
+  writeFileSync(owner,'export function run(item:{n:bigint}){ return {item} }');
+  const retained = inspectOwner(1,'--target-object','item');
+  assert(retained.diagnostics.some(d => d.code === 'OBJECT_RETAINED'));
+  writeFileSync(owner,'export function run(item:{n:bigint}){ return {...item} }');
+  assert.equal(inspectOwner(0,'--target-object','item').coverage.resources.verified,1);
+  assert.equal(inspectOwner(1,'--target-object','other').coverage.resources.unsupported,1);
+  writeFileSync(dir+'/source-proofs.json',JSON.stringify({certified,denied,linked,mutation,safe,peak,retained},null,2));
+  console.log('Verified cross-module certificates, rejected stale contracts, retained objects and peak handle overflow.');
   const fixture = dir + '/Invalid.ts';
   writeFileSync(
     fixture,
@@ -388,16 +514,29 @@ if (process.argv[2] !== 'replay') {
   );
   assert.equal(negative.status, 1, negative.stdout);
   const mixedReport = JSON.parse(negative.stdout);
-  assert.equal(extension(mixedReport, 'application').status, 'unknown');
+  assert.equal(mixedReport.ok, false);
   const mixed = mixedReport.proofs;
   assert.deepEqual(mixed.map(p => p.status),
     ['failed', 'failed', 'verified', 'verified', 'unsupported', 'verified', 'failed', 'failed',
      'verified', 'failed', 'verified', 'failed']);
-  assert(mixed.slice(0,-2).every(p => p.engine === engine));
-  assert(mixed.slice(-2).every(p => p.engine === 'Business.lean'));
+  assert(mixed.every(p => p.engine === engine));
+  assert(mixed.slice(-2).every(p => p.ts2lean.symbolic.extension === 'anseronui.application'));
+  assert.equal(mixed.at(-1).ts2lean.status, 'counterexample');
   assert.equal(mixed[9].ts2lean.violation, 'CONTRACT_FAILED');
   assert.equal(mixed[0].ts2lean.witness.x, '0');
   assert.equal(mixed[7].ts2lean.status, 'vacuous');
+  const wide = dir + '/Wide.ts';
+  writeFileSync(wide, [
+    '/** @domain 0 10000 @prove result >= 0 && result <= 10000 */',
+    'export async function get(p:Promise<number>){try{return await p}catch{return 0}}',
+    '/** @domain 0 10000 @prove result < 1 */',
+    'export async function bad(p:Promise<number>){try{return await p}catch{return 0}}',
+  ].join('\n'));
+  const checkWide = spawnSync(process.execPath, ['scripts/anseronui.mjs', 'prove', '--file', wide, '--json'], {encoding:'utf8',env});
+  assert.equal(checkWide.status,1,checkWide.stdout+checkWide.stderr);
+  const wideProofs = JSON.parse(checkWide.stdout).proofs;
+  assert(wideProofs.every(p => p.ts2lean.input==='source' && p.ts2lean.symbolic.extension==='anseronui.application'));
+  assert.deepEqual(wideProofs.map(p => p.ts2lean.status), ['verified','counterexample']);
   const nativeFile = dir + '/Native.ts';
   const nativeSource = [
     '/** @prove r => r === x + 1n */',

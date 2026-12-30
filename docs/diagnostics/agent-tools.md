@@ -115,6 +115,49 @@ npx anseronui prove --file src/pricing.ts --json
 
 工具会拒绝明显的占位条件。它无法从自然语言判断形式化条件是否充分，也无法证明不同写法语义等价。检查者需核对参数类型、调用方前提、业务边界和遗漏的需求。
 
+### 验证跨模块翻译证书
+
+把需要单独核验的计算放进具名顶层函数。例如，在 `src/amount.ts` 中定义金额翻倍规则。
+
+```ts
+/** @prove result => result === x + x */
+export function twice(x: bigint) { return x + x }
+```
+
+```sh
+npm run prove:certify -- --file src/amount.ts --json
+```
+
+已有应用可用 `npx anseronui prove --certify --file src/amount.ts --json`。命令以选定文件中的契约为入口，沿导入和别名重新检查依赖函数、调用前提和后置条件。查看 `proofs[].ts2lean.certificate` 的 `kernelChecked`、源码摘要和定理映射。`ts2lean.leanModule` 指向本次生成的可导入 `.olean` 文件。
+
+要让 CI 强制检查某个函数，在 `business.contracts.json` 对应规则中加上 `"certify": true`。运行 `npm run prove:ci` 后，普通业务证明和翻译证书都须通过。查看 `coverage.business.certificates` 和 `contracts.targets[].certificate`。带 `--baseline` 的检查允许增加证书要求，禁止取消已有要求。
+
+SDK 要求支持 `defineRules`、符号规则和模型规则的 ts2lean 版本。Lean 从规范化的类型化表达式开始证明执行结果与生成的函数一致。TypeScript 解析、符号绑定和表达式提取仍需信任。
+
+单独验证时可显式传入 `--proofs trusted.json`。JSON 对象以 `src/amount.ts#twice#0` 这类键指定应用相对路径、函数名和从 0 开始的后置条件序号，值为 Lean 策略代码。只加载审阅过的文件，策略可以执行代码。CI 不自动加载它。
+
+#### 带扩展证书能力的 TSLean 构建
+
+先看 `coverage.business.certificates.providerFeatures`。本地开发版可通过以下命令检查首页安全整数、合并入口证明、验证事件序列或资源配对。请按实际文件和函数名选择命令。缺少显式请求的能力会报错。
+
+```sh
+npm run prove:certify -- --file src/pages/home.tsx --compose
+npm run prove:certify -- --file src/events.ts --induct step=init
+npm run prove:certify -- --file src/session.ts --resource take=drop
+```
+
+| 能力 | 实际检查的范围 |
+| --- | --- |
+| `safeInteger`、`data` | `number` 参数和运算结果限安全整数，除法须整除。支持普通记录、元组和稠密标量数组。下标越界、溢出和不受支持的分数无法获证 |
+| `iteration` | 单整数变量的 `while` 需要 `@invariant` 和 `@decreases`。单参数直接尾递归用参数作为下降量。首条后置条件给出候选返回值。Lean 证明终止和退出结论 |
+| `composition` | `--compose` 重新导入本次核验的模块。查看 `coverage.business.certificates.composition` 中的合取定理和 `Combined.olean` |
+| `region` | 局部标量字段的别名读写。显式指定的同文件资源声明须满足无参申请新句柄、单参同步释放、操作不抛错。检查多个别名是否恰好释放一次 |
+| `settled` | 单个标量 Promise 的 `try`、`await` 与无绑定 `catch`，以及条件抛错。不覆盖挂起任务、任意回调或并发调度 |
+| `events` | 从无参初始函数出发，验证同步的 `step(state, event)` 对任意有限串行事件序列保持前提。事件限布尔值或 `bigint` |
+| `lowering` | 在普通 `prove` 的 `coverage.compiler.lowering` 查看 TSX 源描述符树和独立解码的目标栈指令是否一致。信任两侧提取、模板解码和共享操作符表 |
+
+三个开关只用于单独的 `--certify` 检查。业务 CI 的 `certify: true` 仍要求常规证明也能覆盖该函数。请在 CI 和开发机上使用同一构建。
+
 ### 用报告指导修复
 
 新建应用的[首页计数器](../getting-started/pages.md#首页)有一个 `increment` 函数。`@requires` 把输入限定为 0 到 1,000,000 之间的整数，包含两端。`@prove` 要求返回值比输入恰好多 1。
@@ -169,6 +212,22 @@ export async function send(input: Promise<void>) {
 - 查看 `proofs[].paths` 的行号与事件。反例的 `witness.index` 从 0 开始。`RESOURCE_LEAK` 表示退出仍持有，`WRONG_HANDLE` 表示取消了其他句柄，`DOUBLE_RELEASE` 和 `USE_AFTER_RELEASE` 表示释放后再次操作，`RESOURCE_ESCAPE` 表示句柄或捕获它的闭包离开作用域。即使宿主支持重复取消或页面销毁兜底，模型仍要求当前作用域恰好释放一次。
 - 反例或零份证书会使命令失败。未支持的循环、动态调用、跨回调转移或超过 128 条路径的分析会报告 `UNSUPPORTED_RESOURCE`。部分覆盖时默认告警，`--strict` 会失败。用 `coverage.resources` 查看已验证、反例和未支持数量。`complete` 仅针对识别出的资源作用域。
 - 分支采用保守近似，反例可能包含实际不可达的分支。模型信任 AST 提取、稳定的普通绑定、原子申请、不会抛错的释放和原生读取回调注册、Promise 最终结算及框架执行清理。它不检查任意第三方 API、无限等待、缓存增长、原生内存或实际 GC 回收。
+
+#### 检查对象滞留和峰值句柄数
+
+将以下函数保存为 `src/owner.ts`，运行 `npm run prove -- --memory --strict --file src/owner.ts --target-object item --max-live 1 --json`。
+
+```ts
+export function run(item: { n: bigint }) {
+  const t = setTimeout(() => item.n, 1);
+  clearTimeout(t);
+}
+```
+
+- `--target-object item` 用 `heapReachability` 检查退出时建模的根是否仍能到达参数对象。将函数体换成 `return { item }` 会报告 `OBJECT_RETAINED`。
+- `--max-live 1` 用 `capacity` 检查同时持有的句柄数。把上限改成 0 会报告 `CAPACITY_EXCEEDED`，即使最后已清理定时器。
+
+两个选项可分别使用，作用于指定文件的每个具名顶层函数。参数不存在或显式请求的检查不受支持时，命令失败。原有资源检查仍会执行。按 `coverage.resources.byModel` 查看各项结果。这些检查不推断真实 GC 时机、进程内存占用或所有宿主引用。
 
 #### 跨回调和批量清理
 
@@ -241,7 +300,7 @@ function remember(key: string, value: string) {
 
 ### 给业务逻辑写性质
 
-在顶层函数上写 JSDoc。默认使用随 SDK 安装的 [ts2lean 0.2.5](https://www.npmjs.com/package/ts2lean/v/0.2.5)。下面的函数在任何合法库存和出库量下都不会返回负数，也不会增加库存。
+在顶层函数上写 JSDoc。默认使用随 SDK 安装的 [ts2lean](https://www.npmjs.com/package/ts2lean)。下面的函数在任何合法库存和出库量下都不会返回负数，也不会增加库存。
 
 ```ts
 /**
@@ -255,9 +314,9 @@ export function remaining(stock: number, requested: number): number {
 }
 ```
 
-每条 `@prove` 都必须成立。箭头左侧的参数代表返回值，可以换名。验证器从函数体生成证明义务，不执行应用代码。原生契约还支持 `bigint`、`@pure`、`@modifies` 和带 `@invariant`、`@decreases` 的受支持循环。具体语法和模型见 [ts2lean 文档](https://www.npmjs.com/package/ts2lean/v/0.2.5)。
+每条 `@prove` 都必须成立。箭头左侧的参数代表返回值，可以换名。验证器从函数体生成证明义务，不执行应用代码。原生契约还支持 `bigint`、`@pure`、`@modifies` 和带 `@invariant`、`@decreases` 的受支持循环。具体语法和模型见 [ts2lean 文档](https://www.npmjs.com/package/ts2lean)。
 
-旧注解可继续使用。工具在本次证明目录内转换契约，保留原文件。它会将定长数组和数值范围转成前提，将页面更新器提取为状态转移，再交给 ts2lean 归纳。对于超出转换范围的旧契约，例如超过 32 项的定长数组、超过 128 个整数值的 Promise 负载域，仍用 `Business.lean`。验证失败后不会切换引擎重试。
+普通契约直接提交原始源码。状态转移和页面更新器会在证明目录中适配，保留原始文件。单个定长数组和展开后的符号变量总数各自最多 64。Promise 数值域直接由 ts2lean 检查。不能建模的输入报告失败，SDK 不会自行生成 Lean 证明重试。
 
 | 注解 | 含义 |
 | --- | --- |
@@ -357,7 +416,8 @@ export function Quantity() {
 - 普通模式的 `proofs` 为每个含 JSX 的文件及每个标注函数列出结果。只有 `verified` 代表通过。缺 Lean、零项证明、未支持语法、证明失败或静态检查错误都会导致非零退出。`artifacts` 指向本次证明目录。证明输入副本和描述符表含源码内容，请按业务源码管理。
 - 业务证书的 `model` 区分 `function`、`async`、`reducer` 和 `page`。`engine` 标明验证器。本地证书的 `theorem` 指向 `App.lean` 中的定理。`coverage.business.uncontractedDeclarations` 列出未单独声明契约的顶层具名函数声明。它不统计方法和箭头函数。
 - `ts2lean.artifacts` 指向原始报告和生成文件。`ts2lean.status` 保留原始结论。遇到 `counterexample` 时查看 `witness` 和 `violation`。遇到 `unknown` 时检查展开预算和 Lean 日志。`vacuous` 表示没有输入满足前提。这三种情况都会使业务校验失败。
-- 两个变量相乘时，工具可用 `Business.product` 补充区间证明。此时 `ts2lean.status` 为 `emitted`，只表示已生成证明义务。外层 `status` 为 `verified` 表示 Lean 已核验 `ts2lean.leanFile` 中的全部定理，并通过公理审计。
+- `ts2lean.symbolic` 记录目标规则，`ts2lean.input` 区分原始文件 `source` 和状态转移等适配文件 `adapted`。带有 `@domain` 的乘法可由 `RuleCert.product_range` 证明。
+- `extensions[].backend` 固定为 `defineRules`。模型证书的 `rules.violations` 列出已证明的违规目标，`rules.ok` 和应用 `ok` 一起决定能否通过。框架以固定源码摘要及有序定理清单核验已有 Lean 库。修改 SDK 模型时需要同时审阅两项摘要和模型假设。
 - 每个含 JSX 的文件各有四条证书。根据 `mode` 区分默认编译 `default`、关闭优化 `plain`、启用调试 `devtools` 和调试时关闭优化 `devtools-plain`。失败时按文件名和模式查 `contexts.json`。
 - 验证器分别读取源码和 `lowerTSX` 的实际输出。它核对标签、key、属性、子节点、表达式上下文、运行时导入、调试名称、模板和动态槽位。Lean 先证明任意有限描述符树编译成栈指令后保持结果，再核对本次输出与这套编译规则一致。key 按 JSX ABI 单独传递，模板静态字段允许提前构造。
 - 加 `--framework` 会从已安装的 SDK 重新提取规则，核对生成文件及外围 AST，重验协议、Module、Hooks、列表、对象与异常、Promise 和任务调度、脏节点发现与增量渲染模型。结果在 `framework` 中单列。

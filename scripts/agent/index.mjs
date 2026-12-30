@@ -352,9 +352,7 @@ export async function execute(command, arg, opts, { config, configPath }) {
       files,
       sdk,
       app,
-      opts.framework,
-      opts.memory,
-      opts.strict,
+      opts,
       options,
     );
   } finally { program.dispose(); }

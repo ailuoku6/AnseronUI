@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { parseSource } from '../agent/syntax.mjs';
 import { checkReplay, generate } from './generate-replay.mjs';
-import { properties } from '../agent/properties.mjs';
+import { properties as extract } from '../agent/properties.mjs';
+import { adaptContract, engine } from '../agent/ts2lean.mjs';
+import { modelBatch } from '../agent/extensions.mjs';
+import { version } from 'ts2lean';
+const properties = file => extract(file, undefined, adaptContract);
 import { translation } from '../agent/translation.mjs';
 
 const source = (code) => parseSource('view.tsx', code).file;
@@ -52,17 +56,12 @@ test('TSX validator compares child order, key, closures, enclosing control flow 
     assert.throws(() => check(mutant));
 });
 
-test('Pure app contracts generate bounded integer obligations without evaluating code', () => {
-  const parse = (body) =>
-    properties(
-      source('/**\n * @domain 0 10\n * @prove result > x\n */\nfunction next(x:number){return ' + body + '}'),
-    )[0];
-  const valid = parse('x+1');
+test('Pure app contracts select the original declaration without executing any code', () => {
+  const valid = properties(source('/** @domain 0 10 @prove result > x */\nfunction next(x:number){return x+1}'))[0];
   assert.deepEqual(valid.domain, [0, 10]);
-  assert.match(valid.statement, /9007199254740991/);
-  assert.match(valid.statement, /x0 \+ \(1 : Int\)/);
-  for (const value of ['fetch("test")', 'x as number', '0.3', 'x++'])
-    assert.match(parse(value).error, /Unsupported/);
+  assert.equal(valid.plan.syntax, 'expression');
+  assert.equal(valid.plan.fn.body.getText(), '{return x+1}');
+  assert(!('statement' in valid));
   assert.match(properties(source('/** @prove result */\nconst bad=()=>true;'))[0].error, /top-level/);
   assert.match(
     properties(source('/** @prove true); #eval "oops" */\nfunction bad(){return 1}'))[0].error,
@@ -139,50 +138,17 @@ test('Actual compiler variants preserve aliases, nested operand counts, slots an
   }
 });
 
-test('Business translation emits guarded arithmetic, data and termination obligations', () => {
-  const obligation = (params, body, tags = '') =>
-    properties(
-      source(
-        '/**\n * @domain -10 10\n * @prove result >= 0\n' +
-          tags +
-          ' */\nfunction app(' +
-          params +
-          '){' +
-          body +
-          '}',
-      ),
-    )[0];
-  const rem = obligation('x:number, y:number', 'if (y === 0) return 0; return x % y;');
-  assert.match(rem.statement, /Business\.remainder x0 x1/);
-  assert.match(rem.statement, /¬ \(x1 = \(0 : Int\)\).*→ \(x1 ≠ 0\)/);
-  const division = obligation('x:number', 'return x/3;');
-  assert.match(division.statement, /x0 % \(3 : Int\) = 0/);
-  assert.match(obligation('x:number', 'return x*x;').statement, /Business\.product/);
-  const index = obligation('xs:[number, number], i:number', 'return xs[i];');
-  assert.match(index.statement, /0 ≤ x2 ∧ x2 < 2/);
-  const recursion = obligation('x:number', 'return app(x);', ' * @unroll 1\n');
-  assert.match(recursion.statement, /False/);
-  assert.match(
-    obligation('x:number', 'while(true){let y=x;}return x;', ' * @unroll 0\n').statement,
-    /¬ True/,
-  );
-  assert.match(obligation('x:number', 'return x;', ' * @unroll 90\n').error, /unroll/);
+test('Rule selection retains arithmetic, array and termination inputs', () => {
+  for (const [body, product] of [['x*x',true], ['x%3',false], ['x/3',false], ['app(x)',false]]) {
+    const target = properties(source('/** @domain -10 10 @unroll 1 @prove result >= 0 */\nfunction app(x:number){return '+body+'}'))[0];
+    assert.equal(target.plan.product,product);
+    assert.equal(target.plan.unroll,1);
+    assert.deepEqual(target.claims,['result >= 0']);
+  }
 });
 
-test('Unsupported inputs, side effects, escaped setters and delayed mutable captures fail closed', () => {
+test('Escaped setters and unrecognized hooks fail closed', () => {
   const reject = (code) => assert.match(properties(source(code))[0].error, /Unsupported/);
-  for (const code of [
-    'function f(a:number[]){return a[0]}',
-    'function f(a:{x:number}){a.x=3;return a.x}',
-    'function f(a:number){const b=1;b++;return b}',
-    'function f(a:number){return Date.now()}',
-    'function f(a:number){return a as number}',
-    'function f(a:number){return globalThis.eval("1")}',
-    'function f(a:number){return (x=>x)(a)}',
-    'async function f(p:Promise<number>){let n=0;const job=p.then(()=>n);n++;return job}',
-    'async function f(p:Promise<number>){return p.catch(error=>error)}',
-  ])
-    reject('/** @prove result === 1 */\n' + code);
   const page =
     'import {useState} from "@anseronui/ui";\n/** @invariant n >= 0 */\nfunction Page(){const [n,set]=useState(0);return <View onClick={set}/>;}';
   reject(page);
@@ -191,17 +157,16 @@ test('Unsupported inputs, side effects, escaped setters and delayed mutable capt
 });
 
 test('ts2lean adapts complete input domains and preserves larger legacy contracts', async () => {
-  const { adaptContract, engine } = await import('../agent/ts2lean.mjs');
-  assert.equal(engine, 'ts2lean@0.2.5');
-  const target = code => properties(source(code), undefined, adaptContract)[0];
-  const array = target('/** @length 2 @domain -2 3 @prove result === 2 */\nfunction size(xs:{n:number}[]){return xs.length}');
-  assert.match(array.plan.contract, /^@requires xs.length === 2 /);
-  for (const i of [0,1]) assert(array.plan.contract.includes('xs[' + i + '].n >= -2 && xs[' + i + '].n <= 3'));
-  const payload = n => target('/** @domain 0 ' + n + ' @prove result >= 0 */\nasync function get(p:Promise<number>){try{const x=await p;return x}catch{return 0}}');
-  assert.equal(payload(2).plan.edits[0][2], '0 | 1 | 2');
-  assert(payload(128).statement);
-  assert(target('/** @length 33 @prove result === 33 */\nfunction len(xs:number[]){return xs.length}').statement);
-  assert.match(target('/** @pure @length 33 @prove result === 33 */\nfunction len(xs:number[]){return xs.length}').error, /unsupported domain/);
+  assert.equal(engine, 'ts2lean@'+version);
+  const target = code => properties(source(code))[0];
+  for (const code of [
+    '/** @length 33 @prove result === 33 */\nfunction len(xs:number[]){return xs.length}',
+    '/** @domain 0 10000 @prove result >= 0 */\nasync function get(p:Promise<number>){try{return await p}catch{return 0}}',
+  ]) {
+    const item = target(code);
+    assert.equal(item.plan.syntax,'expression');
+    assert(!item.plan.edits && !item.statement);
+  }
   assert.match(target('/** @domain 9 0 @prove result === x */\nfunction bad(x:number){return x}').error, /ordered/);
   assert.match(target('/** @unroll 33 @prove r => r === x */\nfunction bad(x:number){return x}').error, /unroll/);
   const reducer = target('/** @domain 0 4 @initial 0 @invariant x >= 0 @prove result >= x */\nfunction step(x:number,y:number){return x}');
@@ -210,21 +175,15 @@ test('ts2lean adapts complete input domains and preserves larger legacy contract
   assert.match(reducer.plan.extra.join(" "), /y >= 0 && y <= 4.*return x/);
 });
 
-test('framework extensions preserve origins and reject empty or forged manifests before running Lean', async () => {
-  const { applicationExtension, frameworkExtension } = await import('../agent/extensions.mjs');
-  const { verifyExtension } = await import('ts2lean');
-  const app = applicationExtension(false);
-  const unit = app.generate({
-    formal: 'formal',
-    locations: [{ id: 'proof0', meta: { kind: 'property', file: 'orders.ts', line: 9 }, statement: ': True := by trivial' }],
-  });
-  assert.deepEqual(unit.obligations, [{ theorem: 'proof0', origin: { file: 'orders.ts', line: 9, column: 1 } }]);
-  assert.doesNotMatch(unit.source, /#print axioms/);
-  const decl = 'theorem valid : True := by trivial';
-  for (const names of [[], ['valid', 'valid'], ['valid\n#eval 1']])
-    await assert.rejects(verifyExtension(frameworkExtension, { source: decl, names }), /Empty|unique/);
-  await assert.rejects(
-    verifyExtension(frameworkExtension, { source: 'theorem valid : False := by sorry', names: ['valid'] }),
-    /declarations/,
-  );
+test('model batches preserve origins and reject unexpected manifests and kinds', () => {
+  const meta = {kind:'tsx',file:'orders.tsx',line:9};
+  const pair = {source:[['item',0]],target:[['item',0]]};
+  const location = {id:'proof0',meta,pair};
+  const batch = modelBatch('anseronui.application',{locations:[location]});
+  assert.deepEqual(batch.set.rules[0].origin,{file:'orders.tsx',line:9,column:1});
+  assert.equal(batch.set.rules[0].kind,'lowering');
+  assert.throws(() => modelBatch('anseronui.application',{locations:[{...location,meta:{kind:'property'}}]}));
+  assert.throws(() => modelBatch('anseronui.ownership',{locations:[location]}));
+  for (const names of [[], ['valid','valid'], ['valid\n#eval 1']])
+    assert.throws(() => modelBatch('anseronui.framework',{names}), /inventory/);
 });

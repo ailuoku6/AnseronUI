@@ -4,6 +4,8 @@ import { mkdtempSync, readFileSync, writeFileSync, rmSync, realpathSync } from '
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { validateCertificate } from '../agent/source-proofs.mjs';
 import { parseSource } from '../agent/syntax.mjs';
 import { reviewBusiness, finishBusiness, compareBaseline } from '../agent/business.mjs';
 
@@ -132,4 +134,65 @@ test('CI cannot be narrowed to one file, page or resource pass', () => {
     assert.equal(r.status,2,r.stdout);
     assert.equal(JSON.parse(r.stdout).diagnostics[0].code,'CLI_ARGUMENT_OR_ENVIRONMENT');
   }
+});
+
+test('certificate requirements can be added, never dropped or replaced by a normal proof', t => {
+  const {review} = setup(t);
+  const policy = {...config, rules:[{...rule, certify:true}]};
+  assert.deepEqual(compareBaseline(config, policy), []);
+  assert.deepEqual(compareBaseline(policy, config), ['price']);
+  assert.deepEqual(compareBaseline(policy, {...config, rules:[{...rule,certify:false}]}), ['price']);
+  assert(has(review(source,{...config,rules:[{...rule,certify:'true'}]}), 'CONTRACT_INVALID'));
+  for (const status of ['verified','unknown','unsupported','missing']) {
+    const r = review(source,policy);
+    r.proofs = [good];
+    if (status !== 'missing') r.proofs.push({...good,kind:'certificate',status});
+    finishBusiness(r);
+    assert.equal(r.ok,status === 'verified');
+    assert.equal(r.coverage.business.contracts.percent,r.ok ? 100 : 0);
+  }
+});
+
+test('translation and safety switches never silently narrow an unrelated check', () => {
+  for (const args of [['--certify'], ['--proofs','file.json'], ['--file','x','--certify','--memory'],
+    ['--compose'], ['--induct','step=init'], ['--resource','take=drop'],
+    ['--certify','--file','x','--resource','take='], ['--certify','--file','x','--induct','s=a','--induct','s=b'],
+    ['--ci','--certify','--file','x'], ['--max-live','0'], ['--memory','--file','x','--max-live=-1'],
+    ['--memory','--file','x','--max-live','1.1'], ['--memory','--file','x','--max-live','9007199254740992'],
+    ['--memory','--target-object','item'], ['--memory','--file','x','--target-object','bad.name']]) {
+    const r = spawnSync(process.execPath,['scripts/anseronui.mjs','prove',...args,'--json'],{encoding:'utf8'});
+    assert.equal(r.status,2,r.stdout);
+    assert.equal(JSON.parse(r.stdout).diagnostics[0].code,'CLI_ARGUMENT_OR_ENVIRONMENT');
+  }
+});
+
+test('certificates must match both the analyzed source and the current artifacts', t => {
+  const {app,code} = setup(t);
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const leanFile = join(app,'F0.lean'), leanModule = join(app,'F0.olean');
+  const body = 'export function price(x:bigint) { return x }';
+  const snapshots = new Map([[code,body]]);
+  const entry = {file:code,line:1};
+  const core = 'ts2lean.F0.TsCert.compile_correct', definition = 'ts2lean.F0.f0';
+  const translation = definition + '_translation', theorem = definition + '_correct0';
+  const fn = {key:'logic.ts#price',source:entry,sha256:hash(body),definition,translation,claims:[{theorem}]};
+  const certificate = {schema:'ts2lean.certificate/1',kernelChecked:true,semanticCore:core,
+    functions:[fn],leanSha256:hash('lean source')};
+  const proof = {source:entry,id:fn.key+':business',claims:['r => r === x'],dependencies:[],
+    leanModule,leanFile,theorems:[core,translation,theorem],certificate};
+  writeFileSync(code,body);
+  writeFileSync(leanFile,'lean source');
+  writeFileSync(leanModule,'module');
+  validateCertificate(proof,snapshots);
+  for (const invalid of [undefined,{...certificate,kernelChecked:false},{...certificate,leanSha256:'stale'},
+    {...certificate,functions:[{...fn,claims:[]}]},{...certificate,functions:[{...fn,sha256:'stale'}]}])
+    assert.throws(() => validateCertificate({...proof,certificate:invalid},snapshots));
+  for (const missing of proof.theorems)
+    assert.throws(() => validateCertificate({...proof,theorems:proof.theorems.filter(n => n !== missing)},snapshots));
+  assert.throws(() => validateCertificate(proof,new Map([[code,'old source']])));
+  writeFileSync(code,body.replace('return x','return -x'));
+  assert.throws(() => validateCertificate(proof,snapshots));
+  writeFileSync(code,body);
+  writeFileSync(leanModule,'');
+  assert.throws(() => validateCertificate(proof,snapshots));
 });

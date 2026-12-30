@@ -24,8 +24,8 @@ test('publication requires both verified scenarios and the exact tested bytes', 
   const filename = 'anseronui-' + version + '.tgz';
   const integrity = 'sha512-' + createHash('sha512').update('tested').digest('base64');
   const passed = { status: 'passed', proof: 'verified' };
-  const record = (scenarios, status = 'passed') => writeFileSync(join(dir, 'verification.json'),
-    JSON.stringify({ version, filename, status, scenarios, integrity }));
+  const record = (scenarios, status = 'passed', localProvider) => writeFileSync(join(dir, 'verification.json'),
+    JSON.stringify({ version, filename, status, scenarios, integrity, localProvider }));
   writeFileSync(join(dir, filename), 'tested');
   record({ consumer: passed });
   assert.throws(() => checkCandidate(dir), /upgrade/);
@@ -33,6 +33,8 @@ test('publication requires both verified scenarios and the exact tested bytes', 
   assert.throws(() => checkCandidate(dir));
   record({ consumer: passed, upgrade: passed }, 'failed');
   assert.throws(() => checkCandidate(dir));
+  record({ consumer: passed, upgrade: passed }, 'passed', 'sha512-local');
+  assert.throws(() => checkCandidate(dir), /local provider/);
   record({ consumer: passed, upgrade: passed });
   assert.equal(checkCandidate(dir), filename);
   writeFileSync(join(dir, filename), 'repacked');

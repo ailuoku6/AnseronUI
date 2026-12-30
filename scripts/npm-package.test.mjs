@@ -39,7 +39,7 @@ test('packed SDK creates a portable app with all native templates and no private
       'docs/guides/ui/interactions.md', 'docs/guides/navigation/timers.md', 'docs/guides/services/native-services.md', 'docs/guides/services/native-extensions.md',
       'docs/diagnostics/devtools.md', 'docs/diagnostics/performance.md', 'docs/platforms/harmonyos.md',
       'formal/Replay.lean', 'formal/Resources.lean', 'formal/Ownership.lean', 'scripts/agent/ownership.mjs', 'scripts/agent/native-ownership.mjs', 'scripts/agent/memory.mjs', 'formal/Compiler.lean', 'formal/Business.lean', 'scripts/agent/terms.mjs', 'scripts/agent/state-proof.mjs', 'formal/lean-toolchain', 'scripts/agent/prove.mjs', 'scripts/agent/ts2lean.mjs',
-      'scripts/agent/extensions.mjs', 'scripts/agent/business.mjs',
+      'scripts/agent/extensions.mjs', 'scripts/agent/business.mjs', 'scripts/agent/source-proofs.mjs',
       'scripts/templates/app/business.contracts.json', 'scripts/templates/app/.github/workflows/business.yml',
       'scripts/anseronui.mjs', 'scripts/templates/app/gitignore', 'scripts/harmony-app.mjs', 'scripts/harmony-library.mjs', 'scripts/harmony-sdk.mjs',
       'packages/render-harmony/src/main/ets/HarmonyMedia.ets', 'packages/render-harmony/src/main/ets/HarmonyVideoSurface.ets',
@@ -76,7 +76,7 @@ test('packed SDK creates a portable app with all native templates and no private
     assert.equal(manifest.bin.anseronui, 'dist/sdk/scripts/anseronui.mjs');
     assert.ok(manifest.dependencies.tsx, 'DevTools server needs a published runtime TS loader');
     assert.equal(manifest.dependencies.pngjs, '7.0.0');
-    assert.equal(manifest.dependencies.ts2lean, '0.2.5');
+    assert.equal(manifest.dependencies.ts2lean, (await import('ts2lean')).version);
     // This fixture extracts the tarball without npm install. Supply the declared
     // image dependency locally, as npm would, so default icons can be checked offline.
     cpSync(join(root, 'node_modules/pngjs'), join(directory, 'package/node_modules/pngjs'), { recursive: true });
@@ -110,6 +110,7 @@ test('packed SDK creates a portable app with all native templates and no private
     assert.equal(metadata.dependencies.anseronui, pack.version);
     assert.equal(metadata.scripts.prove,'anseronui prove');
     assert.equal(metadata.scripts['prove:ci'],'anseronui prove --ci');
+    assert.equal(metadata.scripts['prove:certify'],'anseronui prove --certify');
     assert.equal(metadata.scripts['contracts:draft'],'anseronui prove --draft');
     assert.equal(metadata.scripts['contracts:write'],'anseronui prove --write-contracts');
     assert.match(readFileSync(join(app, 'AGENTS.md'),'utf8'),/contracts:write/);
@@ -163,7 +164,7 @@ test('packed SDK creates a portable app with all native templates and no private
       const env = {...process.env,PATH:join(root,'.verification/lean/bin')+':'+process.env.PATH};
       const {proofs,framework,extensions}=JSON.parse(run(process.execPath,[join(sdk,'scripts/anseronui.mjs'),'prove','--framework','--json'],app,env));
       assert.equal(framework.status,'verified');
-      assert(extensions.every(x => x.provider === 'ts2lean' && x.providerVersion === manifest.dependencies.ts2lean));
+      assert(extensions.every(x => x.backend === 'defineRules' && x.provider === 'ts2lean' && x.providerVersion === manifest.dependencies.ts2lean));
       assert(extensions.some(x => x.id === 'anseronui.framework' && x.theorems === framework.theorems && x.status === 'verified'));
       assert.equal(proofs.filter(p=>p.kind==='tsx'&&p.status==='verified').length,8);
       assert(proofs.some(p=>p.name==='increment'&&p.status==='verified'&&p.ts2lean?.version===manifest.dependencies.ts2lean));
