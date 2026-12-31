@@ -1,0 +1,20 @@
+conditional-spread-two-arms.ts:7:12 - error SC1090: conditional spreads beyond `...(c ? { field: v } : {})`, `...(c ? record : {})` and one `...(c ? { a } : { b })` after properties without effects (spell other shapes as optional fields) are not supported yet
+
+  6 | function product(flag: boolean, other: boolean) {
+  7 |   return { ...(flag ? { a: 1 } : { b: "2" }), ...(other ? { x: 1 } : { y: "2" }) };
+    |            ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  8 | }
+
+conditional-spread-two-arms.ts:12:19 - error SC1090: conditional spreads beyond `...(c ? { field: v } : {})`, `...(c ? record : {})` and one `...(c ? { a } : { b })` after properties without effects (spell other shapes as optional fields) are not supported yet
+
+  11 | function nested(flag: boolean, other: boolean) {
+  12 |   return { id: 1, ...(flag ? { a: 1 } : other ? { b: "2" } : { c: true }) };
+     |                   ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  13 | }
+
+conditional-spread-two-arms.ts:17:22 - error SC1090: conditional spreads beyond `...(c ? { field: v } : {})`, `...(c ? record : {})` and one `...(c ? { a } : { b })` after properties without effects (spell other shapes as optional fields) are not supported yet
+
+  16 | function runtimeKey(flag: boolean, key: string) {
+  17 |   return { [key]: 1, ...(flag ? { a: 1 } : { b: "2" }) };
+     |                      ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  18 | }

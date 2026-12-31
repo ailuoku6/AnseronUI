@@ -1,0 +1,34 @@
+variadic-store-longer-call.ts:18:37 - error SC1090: variadic function values stored as '(string) => string' in a program that hands a function of that type to a replacer at variadic-store-longer-call.ts:19:31, which can call it with more than the 1 argument the type names (the stored function would not receive them: store a function that names the arguments it uses, or call it from one) are not supported yet
+
+  17 | // (1) A replacer receives the match, its offset and the subject.
+  18 | const text: (s: string) => string = spell();
+     |                                     ^~~~~~~
+  19 | console.log("a1".replace("1", text));
+
+variadic-store-longer-call.ts:22:37 - error SC1090: variadic function values stored as '(boolean) => void' in a program that hands a function of that type to 'on' at variadic-store-longer-call.ts:24:20, which can call it with more than the 1 argument the type names (the stored function would not receive them: store a function that names the arguments it uses, or call it from one) are not supported yet
+
+  21 | // (2) An event listener receives the event's arguments.
+  22 | const flag: (on: boolean) => void = quiet();
+     |                                     ^~~~~~~
+  23 | const emitter = new EventEmitter();
+
+variadic-store-longer-call.ts:29:29 - error SC1090: variadic function values stored as '() => number' in a program that hands a function of that type to a function type with 1 parameter at variadic-store-longer-call.ts:32:39, which can call it with more than the 0 arguments the type names (the stored function would not receive them: store a function that names the arguments it uses, or call it from one) are not supported yet
+
+  28 | // signature that a wider one is then made from.
+  29 | const empty: () => number = function () {
+     |                             ^~~~~~~~~~~~~
+  30 |   return arguments.length;
+
+variadic-store-longer-call.ts:36:39 - error SC1090: variadic function values stored as '(string) => number' in a program that hands a function of that type to 'map' at variadic-store-longer-call.ts:37:23, which can call it with more than the 1 argument the type names (the stored function would not receive them: store a function that names the arguments it uses, or call it from one) are not supported yet
+
+  35 | // (4) A typed rest function packed behind a fixed signature.
+  36 | const packed: (a: string) => number = (...parts: string[]): number => parts.length;
+     |                                       ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+  37 | console.log(["a"].map(packed).join(","));
+
+variadic-store-longer-call.ts:42:52 - error SC1090: variadic function values that read 'this', stored as '(boolean, number) => void' in a program that hands a function of that type to a timer at variadic-store-longer-call.ts:48:12 (Node.js calls it there with a receiver the native call does not pass, and the type no longer shows that the function reads it: read that value by name) is not supported yet
+
+  41 | // timer, which Node calls with the timer object as `this`.
+  42 | const hidden: (flag: boolean, n: number) => void = function (
+     |                                                    ^~~~~~~~~~
+  43 |   this: unknown,
