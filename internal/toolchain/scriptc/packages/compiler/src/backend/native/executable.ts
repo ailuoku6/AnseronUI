@@ -1,3 +1,7 @@
+/*
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
+ */
 import {
   toolchainEnvironmentCachePolicy,
   toolchainEnvironmentFingerprint,
@@ -8,6 +12,7 @@ import { chmod, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promise
 import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  executableHardeningLinkerArgs,
   executableOptimizationLinkerArgs,
   executableStripLinkerArgs,
   windowsSubsystemLinkerArgs,
@@ -36,6 +41,7 @@ import {
   runtimeFingerprint,
   runtimeFingerprintInputPaths,
 } from "./runtime-inputs.js";
+import { SANITIZER_FLAG } from "../sanitizer-checks.js";
 import {
   resolveCc,
   targetPlatform,
@@ -83,7 +89,13 @@ import {
   currentVendorCacheBuildIdentity,
   vendorBuildCacheRoot,
   tlsArchivePath,
+  vendorMlkemDir,
+  mlkemArchivePath,
+  ensureMlkemArchive,
   brotliArchivePath,
+  vendorSqliteDir,
+  sqliteArchivePath,
+  ensureSqliteArchive,
   ensureIcuSources,
   icuArchivePath,
   ensureIcuArchive,
@@ -111,7 +123,7 @@ import { localizeLibraryObjects } from "./object-merge.js";
 /** What the runtime-unit table reads: the build options, the target driver,
  * the units other options imply, and the vendor inputs resolved for this
  * build. */
-interface RuntimeUnitContext {
+export interface RuntimeUnitContext {
   opts: CcOptions;
   driver: ReturnType<typeof resolveCc>;
   rt: (path: string) => string;
@@ -125,12 +137,15 @@ interface RuntimeUnitContext {
   cipher: boolean;
   ecdh: boolean;
   dh: boolean;
+  argon2: boolean;
   pki: boolean;
   lreObjects: readonly string[];
   zlibObjects: readonly string[];
   zstdObjects: readonly string[];
   tlsArchive: string | null;
+  mlkemArchive: string | null;
   brotliArchive: string | null;
+  sqliteArchive: string | null;
   icuArchive: string | null;
   /** The include roots of the ICU headers scr_intl.c compiles against: the
    * runtime pack's, or the fetched release's common/ and i18n/. */
@@ -146,6 +161,30 @@ interface RuntimeUnit {
 }
 
 const unit = (when: RuntimeUnit["when"], ...sources: string[]): RuntimeUnit => ({ when, sources });
+
+/** Whether the program links scr_async_dyn.c, the checked-dynamic promise
+ * unit. It is the one unit that makes a promise adapter, so the same answer
+ * selects the scr_map.c build that keys a boxed promise by the identity its
+ * adapters share (SCR_DYN_PROMISE_KEYS). */
+function linksDynPromiseUnit(opts: CcOptions): boolean {
+  return (
+    opts.dynAsync === true ||
+    opts.dynInvoke === true ||
+    opts.workers === true ||
+    opts.dc === true ||
+    opts.fileHandle === true ||
+    // Fetch settles its promises through the unit.
+    opts.fetch === true ||
+    // The dns resolve family settles its promise results through the unit
+    // (scr_dns_resolve.c).
+    opts.dnsResolve === true ||
+    // Island promises cross as dyn promise boxes (scr_node_island_handle.c).
+    opts.nodeIsland === true ||
+    // t.waitFor polls a dyn condition and returns a dyn promise
+    // (scr_test.c's waitFor entry).
+    opts.nodeTest === true
+  );
+}
 const unitArgs = (args: (u: RuntimeUnitContext) => readonly string[]): RuntimeUnit => ({
   when: () => true,
   sources: [],
@@ -164,11 +203,27 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   ),
   // A generator that binds its parameters at the call (scr_gen_bind.c).
   unit((u) => u.opts.genBind === true, "scr_gen_bind.c"),
+  // A generator function that reads `this` (scr_gen_receiver.c).
+  unit((u) => u.opts.genReceiver === true, "scr_gen_receiver.c"),
+  // The kept-source read a record width copy emits (scr_record_source_get.c).
+  unit((u) => u.opts.recordSourceGet === true, "scr_record_source_get.c"),
+  // The join of an array of strings (scr_arr_join_str.c).
+  unit((u) => u.opts.arrJoinStr === true, "scr_arr_join_str.c"),
   unit((u) => u.opts.copying, "scr_copying.c"),
   unit((u) => u.opts.fileHandle, "scr_file_handle.c"),
   // writeFile's `flag` option and the fs/promises twins; the copyFile mode
   // argument is the SCR_FS_FLAGS build of scr_fs_cp.c.
   unit((u) => u.opts.fsFlags === true, "scr_fs_flags.c"),
+  // existsSync over a path value that may not be a string (scr_fs_exists_dyn.c).
+  unit((u) => u.opts.fsExistsValue === true, "scr_fs_exists_dyn.c"),
+  // node:module's compile cache family (scr_module_cache.c).
+  unit((u) => u.opts.moduleCompileCache === true, "scr_module_cache.c"),
+  // node:module's SourceMap class (scr_source_map.c).
+  unit((u) => u.opts.sourceMap === true, "scr_source_map.c"),
+  // The BYTE-data spellings of the options write and fs.promises.writeFile
+  // (scr_fs_bytes_write.c), gated apart from the string forms' unit so a
+  // program that writes no byte payload keeps both objects unchanged.
+  unit((u) => u.opts.fsBytesWrites === true, "scr_fs_bytes_write.c"),
   // string_decoder's checked-dynamic chunk forms, beside their typed twins.
   unit((u) => u.opts.strdecDyn === true, "scr_bytes_strdec_dyn.c"),
   // BigIntStats member reads (`statSync(p, { bigint: true })` integers and
@@ -209,8 +264,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
         ]
       : [],
   ),
-  unit((u) => u.opts.assert || u.regex || u.opts.symbol, "scr_assert.c"),
-  unit((u) => u.opts.inspect, "scr_inspect.c", "scr_console_native.c"),
+  unit((u) => u.opts.assert || u.regex || u.opts.symbol || u.opts.workers, "scr_assert.c"),
+  unit((u) => u.opts.inspect || u.opts.assertIfErrorDyn === true, "scr_inspect.c"),
+  unit((u) => u.opts.inspect, "scr_console_native.c"),
   unit(
     (u) => u.opts.dynInvoke || u.opts.workers || u.nativeFetch || u.opts.nodeIsland === true,
     "scr_dyn_invoke.c",
@@ -219,20 +275,21 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.dynBuffer === true && u.opts.dynInvoke, "scr_bytes_dyn.c"),
   // Builtin functions read as values in JavaScript dependencies.
   unit((u) => u.opts.builtinValues === true, "scr_builtin_values.c"),
+  // An untyped path of a synchronous fs function (dyn.validateFsPath).
+  unit((u) => u.opts.fsPathValue === true, "scr_fs_path_value.c"),
   // A standard library prototype object read as a value in a JavaScript
   // source: the dynamic tier's gated unit, whose work is JavaScript-only.
   unit(
     (u) => u.opts.stdlibPrototypeValue === true && u.opts.dynInvoke,
     "scr_dyn_stdlib_prototype.c",
   ),
-  // Array.prototype's generic algorithms over array-like receivers, and the
-  // Number/Boolean prototype objects as values: the dynamic tier's gated
-  // units, whose work is JavaScript-only.
+  // DataView.prototype as a value in a JavaScript source: the getter/setter
+  // family's prototype object, the dynamic tier's gated unit.
+  unit((u) => u.opts.dataViewPrototypeValue === true && u.opts.dynInvoke, "scr_data_view_proto.c"),
+  // Array.prototype's generic algorithms over array-like receivers: the
+  // dynamic tier's gated unit, whose work is JavaScript-only.
   unit((u) => u.opts.arrayLikeDispatch === true && u.opts.dynInvoke, "scr_dyn_array_like.c"),
-  unit(
-    (u) => u.opts.builtinPrototypeValue === true && u.opts.dynInvoke,
-    "scr_dyn_builtin_prototype.c",
-  ),
+  unit((u) => u.opts.builtinMethodValue === true && u.opts.dynInvoke, "scr_dyn_builtin_methods.c"),
   // createRequire's computed require and require.resolve.
   unit((u) => u.opts.computedRequire === true, "scr_require.c"),
   unit((u) => u.opts.dc, "scr_dc.c"),
@@ -243,7 +300,11 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   // links no part of the unit.
   unit((u) => u.opts.mutableBuffers === true, "scr_js_buffers.c"),
   unit(
-    (u) => u.opts.eventTarget || u.nativeFetch || u.opts.abortSignal === true,
+    (u) =>
+      u.opts.eventTarget ||
+      u.nativeFetch ||
+      u.opts.webSocket === true ||
+      u.opts.abortSignal === true,
     "scr_event_target.c",
   ),
   unit((u) => u.opts.wasm, "scr_wasm.c"),
@@ -251,22 +312,12 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.moduleNamespace === true, "scr_module_namespace.c"),
   // A module namespace as the frozen null-prototype object typed code sees.
   unit((u) => u.opts.moduleNamespaceDyn === true, "scr_module_namespace_dyn.c"),
+  unit((u) => u.opts.moduleClass === true, "scr_module_class.c"),
   // Primitive wrapper objects (new String/Number/Boolean, Object(primitive)).
   unit((u) => u.opts.primitiveWrapper === true, "scr_js_wrapper.c"),
   // %Iterator% and %Iterator.prototype% as values (ES2025 iterator helpers).
   unit((u) => u.opts.iteratorProto === true, "scr_js_iterator.c"),
-  unit(
-    (u) =>
-      u.opts.dynAsync ||
-      u.opts.dynInvoke ||
-      u.opts.workers ||
-      u.opts.dc ||
-      u.opts.fileHandle ||
-      u.nativeFetch ||
-      // Island promises cross as dyn promise boxes (scr_node_island_handle.c).
-      u.opts.nodeIsland === true,
-    "scr_async_dyn.c",
-  ),
+  unit((u) => linksDynPromiseUnit(u.opts), "scr_async_dyn.c"),
   // Promise statics with a foreign constructor (`Promise.all.call(C, …)`):
   // the specification's algorithms over the checked-dynamic tier. Their
   // values adopt through scr_async_dyn.c's thenable path, so the call
@@ -279,7 +330,9 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.perfLoop, "scr_perf_loop.c"),
   // Blob and File (every blob.* call selects dynAsync, whose unit boxes
   // their reads as dyn promises).
-  unit((u) => u.opts.dynAsync, "scr_blob.c"),
+  // Mach-O requires a definition even for the optional Blob hooks in
+  // scr_fetch.c. Direct compileC callers can request fetch without dynAsync.
+  unit((u) => u.opts.dynAsync || (u.nativeFetch && targetPlatform(u.driver) === "darwin"), "scr_blob.c"),
   // The zlib UNIT (scr_zlib.c) gates on zlib.* IR use; the vendored zlib
   // objects also serve the native fetch's gzip decoder — spread exactly once.
   unitArgs((u) =>
@@ -308,6 +361,12 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
       ? []
       : ["-I", join(vendorZstdDir(), "lib"), u.rt(join(u.rtDir, "scr_zstd.c")), ...u.zstdObjects],
   ),
+  // node:sqlite (scr_sqlite.c) over the vendored SQLite amalgamation.
+  unitArgs((u) =>
+    u.sqliteArchive === null
+      ? []
+      : ["-I", vendorSqliteDir(), u.rt(join(u.rtDir, "scr_sqlite.c")), u.sqliteArchive],
+  ),
   // Intl over ICU (scr_intl.c): ICU's C API only, at the default locale,
   // reading its data file from beside the executable. The ICU headers come
   // from the installed runtime pack beside its archive, or, when ICU is
@@ -323,6 +382,17 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
         ],
   ),
   unit((u) => u.opts.events, "scr_events.c", "scr_readline.c"),
+  // getColorDepth and hasColors of the process stream object, for a program
+  // that holds a process stream as a value and names one of them; and a
+  // Console built with inspectOptions or colorMode, whose 'auto' mode reads
+  // the same tables.
+  unit(
+    (u) =>
+      (u.opts.events && u.opts.ttyColors === true) ||
+      u.opts.consoleOptions === true ||
+      u.opts.inspect === true,
+    "scr_tty_colors.c",
+  ),
   // readline's terminal mode: rl.terminal sets the regex unit it
   // measures with.
   unit((u) => u.opts.events && u.regex, "scr_readline_tty.c"),
@@ -333,15 +403,40 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.mime === true, "scr_mime.c"),
   unit((u) => u.opts.largePages === true, "scr_text_pages.c"),
   unit((u) => u.opts.webStreams === true, "scr_webstreams.c"),
-  unit((u) => u.opts.webStreams === true, "scr_dyn_handle_class.c"),
+  // The CompressionStream class unit the pack matrix gates with the same
+  // web-streams, zlib and brotli columns (runtime-pack-matrix.mjs): a
+  // source build compiles its units itself and must name it too, or a
+  // sanitized program that constructs CompressionStream links without the
+  // class and fails on scr_webstream_compress_class.
+  unit(
+    (u) => u.opts.webStreams === true && u.opts.zlib === true && u.opts.brotli === true,
+    "scr_webstream_compress.c",
+  ),
+  // filehandle.readableWebStream's byte stream over the handle's reads,
+  // its own gate (it links the FileHandle and web stream units with it).
+  unit((u) => u.opts.fsWebStream === true, "scr_fs_web_stream.c"),
+  unit((u) => u.opts.fsUtf8Stream === true, "scr_fs_utf8_stream.c"),
+  // scr_dyn_handle_class.c also carries the class installs dns.Resolver and
+  // dns/promises' Resolver need (scr_dns_resolve.c's own class row) and the
+  // one node:module's Module class value needs (scr_module_class.c), so a
+  // program with any of them links the unit.
+  unit(
+    (u) => u.opts.webStreams === true || u.opts.dnsResolve === true || u.opts.moduleClass === true,
+    "scr_dyn_handle_class.c",
+  ),
   unit((u) => u.opts.abortSignal === true && !u.nativeFetch, "scr_abort.c"),
   unit((u) => u.opts.utilTiming === true, "scr_util_timing.c"),
+  unit((u) => u.opts.utilMarkPromiseAsHandled === true, "scr_util_mark_handled.c"),
+  unit((u) => u.opts.utilTraceSigInt === true, "scr_util_trace_sigint.c"),
   // The checked-dynamic HANDLE support unit (listener gate + runtime
   // adapter closures): every referencing unit is one of the emitter or
   // net families (http implies net), so handle-free binaries keep
   // their exact size class.
   unit((u) => u.opts.emitter || u.opts.workers || u.net, "scr_dyn_handle.c"),
-  unit((u) => u.opts.symbol, "scr_symbol.c"),
+  // The worker unit compares the env option against SHARE_ENV, its symbol
+  // (scr_worker_events.c), so a worker program links the symbol unit even
+  // when nothing else in it uses symbols.
+  unit((u) => u.opts.symbol || u.opts.workers, "scr_symbol.c"),
   unit((u) => u.opts.assert && u.opts.bigint, "scr_bigint_assert.c"),
   unit((u) => u.opts.qs, "scr_qs.c"),
   // The legacy url unit references the regex, querystring and dyn-async
@@ -349,13 +444,20 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.regex && u.opts.qs && u.opts.dynAsync, "scr_url_legacy.c"),
   unit((u) => u.opts.parseArgs, "scr_util.c"),
   unit((u) => u.opts.parseArgs && u.opts.symbol, "scr_util_compare.c"),
-  unit((u) => u.opts.parseArgs && u.opts.inspect && u.opts.dynAsync, "scr_util_style.c"),
+  // The inspect unit reads inspect.colors from the style unit's table, so
+  // any program that renders a colored value links it; styleText itself
+  // sets the inspect fact too. assert.ifError's assert-ops build of the
+  // inspect unit carries the same reference.
+  unit((u) => u.opts.inspect || u.opts.assertIfErrorDyn === true, "scr_util_style.c"),
   unit(
     (u) => u.opts.parseArgs && u.opts.inspect && u.opts.dynAsync && u.opts.dynInvoke && u.regex,
     "scr_util_callable.c",
   ),
   // util.promisify over an untyped function: dyn promises and calls.
   unit((u) => u.opts.utilPromisify && u.opts.dynAsync && u.opts.dynInvoke, "scr_util_promisify.c"),
+  // util.promisify's custom protocol, which the typed lowering reads over
+  // the boxed function; both lowerings share it.
+  unit((u) => u.opts.utilPromisify === true, "scr_util_promisify_custom.c"),
   unit(
     (u) =>
       u.opts.dynBuiltinClass &&
@@ -375,25 +477,69 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
       u.opts.symbol,
     "scr_dyn_builtin_stream.c",
   ),
-  unit((u) => u.opts.stream, "scr_stream.c", "scr_fs_stream.c"),
+  // The web-streams unit's pair adaptation lives in the stream unit, and a
+  // program that uses web streams without node:stream links both: on macOS an
+  // undefined weak reference fails the link, and everywhere the hook stayed
+  // empty without it. The http unit's body bridge also pushes through the
+  // stream unit's constructors and end marker, so every http program links
+  // the stream feature with it (LINK_FEATURE_REQUIREMENTS).
+  unit((u) => u.opts.stream || u.opts.webStreams === true, "scr_stream.c", "scr_fs_stream.c"),
+  // stream.duplexPair builds its two Duplexes on the stream constructor and
+  // its implementer hooks (scr_stream_pair.c).
+  unit((u) => u.opts.stream, "scr_stream_pair.c"),
+  // readable.wrap reads a native source's chunks into the receiver.
+  unit((u) => u.opts.stream, "scr_stream_wrap.c"),
+  // Its checked-dynamic entry point unwraps a boxed readable (scr_stream_dyn.c).
+  unit((u) => u.opts.streamDyn === true, "scr_stream_wrap_dyn.c"),
+  // The stream defaults (setDefaultHighWaterMark) are process state the
+  // stream constructors, and the net and http units, read for the streams
+  // they build: the constructors' unit is linked for web streams too.
+  unit(
+    (u) => u.opts.stream || u.net || u.http || u.opts.webStreams === true,
+    "scr_stream_defaults.c",
+  ),
   // The zlib stream classes reference both the zlib engine and the
   // stream unit.
   unit((u) => u.opts.zlib && u.opts.stream, "scr_zlib_stream.c"),
+  // readable.iterator builds the async iterator over the readable's chunks.
+  unit((u) => u.opts.stream && u.opts.dynAsync && u.opts.symbol === true, "scr_stream_iterator.c"),
   unit((u) => u.opts.stream && u.opts.dynAsync, "scr_stream_ops.c"),
   // Checked-dynamic stream slots test values and call JavaScript stream
   // members through the dyn-invoke unit.
   unit((u) => u.opts.streamDyn === true, "scr_stream_dyn.c"),
+  // Node's pipe lifecycle ('unpipe' when a destination finishes, closes or
+  // errors), installed into the stream unit for programs that pipe.
+  unit((u) => u.opts.stream && u.opts.streamPipeEvents === true, "scr_stream_pipe_events.c"),
   // Own properties JavaScript adds to children.
   unit((u) => u.opts.handleProps === true, "scr_dyn_handle_props.c"),
   // ChildProcess listener removal (off/removeListener) and signalCode.
   unit((u) => u.opts.childLifecycle === true, "scr_child_lifecycle.c"),
+  // The spawnSync capture Buffers (spawnRes.stdoutBytes/stderrBytes).
+  unit((u) => u.opts.spawnCaptureBytes === true, "scr_child_capture.c"),
+  // node:cluster's process management and worker handle (scr_cluster.c).
+  unit((u) => u.opts.cluster === true, "scr_cluster.c"),
+  // process.features as a value: the stable flags object.
+  unit((u) => u.opts.processFeatures === true, "scr_process_features.c"),
   // Object.isExtensible and Object.isSealed of a value typed dynamically.
   unit((u) => u.opts.dynIntegrityQueries === true, "scr_dyn_integrity.c"),
+  // Reflect.getPrototypeOf's primitive-target check.
+  unit((u) => u.opts.reflectProtoTarget === true, "scr_dyn_reflect_proto.c"),
+  // The prototype read of a class test's walk.
+  unit((u) => u.opts.classTestPrototype === true, "scr_dyn_class_test.c"),
+  // `delete` of a key a record's type does not declare.
+  unit((u) => u.opts.recordSourceDelete === true, "scr_record_source_delete.c"),
+  // Record views of types whose values may also be frozen.
+  unit((u) => u.opts.recordViewFrozen === true, "scr_record_view_frozen.c"),
   // The declaration-typed boundary's adoption.
   unit((u) => u.opts.declAdopt === true, "scr_decl_adopt.c"),
   unit((u) => u.opts.typeOrigins === true, "scr_type_origin.c"),
+  // A dev executable's report of failed checked conversions.
+  unit((u) => u.opts.conversionTrace === true, "scr_conversion_trace.c"),
   // for await over checked-dynamic values.
   unit((u) => u.opts.dynForAwait === true, "scr_dyn_for_await.c"),
+  // The keyed collections' prototype objects, member values, their
+  // constructors' adder lookup and the ES2025 Set compositions.
+  unit((u) => u.opts.dynCollections === true, "scr_dyn_collections.c"),
   // for await over checked-dynamic values that may hold native streams.
   unit(
     (u) => u.opts.dynForAwait === true && u.opts.stream && u.opts.dynAsync,
@@ -401,6 +547,7 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   ),
   // FileHandle streams reference both the stream unit and FileHandle.
   unit((u) => u.opts.stream && u.opts.fileHandle, "scr_fs_stream_fh.c"),
+  unit((u) => u.opts.fsOpenAsBlob === true, "scr_fs_blob.c"),
   // The readiness-poller backends (scr_platform.h): kqueue on macOS/BSD,
   // epoll on Linux, WSAPoll on Windows — each TU is empty off its
   // platform, so all three link whenever a poller-using unit does and
@@ -412,20 +559,32 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unit((u) => u.opts.http2, "scr_http2.c"),
   unit((u) => u.opts.dgram, "scr_dgram.c"),
   unit((u) => u.opts.dgram && u.opts.dnsPromises, "scr_dns_promises.c"),
+  unit((u) => u.opts.dgram && u.opts.dnsResolve, "scr_dns_resolve.c"),
   unit((u) => u.opts.dgram && u.opts.dgramDyn, "scr_dgram_dyn.c"),
   unit((u) => u.opts.textCodecDyn, "scr_text_codec_dyn.c"),
-  unit((u) => u.opts.watch, "scr_watch.c"),
+  unit((u) => u.opts.watch === true || u.opts.watchEvents === true, "scr_watch.c"),
   // fs.watchFile's stat poller: its own gated unit (no loop hook — the
   // re-armed timers are the liveness), linked only by programs that poll.
   unit((u) => u.opts.watchFile, "scr_watch_file.c"),
+  // fsPromises.watch's async iterator: a queue over the watcher unit, its
+  // own gate (native/executable.ts pulls scr_watch.c with it).
+  unit((u) => u.opts.watchEvents, "scr_watch_async.c"),
   unit((u) => u.opts.foreignFfi, "scr_ffi_queue.c"),
   unit((u) => u.opts.nodeTest, "scr_test.c"),
   unit((u) => u.opts.webcrypto, "scr_webcrypto.c"),
   unit((u) => u.opts.webcrypto === true && u.opts.pki === true, "scr_webcrypto_pki.c"),
   unit((u) => u.opts.pki === true && u.opts.ed25519 === true, "scr_ed25519.c"),
-  unit((u) => u.opts.x509 === true, "scr_x509.c"),
+  // The X.509 unit builds the peer-certificate object the TLS unit reads
+  // for tls.connect's checkServerIdentity, so it rides the effective TLS
+  // gate too: a fetch program links TLS without naming crypto.x509.
+  unit((u) => u.opts.x509 === true || u.tls, "scr_x509.c"),
+  // Argon2 (crypto.argon2 and crypto.argon2Sync) is self-contained.
+  unit((u) => u.opts.argon2 === true, "scr_argon2.c"),
+  // ML-KEM (node:crypto's encapsulate/decapsulate and WebCrypto): the
+  // wrapper unit over the vendored mlkem-native archive.
+  unit((u) => u.opts.mlkem === true, "scr_mlkem.c"),
   // The TLS socket certificate accessors read scr_tls.c and build with scr_x509.c.
-  unit((u) => u.tls && u.opts.x509 === true, "scr_tls_x509.c"),
+  unit((u) => u.tls, "scr_tls_x509.c"),
   // The crypto global's object extends scr_async_dyn.c's.
   unit((u) => u.opts.webcrypto && u.opts.dynAsync, "scr_webcrypto_object.c"),
   // The CA-store unit rides its own gate OR the tls one: scr_tls.c
@@ -457,6 +616,8 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
   unitArgs((u) => (u.tlsCa && targetPlatform(u.driver) === "win32" ? ["-lcrypt32"] : [])),
   // Fetch uses the native network, TLS, and HTTP runtime.
   unit((u) => u.nativeFetch, "scr_fetch.c"),
+  unit((u) => u.opts.urlPattern === true, "scr_urlpattern.c"),
+  unit((u) => u.opts.webSocket === true, "scr_websocket.c"),
   unit(
     (u) => u.opts.nodeIsland === true,
     "scr_node_island.c",
@@ -464,16 +625,60 @@ const RUNTIME_UNITS: readonly RuntimeUnit[] = [
     "scr_node_island_export.c",
     "scr_node_island_boot.c",
     "scr_node_island_gc.c",
+    "scr_node_island_events.c",
   ),
+  // One process.stdout.write for the program and its islands: only a program
+  // that holds a process output stream as a value can replace the method.
+  unit((u) => u.opts.nodeIsland === true && u.opts.stdioObject === true, "scr_node_island_stdio.c"),
+  // A native AbortSignal or AbortController crossing into an island: the
+  // signal's twin there follows it through the signal unit's watcher list.
+  unit(
+    (u) => u.opts.nodeIsland === true && (u.nativeFetch || u.opts.abortSignal === true),
+    "scr_node_island_abort.c",
+  ),
+  // A child process an island made, in a native ChildProcess slot: a
+  // program with both islands and child_process.
+  unit((u) => u.opts.islandChild === true, "scr_node_island_child.c"),
   // Readable.fromWeb reads a web ReadableStream through its reader.
   unit((u) => u.nativeFetch && u.opts.stream, "scr_stream_from_web.c"),
+  // Readable.toWeb pulls a Node readable's chunks into a web stream.
+  unit(
+    (u) => u.opts.stream && u.opts.webStreams === true && u.opts.dynAsync,
+    "scr_stream_to_web.c",
+  ),
+  // Duplex.fromWeb reads and writes the web pair directly.
+  unit((u) => u.opts.webStreams === true && u.opts.dynAsync, "scr_stream_duplex_from_web.c"),
+  // Writable.fromWeb wraps a web WritableStream's writer.
+  unit((u) => u.opts.webStreams === true && u.opts.dynAsync, "scr_stream_from_web_writable.c"),
+  // Writable.toWeb wraps the writable in a web WritableStream.
+  unit(
+    (u) => u.opts.stream && u.opts.webStreams === true && u.opts.dynAsync,
+    "scr_stream_writable_to_web.c",
+  ),
+  // Duplex.toWeb builds both adapters over the duplex.
+  unit(
+    (u) => u.opts.stream && u.opts.webStreams === true && u.opts.dynAsync,
+    "scr_stream_to_web_pair.c",
+  ),
+  // Its checked-dynamic entry point unwraps a boxed duplex (scr_stream_dyn.c)
+  // and builds the typed adapters, so it needs both units' features.
+  unit(
+    (u) => u.opts.streamDyn === true && u.opts.webStreams === true && u.opts.dynAsync,
+    "scr_stream_to_web_pair_dyn.c",
+  ),
   // The dynamic global object's answer for the Node globals the native
   // runtime does not implement (host-globals.ts).
   unit((u) => u.opts.hostAbsentGlobals === true, "scr_global_host_absent.c"),
+  // The stderr report of a deferred diagnostic that fires
+  // (ir/deferred-fence.ts).
+  unit((u) => u.opts.deferredFence === true, "scr_deferred_fence.c"),
+  // `fn.constructor = value` on a value the checker types as a function.
+  unit((u) => u.opts.functionOwnWrite === true, "scr_dyn_fn_own.c"),
 ];
 
-/** The arguments of the optional runtime inputs, in link order. */
-function runtimeUnitArgs(u: RuntimeUnitContext): string[] {
+/** The arguments of the optional runtime inputs, in link order. Exported
+ * for the unit-selection test that pins the sources a feature's code calls. */
+export function runtimeUnitArgs(u: RuntimeUnitContext): string[] {
   return RUNTIME_UNITS.flatMap((entry) =>
     entry.args
       ? [...entry.args(u)]
@@ -491,6 +696,8 @@ const RUNTIME_DEFINES: readonly {
 }[] = [
   { define: "SCR_TEXT_DECODER_LEGACY", when: (opts) => opts.textDecoderLegacy },
   { define: "SCR_WARNING_REPLACE", when: (opts) => opts.warningReplace },
+  // scr_async.c's reject closure for a checked-dynamic promise reason.
+  { define: "SCR_PROMISE_REJECT_DYN", when: (opts) => opts.promiseRejectDyn },
   // scr_node_builtin.c's dynamic global read throws for the plain Node
   // globals the native runtime does not implement; a program with a computed
   // global read or `… in globalThis` selects that build (host-globals.ts).
@@ -500,29 +707,60 @@ const RUNTIME_DEFINES: readonly {
   // builds selected by runtime-pack-matrix.mjs, so the source build must name
   // the same builds.
   { define: "SCR_JS_OBJECT_MODEL", when: (opts) => opts.jsObjectModel },
-  { define: "SCR_STDIO_EXTENDED", when: (opts) => opts.stdioExtended },
-  // The wave's prepend registrations and stdin.isRaw (scr_events.c,
-  // scr_async_dyn.c), server.off (scr_net.c) and copyFile's mode form
-  // (scr_fs_cp.c). The source build compiles these units from source, so the
-  // defines must name the same builds runtime-pack-matrix.mjs selects.
+  // The wave's prepend registrations and stdin.isRaw (scr_async_dyn.c), the
+  // server event registry's extras (scr_net.c, scr_http.c) and copyFile's
+  // mode form (scr_fs_cp.c). The source build compiles these units from
+  // source, so the defines must name the same builds runtime-pack-matrix.mjs
+  // selects.
   { define: "SCR_PROCESS_EXTRAS", when: (opts) => opts.processExtras },
   { define: "SCR_NET_SERVER_OFF", when: (opts) => opts.processExtras },
+  { define: "SCR_HTTP_SERVER_META", when: (opts) => opts.processExtras },
+  // scr_http.c's IncomingMessage body bridge: the unit's only code that
+  // reaches the stream unit. The source build must name the build
+  // runtime-pack-matrix.mjs selects for the same fact.
+  { define: "SCR_HTTP_BODY_ITER", when: (opts) => opts.httpBodyIter },
+  // scr_inspect.c's install table exists only in this build for
+  // assert.ifError: main() and the library initializer call
+  // scr_inspect_install() for it, and only this build links the dyn renderer.
+  { define: "SCR_ASSERT_INSPECT_OPS", when: (opts) => opts.assertIfErrorDyn === true },
   { define: "SCR_FS_FLAGS", when: (opts) => opts.fsFlags },
+  // scr_map.c's checked-dynamic key of a boxed promise: the identity cell
+  // its adapters share, in the programs that link the unit that makes them.
+  { define: "SCR_DYN_PROMISE_KEYS", when: linksDynPromiseUnit },
+  // scr_json.c's function-property write/define/delete paths and
+  // scr_dyn_invoke.c's own call/apply/bind dispatch: the source build must
+  // name the builds runtime-pack-matrix.mjs selects.
+  { define: "SCR_FN_MEMBER_PROPS", when: (opts) => opts.fnMemberProps },
   // scr_child.c's spawnSync and exec/execFile-callback `cwd`/`input`/`shell`
   // entries.
   { define: "SCR_CHILD_CP_OPTIONS", when: (opts) => opts.childOptionExt },
   // scr_stream.c's write-callback error publication, which the compiler's
   // error-first write adapter reads.
   { define: "SCR_STREAM_WRITE_ERRORS", when: (opts) => opts.streamWriteErrors },
-  // scr_events.c's typed process output write slot.
-  { define: "SCR_STDIO_WRITE_SLOT", when: (opts) => opts.stdioWriteSlot },
-  // scr_async.c's native promise reactions, which the web streams unit uses,
-  // scr_dyn_builtin_class.c's instanceof over its classes, and scr_fetch.c's
-  // bodies of its streams.
-  { define: "SCR_NATIVE_REACTIONS", when: (opts) => opts.webStreams },
+  // scr_fs_stream.c's `signal` option, whose abort listener comes from the
+  // event-target unit.
+  { define: "SCR_FS_STREAM_SIGNAL", when: (opts) => opts.fsStreamSignal },
+  // scr_dyn_builtin_class.c's instanceof over the web streams unit's classes,
+  // and scr_fetch.c's bodies of its streams.
   { define: "SCR_HANDLE_CLASSES", when: (opts) => opts.webStreams },
+  // scr_fetch.c's Blob/File request bodies: the blob's bytes, with its type
+  // as Content-Type when the request sets none.
+  { define: "SCR_WEB_BODIES", when: (opts) => opts.webBodies },
   { define: "SCR_YIN", when: (opts) => opts.youngNursery },
+  // scr_child.c's spawnSync result keeps the spawn errno and argv so
+  // `.error` answers Node's errnoException fields (errno, syscall, path,
+  // spawnargs); a program that never reads `.error` keeps the default build.
+  { define: "SCR_CHILD_ERR_FIELDS", when: (opts) => opts.childErrorFields },
+  // scr_child.c's flowing state for a child's output streams (pause(),
+  // resume(), isPaused(), readableFlowing).
+  { define: "SCR_CHILD_STREAM_FLOW", when: (opts) => opts.childStreamFlow },
   { define: "SCR_NODE_ISLANDS", when: (opts) => opts.nodeIsland },
+  // scr_node_island.c's bootstrap carries the stdio accessor and calls
+  // scr_node_island_stdio.c when Node has started.
+  { define: "SCR_NODE_ISLAND_STDIO", when: (opts) => opts.nodeIsland && opts.stdioObject },
+  // scr_events.c's stream object asks scr_tty_colors.c for getColorDepth
+  // and hasColors on a terminal.
+  { define: "SCR_TTY_COLORS", when: (opts) => opts.events && opts.ttyColors },
 ];
 
 function runtimeDefineArgs(opts: CcOptions): string[] {
@@ -551,12 +789,26 @@ export async function compileCInternal(
   const cipher = opts.cipher ?? false;
   const ecdh = opts.ecdh ?? false;
   const dh = opts.dh ?? false;
+  const argon2 = opts.argon2 ?? false;
+  const mlkem = opts.mlkem ?? false;
   const pki = opts.pki ?? false;
   const mbedtls = tls || cipher || ecdh || dh || pki;
   const brotli = (opts.zlib ?? false) && opts.brotli === true;
   const zstd = (opts.zlib ?? false) && opts.zstd === true;
   const icu = opts.intl ?? false;
+  const sqlite = opts.sqlite ?? false;
   const driver = resolveCc();
+  // COFF retains the process warning/listener references in both units,
+  // and the timeline references histogram and loop metrics. Direct compileC
+  // callers can request these units without going through the frontend.
+  if (targetPlatform(driver) === "win32") {
+    if (opts.eventTarget || nativeFetch || opts.webSocket || opts.abortSignal) {
+      opts = { ...opts, emitter: true, symbol: true, dynInvoke: true };
+    }
+    if (opts.events || linksDynPromiseUnit(opts)) {
+      opts = { ...opts, events: true, dynAsync: true, perfLoop: true };
+    }
+  }
   const darwinDebugSymbols = needsDarwinDebugSymbols(
     targetPlatform(driver),
     optimization,
@@ -593,7 +845,8 @@ export async function compileCInternal(
   );
   const executableLinkFlags = [
     ...executableSectionFlags.link,
-    ...executableOptimizationLinkerArgs(targetPlatform(driver), optimization),
+    ...executableHardeningLinkerArgs(targetPlatform(driver), isMuslTarget(driver)),
+    ...executableOptimizationLinkerArgs(targetPlatform(driver), optimization, isMuslTarget(driver)),
     ...executableStripLinkerArgs(targetPlatform(driver), opts.strip ?? false),
     ...windowsSubsystemArgs,
   ];
@@ -795,8 +1048,14 @@ export async function compileCInternal(
   let tlsArchive = mbedtls
     ? tlsArchivePath(sanitize, driver, vendorBuildIdentity, vendorCacheRoot)
     : null;
+  let mlkemArchive = mlkem
+    ? mlkemArchivePath(sanitize, driver, vendorBuildIdentity, vendorCacheRoot)
+    : null;
   let brotliArchive = brotli
     ? brotliArchivePath(sanitize, driver, vendorBuildIdentity, vendorCacheRoot)
+    : null;
+  let sqliteArchive = sqlite
+    ? sqliteArchivePath(sanitize, driver, vendorBuildIdentity, vendorCacheRoot)
     : null;
   // The installed runtime pack's ICU archive is the one this path would
   // build (uninstrumented either way), so a pack that ships it and its
@@ -858,6 +1117,23 @@ export async function compileCInternal(
           : await stageVendorInputs(materialize, join(stageRoot, "tls"));
       tlsArchive = paths[0]!;
     }
+    if (mlkem) {
+      const cachedArchive = mlkemArchivePath(
+        sanitize,
+        driver,
+        vendorBuildIdentity,
+        materializeCacheRoot,
+      );
+      protectCachedArtifact(cacheWarmPaths, cachedArchive);
+      const materialize = async (): Promise<string[]> => [
+        await ensureMlkemArchive(sanitize, driver, vendorBuildIdentity, materializeCacheRoot),
+      ];
+      const paths =
+        stageRoot === undefined
+          ? await materialize()
+          : await stageVendorInputs(materialize, join(stageRoot, "mlkem"));
+      mlkemArchive = paths[0]!;
+    }
     if (brotli) {
       const cachedArchive = brotliArchivePath(
         sanitize,
@@ -874,6 +1150,23 @@ export async function compileCInternal(
           ? await materialize()
           : await stageVendorInputs(materialize, join(stageRoot, "brotli"));
       brotliArchive = paths[0]!;
+    }
+    if (sqlite) {
+      const cachedArchive = sqliteArchivePath(
+        sanitize,
+        driver,
+        vendorBuildIdentity,
+        materializeCacheRoot,
+      );
+      protectCachedArtifact(cacheWarmPaths, cachedArchive);
+      const materialize = async (): Promise<string[]> => [
+        await ensureSqliteArchive(sanitize, driver, vendorBuildIdentity, materializeCacheRoot),
+      ];
+      const paths =
+        stageRoot === undefined
+          ? await materialize()
+          : await stageVendorInputs(materialize, join(stageRoot, "sqlite"));
+      sqliteArchive = paths[0]!;
     }
     if (icu && icuPack === null) {
       const cachedArchive = icuArchivePath(driver, vendorBuildIdentity, materializeCacheRoot);
@@ -949,7 +1242,7 @@ export async function compileCInternal(
     ...threadArgs,
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
-      ? ["-O1", "-fsanitize=address", "-DSCR_RC_AUDIT"]
+      ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
       : [optimization === "dev" ? "-O0" : "-O2"]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
@@ -969,6 +1262,7 @@ export async function compileCInternal(
     "-Wno-deprecated-declarations", // ucontext fibers (scr_async.c)
     "-I",
     rtDir,
+    ...(mlkem ? ["-I", vendorMlkemDir(), "-I", join(vendorMlkemDir(), "src")] : []),
     ...runtimeSources.map((f) => rt(join(rtDir, f))),
     ...runtimeUnitArgs({
       opts,
@@ -984,15 +1278,20 @@ export async function compileCInternal(
       cipher,
       ecdh,
       dh,
+      argon2,
       pki,
       lreObjects,
       zlibObjects,
       zstdObjects,
       tlsArchive,
+      mlkemArchive,
       brotliArchive,
+      sqliteArchive,
       icuArchive,
       icuIncludeDirs,
     }),
+    // The ML-KEM cores follow the wrapper that references them.
+    ...(mlkemArchive !== null ? [mlkemArchive] : []),
     // A .ll program TU (the LLVM backend) deliberately carries no target
     // triple (byte-stable output; clang supplies the host/SCRIPTC_TARGET
     // triple exactly as it does for .c) — silence the -Woverride-module
@@ -1028,7 +1327,7 @@ export async function compileCInternal(
     ...threadArgs,
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(sanitize
-      ? ["-O1", "-fsanitize=address", "-DSCR_RC_AUDIT"]
+      ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
       : [optimization === "dev" ? "-O0" : "-O2"]),
     ...executableSectionFlags.compile,
     ...runtimeDefineArgs(opts),
@@ -1040,6 +1339,8 @@ export async function compileCInternal(
     ...(regex ? ["-I", vendorEngineDir()] : []),
     ...(zlibObjects.length > 0 ? ["-I", vendorZlibDir()] : []),
     ...(tlsArchive !== null ? ["-I", join(vendorTlsDir(), "include")] : []),
+    ...(mlkem ? ["-I", vendorMlkemDir(), "-I", join(vendorMlkemDir(), "src")] : []),
+    ...(sqliteArchive !== null ? ["-I", vendorSqliteDir()] : []),
     ...icuIncludeDirs.flatMap((dir) => ["-I", dir]),
   ];
   // Keep sanitizer runtime objects optimized in both postures. Large dev
@@ -1258,7 +1559,7 @@ export async function compileCInternal(
     (opts.systemLibraries?.length ?? 0) === 0;
   let programDependencies: string | null = null;
   const linkProbeArgs = [
-    ...(sanitize ? ["-fsanitize=address"] : []),
+    ...(sanitize ? [SANITIZER_FLAG] : []),
     ...threadArgs,
     ...(opts.workers ? ["-DSCR_WORKERS"] : []),
     ...(targetPlatform(driver) === "win32" ? ["-ladvapi32", "-liphlpapi", "-lws2_32"] : []),
@@ -1675,8 +1976,14 @@ export async function compileCInternal(
         // failed shard stops the others from taking more work.
         let nextShard = 0;
         let failed = false;
+        // A sanitized shard is a debug-instrumented partition of a large
+        // module and peaks higher than a plain one; four at a time keeps a
+        // 16 GB runner out of swap. Plain shards keep one per core.
+        const shardLanes = sanitize
+          ? Math.min(entries.length, 4, availableParallelism())
+          : Math.min(entries.length, 8, availableParallelism());
         await Promise.all(
-          Array.from({ length: Math.min(entries.length, 8, availableParallelism()) }, async () => {
+          Array.from({ length: shardLanes }, async () => {
             while (!failed && nextShard < entries.length) {
               const entry = entries[nextShard++]!;
               await writeFile(entry.sourcePath, entry.source());

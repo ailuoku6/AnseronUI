@@ -24,6 +24,52 @@
  * friends; reads answer `string | undefined`), errno/syscall/path
  * typecheck and fence per member. */
 declare namespace NodeJS {
+  /* The type of process.stdout and process.stderr, under the name
+   * @types/node gives it. */
+  type TtyWriteStream = import("tty").WriteStream;
+  interface WriteStream extends TtyWriteStream {}
+  /* The signal names Node's process event surface accepts, spelled as
+   * @types/node spells them. The runtime resolves each name through its
+   * POSIX table; a name the host lacks registers as an inert event, and
+   * an uncatchable one (SIGKILL, SIGSTOP) throws Node's EINVAL. */
+  type Signals =
+    | "SIGABRT"
+    | "SIGALRM"
+    | "SIGBUS"
+    | "SIGCHLD"
+    | "SIGCONT"
+    | "SIGFPE"
+    | "SIGHUP"
+    | "SIGILL"
+    | "SIGINT"
+    | "SIGIO"
+    | "SIGIOT"
+    | "SIGKILL"
+    | "SIGPIPE"
+    | "SIGPOLL"
+    | "SIGPROF"
+    | "SIGPWR"
+    | "SIGQUIT"
+    | "SIGSEGV"
+    | "SIGSTKFLT"
+    | "SIGSTOP"
+    | "SIGSYS"
+    | "SIGTERM"
+    | "SIGTRAP"
+    | "SIGTSTP"
+    | "SIGTTIN"
+    | "SIGTTOU"
+    | "SIGUNUSED"
+    | "SIGURG"
+    | "SIGUSR1"
+    | "SIGUSR2"
+    | "SIGVTALRM"
+    | "SIGWINCH"
+    | "SIGXCPU"
+    | "SIGXFSZ"
+    | "SIGBREAK"
+    | "SIGLOST"
+    | "SIGINFO";
   interface ProcessVersions {
     readonly node: string;
     readonly openssl?: string;
@@ -49,12 +95,50 @@ declare namespace NodeJS {
     (): MemoryUsage;
     rss(): number;
   }
+  /* process.features: Node's flags, each with the value that holds for a
+   * compiled binary (no inspector, not a debug build, no libuv, TLS and
+   * IPv6 present, no run-time TypeScript loading). A name Node does not
+   * define reads undefined through the index signature. */
+  interface ProcessFeatures {
+    readonly inspector: boolean;
+    readonly debug: boolean;
+    readonly uv: boolean;
+    readonly ipv6: boolean;
+    readonly tls_alpn: boolean;
+    readonly tls_sni: boolean;
+    readonly tls_ocsp: boolean;
+    readonly tls: boolean;
+    readonly openssl_is_boringssl: boolean;
+    readonly cached_builtins: boolean;
+    readonly require_module: boolean;
+    readonly quic: boolean;
+    readonly typescript: "strip" | "transform" | false;
+    readonly [name: string]: boolean | "strip" | "transform" | undefined;
+  }
   interface ProcessRelease {
     name: string;
     sourceUrl?: string | undefined;
     headersUrl?: string | undefined;
     libUrl?: string | undefined;
     lts?: string | undefined;
+  }
+  /* process.report: the diagnostic report of this process. A build with a
+   * Node island answers it from the island — the same process, so the
+   * report's sharedObjects lists the binary's real libraries; a build
+   * without islands fences the member rather than fabricating a report.
+   * The report object itself is checked-dynamic. */
+  interface ProcessReport {
+    directory: string;
+    filename: string;
+    compact: boolean;
+    excludeNetwork: boolean;
+    signal: string;
+    reportOnFatalError: boolean;
+    reportOnSignal: boolean;
+    reportOnUncaughtException: boolean;
+    excludeEnv: boolean;
+    getReport(error?: Error): object;
+    writeReport(filename?: string, error?: Error): string;
   }
   interface ResourceUsage {
     userCPUTime: number;
@@ -175,14 +259,35 @@ declare const console: {
 
 // node:console exports the global instance's bound methods and the Console
 // constructor: instances over process.stdout/process.stderr or node:stream
-// writables lower their log/info/debug/error/warn members; their remaining
-// methods are declared so unsupported uses reach named fences.
+// writables lower every member — the output members through util.format,
+// and count/time/group/table/trace/assert/clear over the instance's own
+// counters, timers and group indentation, written to its own streams.
 type ScriptcConsoleMethods = typeof console;
 declare module "node:console" {
+  export interface ConsoleConstructorOptions {
+    stdout?: unknown;
+    stderr?: unknown;
+    ignoreErrors?: boolean;
+    /** 'auto' colors only a terminal's inspect output, which this runtime
+     * never styles; false turns colors off — the two lower identically,
+     * and true is refused (the util.inspect colors boundary). */
+    colorMode?: boolean | "auto";
+    /** Spaces per open group (default 2), validated like Node's
+     * validateInteger(0..1000). */
+    groupIndentation?: number;
+  }
   export class Console {
+    /** The options form. Node destructures the known keys and ignores the
+     * rest; every initializer still evaluates, in source order. */
+    constructor(options: ConsoleConstructorOptions);
     constructor(stdout: unknown, stderr?: unknown, ignoreErrors?: boolean);
   }
-  export interface Console extends ScriptcConsoleMethods {}
+  /** Node's Console instances define the global console's members except
+   * the inspector-only three, which exist on the global console alone. */
+  export interface Console extends Omit<
+    ScriptcConsoleMethods,
+    "profile" | "profileEnd" | "timeStamp"
+  > {}
   export const log: ScriptcConsoleMethods["log"];
   export const info: ScriptcConsoleMethods["info"];
   export const debug: ScriptcConsoleMethods["debug"];
@@ -229,6 +334,98 @@ declare module "console" {
  * default, signal 0 as an existence probe, and Node's error shapes
  * (`kill ESRCH`/`kill EPERM` Errors, TypeErrors for unknown signals and
  * non-int32 pids). */
+/* The IPC channel of a forked child — an owned runtime handle, so a
+ * binding or parameter carrying one stays a checked-dynamic value and its
+ * ref()/unref() dispatch at run time (type-mapper's channel mapping). */
+interface ProcessChannel {
+  ref(): void;
+  unref(): void;
+}
+
+/* Node's permission model queries (--permission), which a compiled binary
+ * cannot enable: process.permission is undefined, the same as Node's
+ * without the flag. */
+interface ProcessPermission {
+  has(scope: string, reference?: string): boolean;
+  drop(scope: string, reference?: string): void;
+}
+
+/* The stdin stream as a value: what `const input = process.stdin` stores. */
+interface StdinStream {
+  readonly isTTY: boolean;
+  /* The descriptor the stream is built over (Node reports 0 here and
+   * 1/2 on stdout/stderr, whatever the underlying file is). */
+  readonly fd: 0;
+  /* True while a TTY stdin runs in raw mode; Node's own property is
+   * undefined on a non-TTY stdin (the `x || false` idiom). */
+  readonly isRaw: boolean;
+  on(event: "data", listener: (chunk: Uint8Array) => void): void;
+  /* After setEncoding("utf8"), 'data' delivers strings. */
+  on(event: "data", listener: (chunk: string) => void): void;
+  on(event: "end", listener: () => void): void;
+  on(event: "error", listener: (err: Error) => void): void;
+  /* Paused mode, as in Node: input stays buffered for read(), and the
+   * listener runs when input arrives while a read wanted more, and once
+   * at EOF. A 'readable' listener keeps the loop alive until EOF. */
+  on(event: "readable", listener: () => void): void;
+  /* readline.emitKeypressEvents(process.stdin)'s keys */
+  on(
+    event: "keypress",
+    listener: (str: string | undefined, key: import("readline").Key) => void,
+  ): void;
+  once(event: "data", listener: (chunk: Uint8Array) => void): void;
+  once(event: "data", listener: (chunk: string) => void): void;
+  once(event: "end", listener: () => void): void;
+  once(event: "error", listener: (err: Error) => void): void;
+  once(event: "readable", listener: () => void): void;
+  once(
+    event: "keypress",
+    listener: (str: string | undefined, key: import("readline").Key) => void,
+  ): void;
+  off(event: "data", listener: (chunk: Uint8Array) => void): void;
+  off(event: "data", listener: (chunk: string) => void): void;
+  off(event: "end", listener: () => void): void;
+  off(event: "error", listener: (err: Error) => void): void;
+  off(event: "readable", listener: () => void): void;
+  removeListener(event: "data", listener: (chunk: Uint8Array) => void): void;
+  removeListener(event: "data", listener: (chunk: string) => void): void;
+  removeListener(event: "end", listener: () => void): void;
+  removeListener(event: "error", listener: (err: Error) => void): void;
+  removeListener(event: "readable", listener: () => void): void;
+  /* The readable half of the stream. pause()/resume() set Node's flowing
+   * flag (input buffers instead of reaching 'data' listeners while
+   * paused, and flows again on resume); Node answers `this` and this
+   * call is statement-position only. read([size]) takes held input with
+   * Node's size coercion: a fractional size truncates, NaN (or no size)
+   * reads everything held, a size of zero or less reads nothing, and a
+   * size above 1 GiB throws Node's ERR_OUT_OF_RANGE. Null answers
+   * "nothing yet", and the answer is a Buffer, both exactly Node's.
+   * readableLength is what waits.
+   * isPaused() answers Node's paused mode: true after pause() or once a
+   * 'readable' listener is attached, and resume() with such a listener
+   * (or 'end') does not clear it. */
+  pause(): void;
+  resume(): void;
+  isPaused(): boolean;
+  /* Node's handle refcount: unref() lets the process exit with a
+   * consumer still registered, and ref() (the default) makes a consumer
+   * keep it alive again. Data still arrives while other work holds the
+   * loop, as in Node. Node returns `this` for chaining; this call is
+   * statement-position only. */
+  ref(): void;
+  unref(): void;
+  read(size?: number): Buffer | null;
+  readonly readableLength: number;
+  destroy(): void;
+  setEncoding(encoding: "utf8"): void;
+  /* Termios raw mode on a TTY stdin (libuv's UV_TTY_MODE_RAW, the mode
+   * Node applies); on a NON-TTY stdin the member does not exist in Node
+   * and the call throws Node's exact catchable TypeError. Node returns
+   * `this` for chaining; here the call is statement-position only. */
+  setRawMode(mode: boolean): void;
+  [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
+}
+
 declare var process: {
   getBuiltinModule(id: string): unknown;
   hrtime: {
@@ -257,10 +454,14 @@ declare var process: {
     readonly variables: { readonly [name: string]: string | number | boolean | undefined };
     readonly target_defaults?: { readonly default_configuration: string };
   };
-  /* Node's feature probes — a compiled binary has no inspector and is
-   * not a debug build; undeclared members read undefined through the
-   * index signature. */
-  readonly features: { readonly [name: string]: boolean | undefined };
+  /* Node's feature flags with the values that hold for a compiled binary
+   * (see NodeJS.ProcessFeatures). */
+  readonly features: NodeJS.ProcessFeatures;
+  /* The permission model's object. Node defines it only under
+   * --permission, a Node command-line mode a compiled binary cannot run
+   * with, so the member is undefined exactly as in Node without the flag;
+   * a member read on it throws Node's TypeError. */
+  readonly permission: ProcessPermission | undefined;
   /* umask(2) — sets the file-mode creation mask and returns the previous
    * one; the no-argument form reads without setting (Node's shape). */
   umask(mask?: number): number;
@@ -270,6 +471,9 @@ declare var process: {
   /* The extra CLI arguments Node itself consumed (--expose-internals,
    * ...): a compiled binary consumed none, so this is always []. */
   readonly execArgv: string[];
+  /* The option names the compatibility target accepts in NODE_OPTIONS —
+   * one stable set, like Node's. */
+  readonly allowedNodeEnvironmentFlags: ReadonlySet<string>;
   /* Node's internal "exit sequence started" flag (real, undocumented
    * surface — the test harness reads it): true while 'exit' listeners
    * run, false otherwise. */
@@ -286,6 +490,35 @@ declare var process: {
   geteuid?(): number;
   getegid?(): number;
   getgroups?(): number[];
+  /* The POSIX credential setters: a numeric id (validated as Node's
+   * uint32) or a user/group NAME resolved through getpwnam(3)/getgrnam(3);
+   * an unknown id throws Node's ERR_UNKNOWN_CREDENTIAL, an unusable one is
+   * the getpwnam-side error. Like the getters they are optional members
+   * (absent on Windows), so POSIX programs probe before calling. */
+  setuid?(id: number | string): void;
+  seteuid?(id: number | string): void;
+  setgid?(id: number | string): void;
+  setegid?(id: number | string): void;
+  setgroups?(groups: ReadonlyArray<string | number>): void;
+  /* initgroups(3): the user's base groups plus the extra group.
+   * @types/node does not declare this member; the runtime implements it. */
+  initgroups?(user: number | string, extraGroup: number | string): void;
+  /* The capture-callback pair: a function receives every uncaught
+   * exception (the 'uncaughtException' event then does not fire), null
+   * unsets it, and a second function while one is set throws. */
+  hasUncaughtExceptionCaptureCallback(): boolean;
+  setUncaughtExceptionCaptureCallback(cb: ((err: Error) => void) | null): void;
+  /* The inspector port, 9229 until a write; a write keeps the previous
+   * value unless it is 0 or 1024..65535 (Node's ERR_OUT_OF_RANGE). */
+  debugPort: number;
+  /* Source-map support for stack traces: false until enabled. */
+  readonly sourceMapsEnabled: boolean;
+  setSourceMapsEnabled(value: boolean): void;
+  /* The "Refable protocol": call the value's Symbol.for("nodejs.ref") /
+   * Symbol.for("nodejs.unref") method (or its ref/unref member) with the
+   * value as the receiver; null and undefined are no-ops. */
+  ref(maybeRefable: any): void;
+  unref(maybeRefable: any): void;
   readonly ppid: number;
   /* libuv's process title: argv[0] until set; a write is truncated to
    * the original argument area on POSIX and sets the console title on
@@ -293,6 +526,19 @@ declare var process: {
   title: string;
   argv0: string;
   readonly release: NodeJS.ProcessRelease;
+  /* The diagnostic report (Node islands only; see NodeJS.ProcessReport). */
+  readonly report: NodeJS.ProcessReport;
+  /* Exit and beforeExit callbacks for objects the program registers. The
+   * callback receives the object and the event name. */
+  readonly finalization: {
+    register(ref: object, callback: (ref: object, event: "exit") => void): void;
+    registerBeforeExit(ref: object, callback: (ref: object, event: "beforeExit") => void): void;
+    unregister(ref: object): void;
+  };
+  /* Terminate the process with SIGABRT after its output is flushed
+   * (Node's diagnostics dump names its own addresses and is not
+   * reproduced; the signal and the flush are). */
+  abort(): never;
   /* signal admits null (Node treats it as the SIGTERM default) — real
    * callers forward a `string | null` result field. */
   kill(pid: number, signal?: string | number | null): true;
@@ -303,6 +549,11 @@ declare var process: {
    * process.emitWarning); undefined until assigned. */
   noDeprecation?: boolean;
   throwDeprecation?: boolean;
+  /* Show the stack trace of a warning in place of its one-line report
+   * (Node's --trace-deprecation and --trace-warnings): undefined until
+   * assigned, since no command-line flag reaches a compiled binary. */
+  traceDeprecation?: boolean;
+  traceProcessWarnings?: boolean;
   /* `never`, like @types/node: code behind an early-exit guard narrows
    * (`if (!x) process.exit(1)` proves x afterwards) — typed `void` the
    * guard narrows nothing and correct programs fail preflight. The
@@ -330,8 +581,8 @@ declare var process: {
    * preserved. The boolean is Node's backpressure signal — these synchronous
    * writes always return true. Static BufferEncoding arguments and the
    * completion callback overloads match Node's WritableStream surface. */
-  stdout: import("tty").WriteStream;
-  stderr: import("tty").WriteStream;
+  stdout: NodeJS.WriteStream;
+  stderr: NodeJS.WriteStream;
   /* The stdin stream, the piped-input slice: the TTY probe, the
    * data/end/error/readable events and readline's 'keypress' (on and once
    * — a 'data' or 'readable' listener keeps the event loop alive until
@@ -339,78 +590,44 @@ declare var process: {
    * resume, isPaused, read, readableLength), destroy() (full teardown:
    * nothing fires after, the loop stops waiting), and async iteration
    * (`for await (const chunk of process.stdin)` — chunks are Uint8Array
-   * values, ending at EOF). setEncoding has no lowering (chunks stay
-   * bytes; decode with TextDecoder). */
-  stdin: {
-    readonly isTTY: boolean;
-    /* The descriptor the stream is built over (Node reports 0 here and
-     * 1/2 on stdout/stderr, whatever the underlying file is). */
-    readonly fd: 0;
-    /* True while a TTY stdin runs in raw mode; Node's own property is
-     * undefined on a non-TTY stdin (the `x || false` idiom). */
-    readonly isRaw: boolean;
-    on(event: "data", listener: (chunk: Uint8Array) => void): void;
-    on(event: "end", listener: () => void): void;
-    on(event: "error", listener: (err: Error) => void): void;
-    /* Paused mode, as in Node: input stays buffered for read(), and the
-     * listener runs when input arrives while a read wanted more, and once
-     * at EOF. A 'readable' listener keeps the loop alive until EOF. */
-    on(event: "readable", listener: () => void): void;
-    /* readline.emitKeypressEvents(process.stdin)'s keys */
-    on(
-      event: "keypress",
-      listener: (str: string | undefined, key: import("readline").Key) => void,
-    ): void;
-    once(event: "data", listener: (chunk: Uint8Array) => void): void;
-    once(event: "end", listener: () => void): void;
-    once(event: "error", listener: (err: Error) => void): void;
-    once(event: "readable", listener: () => void): void;
-    once(
-      event: "keypress",
-      listener: (str: string | undefined, key: import("readline").Key) => void,
-    ): void;
-    /* The readable half of the stream. pause()/resume() set Node's flowing
-     * flag (input buffers instead of reaching 'data' listeners while
-     * paused, and flows again on resume); Node answers `this` and this
-     * call is statement-position only. read([size]) takes held input with
-     * Node's size coercion: a fractional size truncates, NaN (or no size)
-     * reads everything held, a size of zero or less reads nothing, and a
-     * size above 1 GiB throws Node's ERR_OUT_OF_RANGE. Null answers
-     * "nothing yet", and the answer is a Buffer, both exactly Node's.
-     * readableLength is what waits.
-     * isPaused() answers Node's paused mode: true after pause() or once a
-     * 'readable' listener is attached, and resume() with such a listener
-     * (or 'end') does not clear it. */
-    pause(): void;
-    resume(): void;
-    isPaused(): boolean;
-    read(size?: number): Buffer | null;
-    readonly readableLength: number;
-    destroy(): void;
-    setEncoding(encoding: "utf8"): void;
-    /* Termios raw mode on a TTY stdin (libuv's UV_TTY_MODE_RAW, the mode
-     * Node applies); on a NON-TTY stdin the member does not exist in Node
-     * and the call throws Node's exact catchable TypeError. Node returns
-     * `this` for chaining; here the call is statement-position only. */
-    setRawMode(mode: boolean): void;
-    [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
-  };
-  /* Process events, the CLI slice: SIGINT/SIGTERM handlers (watching a
+   * values, ending at EOF). setEncoding("utf8") makes later 'data' chunks
+   * strings, split multibyte sequences included. off()/removeListener()
+   * remove a listener by function identity, as Node does. */
+  stdin: StdinStream;
+  /* Process events, the CLI slice: the named POSIX signals (watching a
    * signal replaces its default disposition; removing the last listener
    * restores it; signal listeners never keep the loop alive — all Node's
-   * rules) and the 'exit' hook (runs synchronously at termination with
-   * the exit code; scheduling anything from it is too late, like Node).
-   * `once` auto-removes after the first delivery; `off` removes by
-   * listener identity — bind the listener to a const so registration and
-   * removal see the same value. */
-  on(event: "SIGINT" | "SIGTERM", listener: () => void): void;
+   * rules), the 'exit' hook (runs synchronously at termination with the
+   * exit code; scheduling anything from it is too late, like Node) and
+   * the 'beforeExit' hook (runs each time the loop runs out of ref'd work,
+   * with process.exitCode; work it schedules runs, and Node emits it again
+   * at the next exhaustion while listeners remain — scheduling only
+   * nextTicks or microtasks does not re-emit it). `once` auto-removes
+   * after the first delivery; `off` removes by listener identity — bind
+   * the listener to a const so registration and removal see the same
+   * value. */
+  on(event: NodeJS.Signals, listener: (signal: NodeJS.Signals, number: number) => void): void;
   on(event: "exit", listener: (code: number) => void): void;
+  on(event: "beforeExit", listener: (code: number) => void): void;
   /* prependListener — the same registration at the FRONT of the event's
    * listener list (Node's EventEmitter order), for the registries that
    * own a prepend entry ('exit' and the signal family). prependOnceListener
    * has no lowering. */
-  prependListener(event: "SIGINT" | "SIGTERM", listener: () => void): void;
+  prependListener(
+    event: NodeJS.Signals,
+    listener: (signal: NodeJS.Signals, number: number) => void,
+  ): void;
   prependListener(event: "exit", listener: (code: number) => void): void;
+  prependListener(event: "beforeExit", listener: (code: number) => void): void;
+  prependListener(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  /* @types/node types the first parameter Error; accept that spelling too. */
+  prependListener(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
   /* 'warning' — Node's process-warning channel: listeners receive the
    * warning Error (as a dyn value); emitWarning and the runtime's
    * deprecation sites dispatch synchronously (SEMANTICS.md). */
@@ -420,36 +637,134 @@ declare var process: {
    * suppressing the default report. 'rejectionHandled' — the sibling
    * event, fired once when a delivered promise later gains a handler
    * (promise payload, Node's shape). */
-  on(event: "unhandledRejection", listener: (reason: unknown, promise: unknown) => void): void;
-  on(event: "rejectionHandled", listener: (promise: unknown) => void): void;
-  once(event: "SIGINT" | "SIGTERM", listener: () => void): void;
+  on(
+    event: "unhandledRejection",
+    listener: (reason: unknown, promise: Promise<unknown>) => void,
+  ): void;
+  on(event: "rejectionHandled", listener: (promise: Promise<unknown>) => void): void;
+  /* 'multipleResolves' — a resolution or rejection that reached a promise
+   * which already resolved: (type, promise, value), delivered on the tick
+   * queued at that settle, with Node's one-time DEP0160 warning. */
+  on(
+    event: "multipleResolves",
+    listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
+  ): void;
+  /* 'uncaughtException' and 'uncaughtExceptionMonitor' — Node's process
+   * error channel: the monitor listener observes a thrown error before the
+   * default report, the handler listener replaces it, and origin names the
+   * channel that raised it. */
+  on(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  on(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  once(event: NodeJS.Signals, listener: (signal: NodeJS.Signals, number: number) => void): void;
   once(event: "exit", listener: (code: number) => void): void;
-  once(event: "unhandledRejection", listener: (reason: unknown, promise: unknown) => void): void;
-  once(event: "rejectionHandled", listener: (promise: unknown) => void): void;
-  off(event: "SIGINT" | "SIGTERM", listener: () => void): void;
+  once(event: "beforeExit", listener: (code: number) => void): void;
+  once(
+    event: "unhandledRejection",
+    listener: (reason: unknown, promise: Promise<unknown>) => void,
+  ): void;
+  once(event: "rejectionHandled", listener: (promise: Promise<unknown>) => void): void;
+  once(
+    event: "multipleResolves",
+    listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
+  ): void;
+  once(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  once(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  off(event: NodeJS.Signals, listener: (signal: NodeJS.Signals, number: number) => void): void;
   off(event: "exit", listener: (code: number) => void): void;
+  off(event: "beforeExit", listener: (code: number) => void): void;
   off(event: "warning", listener: (warning: Error & { code?: string }) => void): void;
-  off(event: "unhandledRejection", listener: (reason: unknown, promise: unknown) => void): void;
-  off(event: "rejectionHandled", listener: (promise: unknown) => void): void;
+  off(
+    event: "unhandledRejection",
+    listener: (reason: unknown, promise: Promise<unknown>) => void,
+  ): void;
+  off(event: "rejectionHandled", listener: (promise: Promise<unknown>) => void): void;
+  off(
+    event: "multipleResolves",
+    listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
+  ): void;
+  off(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  off(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
   /* removeListener IS off — Node aliases them; both lower identically. */
-  removeListener(event: "SIGINT" | "SIGTERM", listener: () => void): void;
+  removeListener(
+    event: NodeJS.Signals,
+    listener: (signal: NodeJS.Signals, number: number) => void,
+  ): void;
   removeListener(event: "exit", listener: (code: number) => void): void;
+  removeListener(event: "beforeExit", listener: (code: number) => void): void;
   removeListener(event: "warning", listener: (warning: Error & { code?: string }) => void): void;
   removeListener(
     event: "unhandledRejection",
-    listener: (reason: unknown, promise: unknown) => void,
+    listener: (reason: unknown, promise: Promise<unknown>) => void,
   ): void;
-  removeListener(event: "rejectionHandled", listener: (promise: unknown) => void): void;
+  removeListener(event: "rejectionHandled", listener: (promise: Promise<unknown>) => void): void;
+  removeListener(
+    event: "multipleResolves",
+    listener: (type: "resolve" | "reject", promise: Promise<unknown>, value: unknown) => void,
+  ): void;
+  removeListener(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: unknown, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  removeListener(
+    event: "uncaughtException" | "uncaughtExceptionMonitor",
+    listener: (err: Error, origin: "uncaughtException" | "unhandledRejection") => void,
+  ): void;
+  /* Event-listener introspection over the process events this runtime
+   * registers: the signal family, 'exit', 'beforeExit',
+   * 'uncaughtException'/'uncaughtExceptionMonitor', 'unhandledRejection',
+   * 'rejectionHandled', 'multipleResolves' and 'warning'. A once
+   * registration answers its original listener (Node unwraps the once
+   * wrapper), an unknown event name answers [] / 0, and removing a
+   * signal's last listener restores its default disposition. */
+  listeners(event: string | symbol): Function[];
+  listenerCount(event: string | symbol): number;
+  removeAllListeners(event?: string | symbol): this;
   /* emitWarning — Node's full grammar (string or Error warning; type/
    * ctor/options second; code/ctor third). */
   emitWarning(warning: string | Error, ...args: any[]): void;
+  /* process.emit — the exception events (uncaughtException and
+   * uncaughtExceptionMonitor) run their listeners and answer whether any
+   * existed; a custom event answers false. The other process event
+   * families' listeners are typed closures and are refused at lowering. */
+  emit(event: string, ...args: any[]): boolean;
   /** Present in a child created by child_process.fork(). */
   readonly connected: boolean;
-  send?(message: object, callback?: (error: Error | null) => void): boolean;
+  /* The IPC channel of a forked child — Node's Control: `undefined` in a
+   * process that never had a channel, null once the channel is gone
+   * (local or remote disconnect), and otherwise the channel object.
+   * `ref()` keeps the channel's messages feeding the loop alive even
+   * without a listener, `unref()` lets the process exit with the channel
+   * open (an explicit call overrides the listener-driven ref state);
+   * both return undefined. */
+  channel?: ProcessChannel;
+  send?(
+    message: object,
+    sendHandleOrCallback?: null | ((error: Error | null) => void),
+    optionsOrCallback?: object | null | ((error: Error | null) => void),
+    callback?: (error: Error | null) => void,
+  ): boolean;
   disconnect(): void;
-  on(event: "message", listener: (message: any) => void): void;
+  on(event: "message", listener: (message: any, sendHandle?: any) => void): void;
   on(event: "disconnect", listener: () => void): void;
-  once(event: "message", listener: (message: any) => void): void;
+  once(event: "message", listener: (message: any, sendHandle?: any) => void): void;
   once(event: "disconnect", listener: () => void): void;
 };
 
@@ -568,6 +883,31 @@ interface DOMException extends Error {
 declare var DOMException: {
   new (message?: unknown, nameOrOptions?: unknown): DOMException;
   readonly prototype: DOMException;
+  readonly INDEX_SIZE_ERR: number;
+  readonly DOMSTRING_SIZE_ERR: number;
+  readonly HIERARCHY_REQUEST_ERR: number;
+  readonly WRONG_DOCUMENT_ERR: number;
+  readonly INVALID_CHARACTER_ERR: number;
+  readonly NO_DATA_ALLOWED_ERR: number;
+  readonly NO_MODIFICATION_ALLOWED_ERR: number;
+  readonly NOT_FOUND_ERR: number;
+  readonly NOT_SUPPORTED_ERR: number;
+  readonly INUSE_ATTRIBUTE_ERR: number;
+  readonly INVALID_STATE_ERR: number;
+  readonly SYNTAX_ERR: number;
+  readonly INVALID_MODIFICATION_ERR: number;
+  readonly NAMESPACE_ERR: number;
+  readonly INVALID_ACCESS_ERR: number;
+  readonly VALIDATION_ERR: number;
+  readonly TYPE_MISMATCH_ERR: number;
+  readonly SECURITY_ERR: number;
+  readonly NETWORK_ERR: number;
+  readonly ABORT_ERR: number;
+  readonly URL_MISMATCH_ERR: number;
+  readonly QUOTA_EXCEEDED_ERR: number;
+  readonly TIMEOUT_ERR: number;
+  readonly INVALID_NODE_TYPE_ERR: number;
+  readonly DATA_CLONE_ERR: number;
 };
 
 /* WebCrypto (scr_webcrypto.c): crypto.subtle's importKey, generateKey and
@@ -667,6 +1007,7 @@ type KeyFormat =
   | "raw"
   | "raw-private"
   | "raw-public"
+  | "raw-seed"
   | "raw-secret"
   | "raw-seed"
   | "spki";
@@ -709,6 +1050,57 @@ interface RsaHashedImportParams extends Algorithm {
 interface RsaPssParams extends Algorithm {
   saltLength: number;
 }
+/* Node 24's modern algorithm parameter dictionaries. These are the
+ * documented type shapes: the algorithms that consume them (Argon2, cSHAKE,
+ * KMAC, ECDH, KangarooTwelve, RSA-OAEP and TurboSHAKE) are not implemented,
+ * so the dictionaries are declared for typed sources but not admitted by a
+ * SubtleCrypto method signature. */
+interface Argon2Params extends Algorithm {
+  nonce: BufferSource;
+  memory: number;
+  passes: number;
+  parallelism: number;
+  associatedData?: BufferSource;
+  secretValue?: BufferSource;
+  version?: number;
+}
+interface CShakeParams extends Algorithm {
+  outputLength: number;
+  functionName?: BufferSource;
+  customization?: BufferSource;
+}
+interface ContextParams extends Algorithm {
+  context?: BufferSource;
+}
+interface EcdhKeyDeriveParams extends Algorithm {
+  public: CryptoKey;
+}
+interface KangarooTwelveParams extends Algorithm {
+  outputLength: number;
+  customization?: BufferSource;
+}
+interface KmacImportParams extends Algorithm {
+  length?: number;
+}
+interface KmacKeyAlgorithm extends KeyAlgorithm {
+  length: number;
+}
+interface KmacKeyGenParams extends Algorithm {
+  length?: number;
+}
+interface KmacParams extends Algorithm {
+  /* Node's runtime reads the dictionary's name and ignores this member. */
+  algorithm?: string;
+  outputLength: number;
+  customization?: BufferSource;
+}
+interface RsaOaepParams extends Algorithm {
+  label?: BufferSource;
+}
+interface TurboShakeParams extends Algorithm {
+  outputLength: number;
+  domainSeparation?: number;
+}
 interface EcKeyAlgorithm extends KeyAlgorithm {
   namedCurve: string;
 }
@@ -722,61 +1114,93 @@ interface CryptoKeyPair {
   publicKey: CryptoKey;
 }
 /* HMAC and AES keys generate, import and export as 'raw' and 'jwk'
- * (PBKDF2 and HKDF keys import as 'raw'); ECDSA and RSA keys generate,
- * import and export as 'spki', 'pkcs8' and 'jwk', and ECDSA public keys as
- * 'raw'. */
+ * (PBKDF2 and HKDF keys import as 'raw'); ECDSA, ECDH, X25519 and RSA keys
+ * generate, import and export as 'spki', 'pkcs8' and 'jwk', ECDSA and
+ * ECDH public keys as 'raw', and X25519 public keys as 'raw'. RSA-OAEP
+ * encrypts and decrypts. */
 interface SubtleCrypto {
   decrypt(
-    algorithm: AesGcmParams | AesCbcParams | AesCtrParams,
+    algorithm: AesGcmParams | AesCbcParams | AesCtrParams | AeadParams | RsaOaepParams,
     key: CryptoKey,
     data: BufferSource,
   ): Promise<ArrayBuffer>;
   deriveBits(
-    algorithm: Pbkdf2Params | HkdfParams,
+    algorithm: Argon2Params | Pbkdf2Params | HkdfParams | EcdhKeyDeriveParams,
     baseKey: CryptoKey,
     length?: number | null,
   ): Promise<ArrayBuffer>;
   deriveKey(
-    algorithm: Pbkdf2Params | HkdfParams,
+    algorithm: Argon2Params | Pbkdf2Params | HkdfParams | EcdhKeyDeriveParams,
     baseKey: CryptoKey,
     derivedKeyType: AlgorithmIdentifier | AesDerivedKeyParams | HmacImportParams,
     extractable: boolean,
     keyUsages: readonly KeyUsage[],
   ): Promise<CryptoKey>;
-  digest(algorithm: AlgorithmIdentifier, data: BufferSource): Promise<ArrayBuffer>;
+  digest(
+    algorithm: AlgorithmIdentifier | CShakeParams | KangarooTwelveParams | TurboShakeParams,
+    data: BufferSource,
+  ): Promise<ArrayBuffer>;
   encrypt(
-    algorithm: AesGcmParams | AesCbcParams | AesCtrParams,
+    algorithm: AesGcmParams | AesCbcParams | AesCtrParams | AeadParams | RsaOaepParams,
     key: CryptoKey,
     data: BufferSource,
   ): Promise<ArrayBuffer>;
   exportKey(format: "jwk", key: CryptoKey): Promise<JsonWebKey>;
   exportKey(format: Exclude<KeyFormat, "jwk">, key: CryptoKey): Promise<ArrayBuffer>;
+  getPublicKey(key: CryptoKey, keyUsages: readonly KeyUsage[]): Promise<CryptoKey>;
   generateKey(
-    algorithm: EcKeyGenParams | RsaHashedKeyGenParams | "Ed25519" | { name: "Ed25519" },
+    algorithm:
+      | EcKeyGenParams
+      | RsaHashedKeyGenParams
+      | "Ed25519"
+      | { name: "Ed25519" }
+      | "X25519"
+      | { name: "X25519" }
+      | "X448"
+      | { name: "X448" }
+      | "ML-KEM-512"
+      | "ML-KEM-768"
+      | "ML-KEM-1024"
+      | { name: "ML-KEM-512" | "ML-KEM-768" | "ML-KEM-1024" },
     extractable: boolean,
     keyUsages: readonly KeyUsage[],
   ): Promise<CryptoKeyPair>;
   generateKey(
-    algorithm: AesKeyGenParams | HmacKeyGenParams,
+    algorithm:
+      | AesKeyGenParams
+      | HmacKeyGenParams
+      | KmacKeyGenParams
+      | "ChaCha20-Poly1305"
+      | { name: "ChaCha20-Poly1305" },
     extractable: boolean,
     keyUsages: readonly KeyUsage[],
   ): Promise<CryptoKey>;
   importKey(
     format: "jwk",
     keyData: JsonWebKey,
-    algorithm: AlgorithmIdentifier | HmacImportParams | EcKeyImportParams | RsaHashedImportParams,
+    algorithm:
+      | AlgorithmIdentifier
+      | HmacImportParams
+      | KmacImportParams
+      | EcKeyImportParams
+      | RsaHashedImportParams,
     extractable: boolean,
     keyUsages: readonly KeyUsage[],
   ): Promise<CryptoKey>;
   importKey(
     format: Exclude<KeyFormat, "jwk">,
     keyData: BufferSource,
-    algorithm: AlgorithmIdentifier | HmacImportParams | EcKeyImportParams | RsaHashedImportParams,
+    algorithm:
+      | AlgorithmIdentifier
+      | HmacImportParams
+      | KmacImportParams
+      | EcKeyImportParams
+      | RsaHashedImportParams,
     extractable: boolean,
     keyUsages: readonly KeyUsage[],
   ): Promise<CryptoKey>;
   sign(
-    algorithm: AlgorithmIdentifier | EcdsaParams | RsaPssParams,
+    algorithm: AlgorithmIdentifier | EcdsaParams | KmacParams | RsaPssParams,
     key: CryptoKey,
     data: BufferSource,
   ): Promise<ArrayBuffer>;
@@ -784,13 +1208,23 @@ interface SubtleCrypto {
     format: KeyFormat,
     wrappedKey: BufferSource,
     unwrappingKey: CryptoKey,
-    unwrapAlgorithm: AlgorithmIdentifier | AesGcmParams | AesCbcParams | AesCtrParams,
-    unwrappedKeyAlgorithm: AlgorithmIdentifier | HmacImportParams,
+    unwrapAlgorithm:
+      | AlgorithmIdentifier
+      | AesGcmParams
+      | AesCbcParams
+      | AesCtrParams
+      | RsaOaepParams,
+    unwrappedKeyAlgorithm:
+      | AlgorithmIdentifier
+      | HmacImportParams
+      | KmacImportParams
+      | EcKeyImportParams
+      | RsaHashedImportParams,
     extractable: boolean,
     keyUsages: readonly KeyUsage[],
   ): Promise<CryptoKey>;
   verify(
-    algorithm: AlgorithmIdentifier | EcdsaParams | RsaPssParams,
+    algorithm: AlgorithmIdentifier | EcdsaParams | KmacParams | RsaPssParams,
     key: CryptoKey,
     signature: BufferSource,
     data: BufferSource,
@@ -799,8 +1233,32 @@ interface SubtleCrypto {
     format: KeyFormat,
     key: CryptoKey,
     wrappingKey: CryptoKey,
-    wrapAlgorithm: AlgorithmIdentifier | AesGcmParams | AesCbcParams | AesCtrParams,
+    wrapAlgorithm: AlgorithmIdentifier | AesGcmParams | AesCbcParams | AesCtrParams | RsaOaepParams,
   ): Promise<ArrayBuffer>;
+  encapsulateBits(
+    algorithm: AlgorithmIdentifier,
+    encapsulationKey: CryptoKey,
+  ): Promise<{ sharedKey: ArrayBuffer; ciphertext: ArrayBuffer }>;
+  encapsulateKey(
+    algorithm: AlgorithmIdentifier,
+    encapsulationKey: CryptoKey,
+    keyAlgorithm: AlgorithmIdentifier,
+    extractable: boolean,
+    keyUsages: readonly KeyUsage[],
+  ): Promise<{ sharedKey: CryptoKey; ciphertext: ArrayBuffer }>;
+  decapsulateBits(
+    algorithm: AlgorithmIdentifier,
+    decapsulationKey: CryptoKey,
+    ciphertext: BufferSource,
+  ): Promise<ArrayBuffer>;
+  decapsulateKey(
+    algorithm: AlgorithmIdentifier,
+    decapsulationKey: CryptoKey,
+    ciphertext: BufferSource,
+    keyAlgorithm: AlgorithmIdentifier,
+    extractable: boolean,
+    keyUsages: readonly KeyUsage[],
+  ): Promise<CryptoKey>;
 }
 interface Crypto {
   readonly subtle: SubtleCrypto;
@@ -890,6 +1348,8 @@ interface Buffer<
     encoding?: BufferEncoding,
   ): number;
   subarray(start?: number, end?: number): Buffer<TArrayBuffer>;
+  /* The JSON snapshot JSON.stringify calls. */
+  toJSON(): { type: "Buffer"; data: number[] };
   /* @types/node's spelling — the ArrayBuffer instantiation keeps the
    * override compatible with the lib's Uint8Array.slice. */
   slice(start?: number, end?: number): Buffer<ArrayBuffer>;
@@ -966,6 +1426,24 @@ interface BufferConstructor {
   /* The pool slab size for allocUnsafe, from, and concat. */
   poolSize: number;
   concat(list: readonly Uint8Array[], totalLength?: number): Buffer;
+  /* A pooled copy of a typed array's underlying bytes over
+   * [offset, offset + length) in element indices. */
+  copyBytesFrom(
+    view:
+      | Int8Array
+      | Uint8Array
+      | Uint8ClampedArray
+      | Int16Array
+      | Uint16Array
+      | Int32Array
+      | Uint32Array
+      | Float32Array
+      | Float64Array
+      | BigInt64Array
+      | BigUint64Array,
+    offset?: number,
+    length?: number,
+  ): Buffer;
   isBuffer(obj: unknown): obj is Buffer;
   byteLength(input: string | Uint8Array, encoding?: BufferEncoding): number;
   isEncoding(encoding: string): boolean;
@@ -1029,10 +1507,39 @@ interface MessageEvent<T = unknown> extends Event {
 declare var MessageEvent: {
   new <T = unknown>(
     type: string,
-    eventInitDict?: { data?: T; origin?: string; lastEventId?: string },
+    eventInitDict?: {
+      data?: T;
+      origin?: string;
+      lastEventId?: string;
+      source?: unknown;
+      ports?: readonly MessagePort[];
+      bubbles?: boolean;
+      cancelable?: boolean;
+      composed?: boolean;
+    },
   ): MessageEvent<T>;
   readonly prototype: MessageEvent;
 };
+interface CloseEvent extends Event {
+  readonly code: number;
+  readonly reason: string;
+  readonly wasClean: boolean;
+}
+declare var CloseEvent: {
+  new (
+    type: string,
+    eventInitDict?: {
+      code?: number;
+      reason?: string;
+      wasClean?: boolean;
+      bubbles?: boolean;
+      cancelable?: boolean;
+      composed?: boolean;
+    },
+  ): CloseEvent;
+  readonly prototype: CloseEvent;
+};
+
 interface AddEventListenerOptions {
   capture?: boolean;
   once?: boolean;
@@ -1057,6 +1564,80 @@ declare var EventTarget: {
   readonly prototype: EventTarget;
 };
 
+/* The global URLPattern class (scr_urlpattern.c). Node's component
+ * properties are the compiled pattern strings; exec/test answer matched
+ * components and their groups. */
+interface URLPatternComponentResult {
+  input: string;
+  groups: Record<string, string | undefined>;
+}
+interface URLPatternInit {
+  protocol?: string;
+  username?: string;
+  password?: string;
+  hostname?: string;
+  port?: string;
+  pathname?: string;
+  search?: string;
+  hash?: string;
+  baseURL?: string;
+}
+interface URLPatternOptions {
+  ignoreCase?: boolean;
+}
+interface URLPatternResult {
+  inputs: (string | URLPatternInit)[];
+  protocol: URLPatternComponentResult;
+  username: URLPatternComponentResult;
+  password: URLPatternComponentResult;
+  hostname: URLPatternComponentResult;
+  port: URLPatternComponentResult;
+  pathname: URLPatternComponentResult;
+  search: URLPatternComponentResult;
+  hash: URLPatternComponentResult;
+}
+interface URLPattern {
+  exec(input?: string | URLPatternInit, baseURL?: string): URLPatternResult | null;
+  test(input?: string | URLPatternInit, baseURL?: string): boolean;
+  readonly hasRegExpGroups: boolean;
+  readonly protocol: string;
+  readonly username: string;
+  readonly password: string;
+  readonly hostname: string;
+  readonly port: string;
+  readonly pathname: string;
+  readonly search: string;
+  readonly hash: string;
+}
+declare var URLPattern: {
+  new (
+    input?: string | URLPatternInit,
+    options?: URLPatternOptions | string,
+    options2?: URLPatternOptions,
+  ): URLPattern;
+  readonly prototype: URLPattern;
+};
+
+/* Node's BroadcastChannel global is the worker_threads class itself: the
+ * global value is declared here so the global form is typed without the
+ * program importing node:worker_threads, and the lowering recognises it as
+ * that class (a fallback global of that name). The members mirror
+ * node-fallback/worker_threads.d.ts, whose file loads only when the program
+ * imports the module; ref()/unref() answer the channel, as Node's do.
+ * MessageChannel and MessagePort below are the module classes too. */
+interface BroadcastChannel extends EventTarget {
+  readonly name: string;
+  postMessage(message: unknown): void;
+  close(): void;
+  ref(): this;
+  unref(): this;
+  onmessage: ((event: MessageEvent) => void) | null;
+  onmessageerror: ((event: MessageEvent) => void) | null;
+}
+declare var BroadcastChannel: {
+  new (name: string): BroadcastChannel;
+  readonly prototype: BroadcastChannel;
+};
 interface MessagePort extends EventTarget {
   postMessage(value: unknown, transferOrOptions?: unknown): void;
   start(): void;
@@ -1067,13 +1648,15 @@ interface MessagePort extends EventTarget {
   onmessageerror: ((event: MessageEvent) => void) | null;
   onclose: ((event: Event) => void) | null;
 }
-declare var MessagePort: {
-  readonly prototype: MessagePort;
-};
 interface MessageChannel {
   readonly port1: MessagePort;
   readonly port2: MessagePort;
 }
+declare var MessagePort: {
+  /* Node's constructor exists but throws ERR_CONSTRUCT_CALL_INVALID. */
+  new (): MessagePort;
+  readonly prototype: MessagePort;
+};
 declare var MessageChannel: {
   new (): MessageChannel;
   readonly prototype: MessageChannel;
@@ -1086,190 +1669,11 @@ interface AbortSignal extends EventTarget {
   throwIfAborted(): void;
 }
 declare var AbortSignal: {
-  timeout(ms: number): AbortSignal;
+  readonly prototype: AbortSignal;
+  new (): AbortSignal;
   abort(reason?: unknown): AbortSignal;
   any(signals: readonly AbortSignal[]): AbortSignal;
-  readonly prototype: AbortSignal;
-};
-
-interface QueuingStrategySize<T = unknown> {
-  (chunk: T): number;
-}
-interface QueuingStrategy<T = unknown> {
-  highWaterMark?: number;
-  size?: QueuingStrategySize<T>;
-}
-interface ReadableStreamReadValueResult<T> {
-  done: false;
-  value: T;
-}
-interface ReadableStreamReadDoneResult<T> {
-  done: true;
-  value: T | undefined;
-}
-type ReadableStreamReadResult<T> =
-  | ReadableStreamReadValueResult<T>
-  | ReadableStreamReadDoneResult<T>;
-interface ReadableStreamDefaultReader<T = unknown> {
-  readonly closed: Promise<void>;
-  read(): Promise<ReadableStreamReadResult<T>>;
-  cancel(reason?: unknown): Promise<void>;
-  releaseLock(): void;
-}
-interface ReadableStreamDefaultController<T = unknown> {
-  readonly desiredSize: number | null;
-  enqueue(chunk?: T): void;
-  close(): void;
-  error(reason?: unknown): void;
-}
-interface StreamPipeOptions {
-  preventAbort?: boolean;
-  preventCancel?: boolean;
-  preventClose?: boolean;
-  signal?: AbortSignal;
-}
-interface UnderlyingSource<T = unknown> {
-  start?(controller: ReadableStreamDefaultController<T>): unknown;
-  pull?(controller: ReadableStreamDefaultController<T>): unknown;
-  cancel?(reason?: unknown): unknown;
-}
-interface ReadableStream<T = unknown> {
-  readonly locked: boolean;
-  cancel(reason?: unknown): Promise<void>;
-  getReader(): ReadableStreamDefaultReader<T>;
-  tee(): [ReadableStream<T>, ReadableStream<T>];
-  pipeTo(destination: WritableStream<T>, options?: StreamPipeOptions): Promise<void>;
-  pipeThrough<O>(
-    transform: { readable: ReadableStream<O>; writable: WritableStream<T> },
-    options?: StreamPipeOptions,
-  ): ReadableStream<O>;
-  [Symbol.asyncIterator](options?: { preventCancel?: boolean }): AsyncIterableIterator<T>;
-  values(options?: { preventCancel?: boolean }): AsyncIterableIterator<T>;
-}
-declare var ReadableStream: {
-  new <T = unknown>(source?: UnderlyingSource<T>): ReadableStream<T>;
-  from<T>(iterable: readonly T[]): ReadableStream<T>;
-  from(iterable: Uint8Array): ReadableStream<number>;
-  from(iterable: string): ReadableStream<string>;
-  readonly prototype: ReadableStream<unknown>;
-};
-/* The writable side of a TransformStream and its writer. A program that
- * constructs a WritableStream, or a TransformStream with a transformer,
- * builds its streams with the web stream classes (scr_webstreams.c). */
-interface WritableStreamDefaultWriter<W = unknown> {
-  readonly closed: Promise<void>;
-  readonly desiredSize: number | null;
-  readonly ready: Promise<void>;
-  abort(reason?: unknown): Promise<void>;
-  close(): Promise<void>;
-  releaseLock(): void;
-  write(chunk?: W): Promise<void>;
-}
-interface WritableStream<W = unknown> {
-  readonly locked: boolean;
-  abort(reason?: unknown): Promise<void>;
-  close(): Promise<void>;
-  getWriter(): WritableStreamDefaultWriter<W>;
-}
-/* Without a transformer, the identity transform: chunks written to
- * `writable` are read from `readable`, and a write completes when its chunk
- * is read. */
-interface TransformStream<I = unknown, O = unknown> {
-  readonly readable: ReadableStream<O>;
-  readonly writable: WritableStream<I>;
-}
-interface Transformer<I = unknown, O = unknown> {
-  start?(controller: TransformStreamDefaultController<O>): unknown;
-  transform?(chunk: I, controller: TransformStreamDefaultController<O>): unknown;
-  flush?(controller: TransformStreamDefaultController<O>): unknown;
-  cancel?(reason?: unknown): unknown;
-}
-declare var TransformStream: {
-  new <I = unknown, O = I>(
-    transformer?: Transformer<I, O>,
-    writableStrategy?: QueuingStrategy<I>,
-    readableStrategy?: QueuingStrategy<O>,
-  ): TransformStream<I, O>;
-  readonly prototype: TransformStream<unknown, unknown>;
-};
-/* The other web stream interfaces. JavaScript sources construct and read
- * them as checked-dynamic values (scr_webstreams.c); TypeScript sources
- * have no static lowering for them. */
-declare var ReadableStreamDefaultReader: {
-  new <T = unknown>(stream: ReadableStream<T>): ReadableStreamDefaultReader<T>;
-  readonly prototype: ReadableStreamDefaultReader<unknown>;
-};
-declare var ReadableStreamDefaultController: {
-  new (): ReadableStreamDefaultController<unknown>;
-  readonly prototype: ReadableStreamDefaultController<unknown>;
-};
-interface WritableStreamDefaultController {
-  readonly signal: AbortSignal;
-  error(reason?: unknown): void;
-}
-interface UnderlyingSink<W = unknown> {
-  start?(controller: WritableStreamDefaultController): unknown;
-  write?(chunk: W, controller: WritableStreamDefaultController): unknown;
-  close?(): unknown;
-  abort?(reason?: unknown): unknown;
-}
-declare var WritableStream: {
-  new <W = unknown>(sink?: UnderlyingSink<W>, strategy?: QueuingStrategy<W>): WritableStream<W>;
-  readonly prototype: WritableStream<unknown>;
-};
-declare var WritableStreamDefaultWriter: {
-  new <W = unknown>(stream: WritableStream<W>): WritableStreamDefaultWriter<W>;
-  readonly prototype: WritableStreamDefaultWriter<unknown>;
-};
-declare var WritableStreamDefaultController: {
-  new (): WritableStreamDefaultController;
-  readonly prototype: WritableStreamDefaultController;
-};
-interface TransformStreamDefaultController<O = unknown> {
-  readonly desiredSize: number | null;
-  enqueue(chunk?: O): void;
-  error(reason?: unknown): void;
-  terminate(): void;
-}
-declare var TransformStreamDefaultController: {
-  new (): TransformStreamDefaultController<unknown>;
-  readonly prototype: TransformStreamDefaultController<unknown>;
-};
-interface CountQueuingStrategy extends QueuingStrategy<unknown> {
-  readonly highWaterMark: number;
-  readonly size: QueuingStrategySize<unknown>;
-}
-declare var CountQueuingStrategy: {
-  new (init: { highWaterMark: number }): CountQueuingStrategy;
-  readonly prototype: CountQueuingStrategy;
-};
-interface ByteLengthQueuingStrategy extends QueuingStrategy<ArrayBufferView> {
-  readonly highWaterMark: number;
-  readonly size: QueuingStrategySize<ArrayBufferView>;
-}
-declare var ByteLengthQueuingStrategy: {
-  new (init: { highWaterMark: number }): ByteLengthQueuingStrategy;
-  readonly prototype: ByteLengthQueuingStrategy;
-};
-interface TextEncoderStream {
-  readonly encoding: "utf-8";
-  readonly readable: ReadableStream<Uint8Array>;
-  readonly writable: WritableStream<string>;
-}
-declare var TextEncoderStream: {
-  new (): TextEncoderStream;
-  readonly prototype: TextEncoderStream;
-};
-interface TextDecoderStream {
-  readonly encoding: string;
-  readonly fatal: boolean;
-  readonly ignoreBOM: boolean;
-  readonly readable: ReadableStream<string>;
-  readonly writable: WritableStream<Uint8Array>;
-}
-declare var TextDecoderStream: {
-  new (label?: string, options?: { fatal?: boolean; ignoreBOM?: boolean }): TextDecoderStream;
-  readonly prototype: TextDecoderStream;
+  timeout(ms: number): AbortSignal;
 };
 
 /* fetch, typed as the native JSON + readable-stream slice: one URL, an
@@ -1290,6 +1694,11 @@ interface Headers {
     callbackfn: (value: string, key: string, parent: Headers) => void,
     thisArg?: unknown,
   ): void;
+  /* Live iterators over the sorted list: names in byte order with their
+   * combined values, every Set-Cookie value on its own. */
+  entries(): IterableIterator<[string, string]>;
+  keys(): IterableIterator<string>;
+  values(): IterableIterator<string>;
   [Symbol.iterator](): IterableIterator<[string, string]>;
 }
 declare var Headers: {
@@ -1298,6 +1707,7 @@ declare var Headers: {
 };
 interface Response {
   readonly ok: boolean;
+  readonly type: "basic" | "cors" | "default" | "error" | "opaque" | "opaqueredirect";
   readonly status: number;
   readonly statusText: string;
   readonly url: string;
@@ -1313,6 +1723,9 @@ interface Response {
    * direct use and points at bytes(). */
   arrayBuffer(): Promise<ArrayBuffer>;
   bytes(): Promise<Uint8Array>;
+  /* The body collected into a Blob whose type is the response's content
+   * type ("" when it carries none). */
+  blob(): Promise<Blob>;
   /* A copy whose body is one branch of the body's tee; the original keeps
    * the other. */
   clone(): Response;
@@ -1324,7 +1737,7 @@ interface ResponseInit {
 }
 declare var Response: {
   new (
-    body?: string | Uint8Array | ReadableStream<Uint8Array> | null,
+    body?: string | Uint8Array | ReadableStream<Uint8Array> | Blob | null,
     init?: ResponseInit,
   ): Response;
   readonly prototype: Response;
@@ -1353,7 +1766,7 @@ interface Blob {
 }
 declare var Blob: {
   new (
-    sources?: readonly (string | ArrayBuffer | ArrayBufferView | Blob)[],
+    sources?: readonly (string | ArrayBuffer | ScriptcBufferView | Blob)[],
     options?: BlobPropertyBag,
   ): Blob;
   readonly prototype: Blob;
@@ -1364,7 +1777,7 @@ interface File extends Blob {
 }
 declare var File: {
   new (
-    sources: readonly (string | ArrayBuffer | ArrayBufferView | Blob)[],
+    sources: readonly (string | ArrayBuffer | ScriptcBufferView | Blob)[],
     fileName: string,
     options?: FilePropertyBag,
   ): File;
@@ -1376,11 +1789,11 @@ interface Request {
   readonly headers: Headers;
   readonly destination: string;
   readonly referrer: string;
-  readonly referrerPolicy: string;
-  readonly mode: string;
-  readonly credentials: string;
-  readonly cache: string;
-  readonly redirect: "follow" | "error" | "manual";
+  readonly referrerPolicy: ReferrerPolicy;
+  readonly mode: RequestMode;
+  readonly credentials: RequestCredentials;
+  readonly cache: RequestCache;
+  readonly redirect: RequestRedirect;
   readonly integrity: string;
   readonly keepalive: boolean;
   readonly isReloadNavigation: boolean;
@@ -1395,19 +1808,49 @@ interface Request {
   bytes(): Promise<Uint8Array>;
   clone(): Request;
 }
+type RequestCache =
+  | "default"
+  | "force-cache"
+  | "no-cache"
+  | "no-store"
+  | "only-if-cached"
+  | "reload";
+type RequestCredentials = "include" | "omit" | "same-origin";
+type RequestMode = "cors" | "navigate" | "no-cors" | "same-origin";
+type RequestPriority = "auto" | "high" | "low";
+type RequestRedirect = "error" | "follow" | "manual";
+type ReferrerPolicy =
+  | ""
+  | "no-referrer"
+  | "no-referrer-when-downgrade"
+  | "origin"
+  | "origin-when-cross-origin"
+  | "same-origin"
+  | "strict-origin"
+  | "strict-origin-when-cross-origin"
+  | "unsafe-url";
 interface RequestInit {
-  method?: string;
-  headers?: Headers | Record<string, string> | readonly (readonly [string, string])[];
-  body?: string | Uint8Array | ReadableStream<Uint8Array> | null;
+  body?: string | Uint8Array | ReadableStream<Uint8Array> | Blob | null;
+  cache?: RequestCache;
+  credentials?: RequestCredentials;
   duplex?: "half";
-  redirect?: "follow" | "error" | "manual";
-  signal?: AbortSignal;
+  headers?: Headers | Record<string, string> | readonly (readonly [string, string])[];
+  integrity?: string;
+  keepalive?: boolean;
+  method?: string;
+  mode?: RequestMode;
+  priority?: RequestPriority;
+  redirect?: RequestRedirect;
+  referrer?: string;
+  referrerPolicy?: ReferrerPolicy;
+  signal?: AbortSignal | null;
+  window?: null;
 }
 declare var Request: {
   new (input: RequestInfo, init?: RequestInit): Request;
   readonly prototype: Request;
 };
-declare function fetch(input: string | URL, init?: RequestInit): Promise<Response>;
+declare function fetch(input: RequestInfo, init?: RequestInit): Promise<Response>;
 
 /* The repeating timer pair (setTimeout lives in scriptc.d.ts — always
  * shipped). The handle is the Timeout interface, like Node's — it maps to
@@ -1430,10 +1873,23 @@ declare function clearInterval(handle?: Timeout | number | null | undefined): vo
  * fractional milliseconds. The .bind(performance) spelling lowers to the
  * same clock as a plain () => number function value (the mockable-clock idiom's
  * getTimestamp). mark, measure, the getEntries family and the clears run
- * over the thread's performance timeline with Node's validation; everything
- * else fences per member. */
+ * over the thread's performance timeline with Node's validation; new
+ * PerformanceMark records a mark without adding it to the timeline, and
+ * PerformanceObserver delivers the entries a mark or measure produced.
+ * Everything else fences per member. */
 declare module "node:perf_hooks" {
-  export type EntryType = "mark" | "measure";
+  export type EntryType =
+    | "dns"
+    | "function"
+    | "gc"
+    | "http2"
+    | "http"
+    | "mark"
+    | "measure"
+    | "net"
+    | "node"
+    | "quic"
+    | "resource";
   export class PerformanceEntry {
     protected constructor();
     readonly duration: number;
@@ -1443,13 +1899,87 @@ declare module "node:perf_hooks" {
     toJSON(): any;
   }
   export class PerformanceMark extends PerformanceEntry {
+    constructor(name: string, options?: PerformanceMarkOptions);
     readonly detail: any;
     readonly duration: 0;
     readonly entryType: "mark";
   }
+  export interface PerformanceMarkOptions {
+    detail?: any;
+    startTime?: number;
+  }
   export class PerformanceMeasure extends PerformanceEntry {
     readonly detail: any;
     readonly entryType: "measure";
+  }
+  /* performance.nodeTiming: the process's timing milestones, in
+   * performance.now() milliseconds (a milestone that has not happened reads
+   * -1; the startup ones are 0), and libuv's metrics as of the read. */
+  export interface PerformanceNodeTiming extends PerformanceEntry {
+    readonly entryType: "node";
+    readonly bootstrapComplete: number;
+    readonly environment: number;
+    readonly idleTime: number;
+    readonly loopExit: number;
+    readonly loopStart: number;
+    readonly nodeStart: number;
+    readonly uvMetricsInfo: UVMetrics;
+    readonly v8Start: number;
+  }
+  export interface UVMetrics {
+    readonly loopCount: number;
+    readonly events: number;
+    readonly eventsWaiting: number;
+  }
+  export class PerformanceObserverEntryList {
+    getEntries(): PerformanceEntry[];
+    getEntriesByName(name: string, type?: EntryType): PerformanceEntry[];
+    getEntriesByType(type: EntryType): PerformanceEntry[];
+  }
+  export type PerformanceObserverCallback = (
+    list: PerformanceObserverEntryList,
+    observer: PerformanceObserver,
+  ) => void;
+  export class PerformanceObserver {
+    constructor(callback: PerformanceObserverCallback);
+    /* The entry types this process reports (Node's fixed list, frozen). */
+    static readonly supportedEntryTypes: readonly EntryType[];
+    disconnect(): void;
+    observe(
+      options:
+        | { entryTypes: readonly EntryType[]; buffered?: boolean | undefined }
+        | { type: EntryType; buffered?: boolean | undefined },
+    ): void;
+    takeRecords(): PerformanceEntry[];
+  }
+  export class PerformanceResourceTiming extends PerformanceEntry {
+    readonly entryType: "resource";
+    protected constructor();
+    readonly initiatorType: string;
+    readonly nextHopProtocol: string;
+    readonly workerStart: number;
+    readonly redirectStart: number;
+    readonly redirectEnd: number;
+    readonly fetchStart: number;
+    readonly domainLookupStart: number;
+    readonly domainLookupEnd: number;
+    readonly connectStart: number;
+    readonly connectEnd: number;
+    readonly secureConnectionStart: number;
+    readonly requestStart: number;
+    readonly finalResponseHeadersStart: number;
+    readonly firstInterimResponseStart: number;
+    readonly responseStart: number;
+    readonly responseEnd: number;
+    readonly transferSize: number;
+    readonly encodedBodySize: number;
+    readonly decodedBodySize: number;
+    readonly deliveryType: string;
+    readonly responseStatus: number;
+    readonly renderBlockingStatus: string;
+    readonly contentType: string;
+    readonly contentEncoding: string;
+    toJSON(): any;
   }
   export interface MarkOptions {
     detail?: unknown | undefined;
@@ -1462,6 +1992,8 @@ declare module "node:perf_hooks" {
     start?: number | string | undefined;
   }
   export interface Performance {
+    readonly timeOrigin: number;
+    readonly nodeTiming: PerformanceNodeTiming;
     now(): number;
     mark(name: string, options?: MarkOptions): PerformanceMark;
     measure(name: string, startMark?: string, endMark?: string): PerformanceMeasure;
@@ -1471,12 +2003,49 @@ declare module "node:perf_hooks" {
     getEntriesByType(type: EntryType): PerformanceEntry[];
     clearMarks(name?: string): void;
     clearMeasures(name?: string): void;
+    /* The resource timeline: markResourceTiming builds a
+     * PerformanceResourceTiming from fetch timing info and buffers it;
+     * clearResourceTimings removes all entries (or one name), and
+     * setResourceTimingBufferSize sets the buffer limit (250 by default). */
+    clearResourceTimings(name?: string): void;
+    markResourceTiming(
+      timingInfo: object,
+      requestedUrl: string,
+      initiatorType: string,
+      global: object,
+      cacheMode: "" | "local",
+      bodyInfo: object,
+      responseStatus: number,
+      deliveryType?: string,
+    ): PerformanceResourceTiming;
+    setResourceTimingBufferSize(maxSize: number): void;
+    /* performance.toJSON(): nodeTiming, timeOrigin and the event-loop
+     * utilization, in that key order. */
+    toJSON(): any;
+    timerify<T extends (...args: any[]) => any>(fn: T, options?: TimerifyOptions): T;
     eventLoopUtilization(
       utilization1?: EventLoopUtilization,
       utilization2?: EventLoopUtilization,
     ): EventLoopUtilization;
   }
   export const performance: Performance;
+  /* perf_hooks.constants: the GC kind and flag values a 'gc' entry's detail
+   * carries, as @types/node declares them. Every name reads its Node v24
+   * value at the access site (the zlib.constants stance); the object value
+   * walks the same enumerable GC numbers. */
+  export namespace constants {
+    const NODE_PERFORMANCE_GC_MAJOR: number;
+    const NODE_PERFORMANCE_GC_MINOR: number;
+    const NODE_PERFORMANCE_GC_INCREMENTAL: number;
+    const NODE_PERFORMANCE_GC_WEAKCB: number;
+    const NODE_PERFORMANCE_GC_FLAGS_NO: number;
+    const NODE_PERFORMANCE_GC_FLAGS_CONSTRUCT_RETAINED: number;
+    const NODE_PERFORMANCE_GC_FLAGS_FORCED: number;
+    const NODE_PERFORMANCE_GC_FLAGS_SYNCHRONOUS_PHANTOM_PROCESSING: number;
+    const NODE_PERFORMANCE_GC_FLAGS_ALL_AVAILABLE_GARBAGE: number;
+    const NODE_PERFORMANCE_GC_FLAGS_ALL_EXTERNAL_MEMORY: number;
+    const NODE_PERFORMANCE_GC_FLAGS_SCHEDULE_IDLE: number;
+  }
   /* Event-loop metrics: utilization (idle/active ms since the loop started)
    * and monitorEventLoopDelay's sampling histogram (nanoseconds). */
   export interface EventLoopUtilization {
@@ -1484,17 +2053,71 @@ declare module "node:perf_hooks" {
     active: number;
     utilization: number;
   }
+  /* The module's own eventLoopUtilization: the same function as
+   * performance.eventLoopUtilization. */
+  export function eventLoopUtilization(
+    utilization1?: EventLoopUtilization,
+    utilization2?: EventLoopUtilization,
+  ): EventLoopUtilization;
   export interface EventLoopMonitorOptions {
     resolution?: number | undefined;
   }
   export interface Histogram {
     readonly count: number;
+    readonly countBigInt: bigint;
     readonly exceeds: number;
+    readonly exceedsBigInt: bigint;
     readonly max: number;
+    readonly maxBigInt: bigint;
     readonly mean: number;
     readonly min: number;
+    readonly minBigInt: bigint;
+    readonly percentiles: Map<number, number>;
+    /* Node's Map holds the percentile tick as a number key and the bucket
+     * value as a BigInt (@types/node declares bigint keys, but the running
+     * implementation stores the numbers it gets from hdr_iter_percentile). */
+    readonly percentilesBigInt: Map<number, bigint>;
     readonly stddev: number;
+    readonly skewness: number;
+    readonly kurtosis: number;
+    readonly ewmaMean: number;
+    readonly ewmaStddev: number;
+    readonly ewmaErrorRate: number;
     percentile(percentile: number): number;
+    percentileBigInt(percentile: number): bigint;
+    percentilesAt(percentiles: number[]): Map<number, number>;
+    countAt(value: number): number;
+    cdf(value: number): number;
+    ccdf(value: number): number;
+    linearBuckets(stepSize: number): Map<number, number>;
+    logBuckets(firstBucket: number, base: number): Map<number, number>;
+    burnRate(sloTarget: number): number;
+    ksTest(other: Histogram): number;
+    cohensD(other: Histogram): number;
+    cliffsD(other: Histogram): number;
+    mannWhitneyTest(other: Histogram): {
+      readonly uStatistic: number;
+      readonly zScore: number;
+      readonly pValue: number;
+    };
+    meanCI(options?: { confidence?: number }): {
+      readonly mean: number;
+      readonly lower: number;
+      readonly upper: number;
+    };
+    percentileCI(
+      percentile: number,
+      options?: { confidence?: number },
+    ): { readonly value: number; readonly lower: number; readonly upper: number };
+    welchTest(
+      other: Histogram,
+      options?: { confidence?: number },
+    ): {
+      readonly tStatistic: number;
+      readonly degreesOfFreedom: number;
+      readonly pValue: number;
+      readonly confidenceInterval: { readonly lower: number; readonly upper: number };
+    };
     reset(): void;
   }
   export interface IntervalHistogram extends Histogram {
@@ -1502,6 +2125,48 @@ declare module "node:perf_hooks" {
     disable(): boolean;
   }
   export function monitorEventLoopDelay(options?: EventLoopMonitorOptions): IntervalHistogram;
+  /* createHistogram's options and the RecordableHistogram its histograms
+   * add recording to (record, recordDelta, recordCorrected, add and
+   * subtract); the readings are the Histogram interface's. */
+  export interface CreateHistogramOptions {
+    lowest?: number | bigint | undefined;
+    highest?: number | bigint | undefined;
+    figures?: number | undefined;
+    halfLife?: number | undefined;
+    threshold?: number | undefined;
+  }
+  export interface RecordableHistogram extends Histogram {
+    record(val: number | bigint): void;
+    recordDelta(): void;
+    recordCorrected(val: number | bigint, expectedInterval: number | bigint): void;
+    add(other: RecordableHistogram): void;
+    subtract(other: RecordableHistogram): void;
+  }
+  export function createHistogram(options?: CreateHistogramOptions): RecordableHistogram;
+  /* createSlidingWindowHistogram keeps a fixed number of histogram chunks
+   * and rotates them by time (chunkDuration, milliseconds) or by recorded
+   * count (recordsPerChunk); snapshot() answers a Histogram over the
+   * chunks still inside the window. */
+  export interface SlidingWindowHistogramOptions {
+    chunks: number;
+    chunkDuration?: number | undefined;
+    recordsPerChunk?: number | undefined;
+    lowest?: number | bigint | undefined;
+    highest?: number | bigint | undefined;
+    figures?: number | undefined;
+  }
+  export interface SlidingWindowHistogram {
+    record(val: number | bigint): void;
+    snapshot(): Histogram;
+    reset(): void;
+  }
+  export function createSlidingWindowHistogram(
+    options: SlidingWindowHistogramOptions,
+  ): SlidingWindowHistogram;
+  export interface TimerifyOptions {
+    histogram?: RecordableHistogram | undefined;
+  }
+  export function timerify<T extends (...args: any[]) => any>(fn: T, options?: TimerifyOptions): T;
 }
 declare module "perf_hooks" {
   export * from "node:perf_hooks";
@@ -1513,6 +2178,36 @@ declare module "perf_hooks" {
  * stands down and its wider global serves; the lowered surface stays
  * performance.now() either way. */
 declare var performance: import("node:perf_hooks").Performance;
+/* Node 24 also defines the perf_hooks classes as globals (the module export
+ * and the global are the same class, as with performance itself): new
+ * PerformanceMark(name, options?), PerformanceObserver with observe,
+ * disconnect and takeRecords, and the three Node keeps unconstructible
+ * (PerformanceEntry, PerformanceMeasure and PerformanceObserverEntryList
+ * throw ERR_ILLEGAL_CONSTRUCTOR). */
+declare var PerformanceEntry: typeof import("node:perf_hooks").PerformanceEntry;
+declare var PerformanceMark: typeof import("node:perf_hooks").PerformanceMark;
+declare var PerformanceMeasure: typeof import("node:perf_hooks").PerformanceMeasure;
+declare var PerformanceObserver: typeof import("node:perf_hooks").PerformanceObserver;
+declare var PerformanceObserverEntryList: typeof import("node:perf_hooks").PerformanceObserverEntryList;
+declare var PerformanceResourceTiming: typeof import("node:perf_hooks").PerformanceResourceTiming;
+
+/* Node 24's navigator global (no import needed): the platform facts a
+ * browser exposes, over Node's own values. hardwareConcurrency is
+ * os.availableParallelism(), language the default locale as a BCP 47 tag,
+ * languages the one frozen array of it, platform Node's name for the
+ * process platform and architecture, and userAgent `Node.js/<major>`.
+ * Every member is a getter, so the object owns no properties.
+ * navigator.locks (the Web Locks API) has no lowering and is not declared;
+ * @types/node's own declaration stands in when adopted, and the lowered
+ * surface is the same either way. */
+interface Navigator {
+  readonly hardwareConcurrency: number;
+  readonly language: string;
+  readonly languages: readonly string[];
+  readonly platform: string;
+  readonly userAgent: string;
+}
+declare var navigator: Navigator;
 
 /* import.meta: module-loader metadata with no value representation —
  * direct file-backed fields lower to constants, while the object and
@@ -1562,8 +2257,12 @@ declare var URL: {
   new (input: string | { toString: () => string }, base?: string | URL): URL;
   canParse(input: string | URL, base?: string | URL): boolean;
   parse(input: string | URL, base?: string | URL): URL | null;
-  /* The id is coerced to a string before the registry lookup; a
-   * compiled program registers no blob URLs, so every id misses. */
+  /* Registers a Blob (or File) under a fresh "blob:nodedata:<uuid>" and
+   * answers that id; any other value throws ERR_INVALID_ARG_TYPE. fetch()
+   * of the id resolves the registered bytes. */
+  createObjectURL(blob: Blob): string;
+  /* The id is coerced to a string and looked up; ids that were never
+   * registered (or were revoked) miss. */
   revokeObjectURL(url: string | URL): void;
 };
 
@@ -1659,6 +2358,66 @@ declare module "readline" {
     ): this;
     addListener(event: "error", listener: (err: Error) => void): this;
     addListener(event: "history", listener: (history: string[]) => void): this;
+    /* prependListener and prependOnceListener register the listener at
+     * the FRONT of the event's list, so it runs before the ones already
+     * there ('once' entries still leave after their one call). */
+    prependListener(event: "line", listener: (input: string) => void): this;
+    prependListener(
+      event: "close" | "pause" | "resume" | "SIGINT" | "SIGTSTP" | "SIGCONT",
+      listener: () => void,
+    ): this;
+    prependListener(event: "error", listener: (err: Error) => void): this;
+    prependListener(event: "history", listener: (history: string[]) => void): this;
+    prependOnceListener(event: "line", listener: (input: string) => void): this;
+    prependOnceListener(
+      event: "close" | "pause" | "resume" | "SIGINT" | "SIGTSTP" | "SIGCONT",
+      listener: () => void,
+    ): this;
+    prependOnceListener(event: "error", listener: (err: Error) => void): this;
+    prependOnceListener(event: "history", listener: (history: string[]) => void): this;
+    /* removeListener/off remove the LAST registration of that same
+     * function (a once registration leaves as the listener itself); an
+     * event with nothing left drops out of eventNames(). */
+    removeListener(event: "line", listener: (input: string) => void): this;
+    removeListener(
+      event: "close" | "pause" | "resume" | "SIGINT" | "SIGTSTP" | "SIGCONT",
+      listener: () => void,
+    ): this;
+    removeListener(event: "error", listener: (err: Error) => void): this;
+    removeListener(event: "history", listener: (history: string[]) => void): this;
+    off(event: "line", listener: (input: string) => void): this;
+    off(
+      event: "close" | "pause" | "resume" | "SIGINT" | "SIGTSTP" | "SIGCONT",
+      listener: () => void,
+    ): this;
+    off(event: "error", listener: (err: Error) => void): this;
+    off(event: "history", listener: (history: string[]) => void): this;
+    removeAllListeners(
+      event?:
+        | "line"
+        | "close"
+        | "pause"
+        | "resume"
+        | "error"
+        | "history"
+        | "SIGINT"
+        | "SIGTSTP"
+        | "SIGCONT",
+    ): this;
+    /* listenerCount counts the listeners of the event (the async
+     * iterator's own count too); with a function only that function's
+     * registrations. eventNames answers the events that have a listener,
+     * in first-registration order: every readline event name is a string,
+     * so the array is string[] rather than EventEmitter's
+     * (string | symbol)[]. */
+    listenerCount(event: "line", listener?: (input: string) => void): number;
+    listenerCount(
+      event: "close" | "pause" | "resume" | "SIGINT" | "SIGTSTP" | "SIGCONT",
+      listener?: () => void,
+    ): number;
+    listenerCount(event: "error", listener?: (err: Error) => void): number;
+    listenerCount(event: "history", listener?: (history: string[]) => void): number;
+    eventNames(): string[];
     [Symbol.asyncIterator](): AsyncIterableIterator<string>;
     [Symbol.dispose](): void;
   }
@@ -1777,6 +2536,66 @@ declare module "readline/promises" {
     ): this;
     addListener(event: "error", listener: (err: Error) => void): this;
     addListener(event: "history", listener: (history: string[]) => void): this;
+    /* prependListener and prependOnceListener register the listener at
+     * the FRONT of the event's list, so it runs before the ones already
+     * there ('once' entries still leave after their one call). */
+    prependListener(event: "line", listener: (input: string) => void): this;
+    prependListener(
+      event: "close" | "pause" | "resume" | "SIGINT" | "SIGTSTP" | "SIGCONT",
+      listener: () => void,
+    ): this;
+    prependListener(event: "error", listener: (err: Error) => void): this;
+    prependListener(event: "history", listener: (history: string[]) => void): this;
+    prependOnceListener(event: "line", listener: (input: string) => void): this;
+    prependOnceListener(
+      event: "close" | "pause" | "resume" | "SIGINT" | "SIGTSTP" | "SIGCONT",
+      listener: () => void,
+    ): this;
+    prependOnceListener(event: "error", listener: (err: Error) => void): this;
+    prependOnceListener(event: "history", listener: (history: string[]) => void): this;
+    /* removeListener/off remove the LAST registration of that same
+     * function (a once registration leaves as the listener itself); an
+     * event with nothing left drops out of eventNames(). */
+    removeListener(event: "line", listener: (input: string) => void): this;
+    removeListener(
+      event: "close" | "pause" | "resume" | "SIGINT" | "SIGTSTP" | "SIGCONT",
+      listener: () => void,
+    ): this;
+    removeListener(event: "error", listener: (err: Error) => void): this;
+    removeListener(event: "history", listener: (history: string[]) => void): this;
+    off(event: "line", listener: (input: string) => void): this;
+    off(
+      event: "close" | "pause" | "resume" | "SIGINT" | "SIGTSTP" | "SIGCONT",
+      listener: () => void,
+    ): this;
+    off(event: "error", listener: (err: Error) => void): this;
+    off(event: "history", listener: (history: string[]) => void): this;
+    removeAllListeners(
+      event?:
+        | "line"
+        | "close"
+        | "pause"
+        | "resume"
+        | "error"
+        | "history"
+        | "SIGINT"
+        | "SIGTSTP"
+        | "SIGCONT",
+    ): this;
+    /* listenerCount counts the listeners of the event (the async
+     * iterator's own count too); with a function only that function's
+     * registrations. eventNames answers the events that have a listener,
+     * in first-registration order: every readline event name is a string,
+     * so the array is string[] rather than EventEmitter's
+     * (string | symbol)[]. */
+    listenerCount(event: "line", listener?: (input: string) => void): number;
+    listenerCount(
+      event: "close" | "pause" | "resume" | "SIGINT" | "SIGTSTP" | "SIGCONT",
+      listener?: () => void,
+    ): number;
+    listenerCount(event: "error", listener?: (err: Error) => void): number;
+    listenerCount(event: "history", listener?: (history: string[]) => void): number;
+    eventNames(): string[];
     [Symbol.asyncIterator](): AsyncIterableIterator<string>;
     [Symbol.dispose](): void;
   }
@@ -1795,7 +2614,13 @@ declare module "node:readline/promises" {
 /* node:tty — the fd probe (the same isatty(3) behind process.*.isTTY)
  * and the supported structural view of a process output stream. */
 declare module "tty" {
-  export interface WriteStream extends NodeJS.WritableStream {
+  export interface WriteStream extends NodeJS.WritableStream, __scriptcTerminalStream.Methods {
+    /* Node's destroy() tears the stream down and emits 'close' on a later
+     * tick; the compiled stream does the same (writes that follow still
+     * reach the descriptor, as in Node 24). Node's special stdout/stderr
+     * streams answer destroyed=false even after destroy. */
+    destroy(): void;
+    readonly destroyed: boolean;
     write(data: string | Uint8Array, callback?: (error?: Error | null) => void): boolean;
     write(
       data: string | Uint8Array,
@@ -1823,8 +2648,43 @@ declare module "tty" {
     off(event: string, listener: (...args: any[]) => void): this;
     removeListener(event: string, listener: (...args: any[]) => void): this;
     getWindowSize(): [number, number];
+    /* The cursor methods Node's tty.WriteStream implements with escape
+     * sequences through the stream's own write; a stream whose descriptor is
+     * no terminal has none of them. */
+    cursorTo(x: number, y?: number, callback?: () => void): boolean;
+    cursorTo(x: number, callback?: () => void): boolean;
+    moveCursor(dx: number, dy: number, callback?: () => void): boolean;
+    clearLine(dir: number, callback?: () => void): boolean;
+    clearScreenDown(callback?: () => void): boolean;
   }
   export function isatty(fd: number): boolean;
+}
+
+/* The color methods process.stdout and process.stderr have only while the
+ * descriptor is a terminal: a piped or redirected stream is a socket or a
+ * file stream, which has neither, so `out.getColorDepth?.(env)` answers
+ * undefined there and a plain call throws. @types/node declares them as
+ * required, and so does `Declared`, which is what a program's own type check
+ * sees. The lowering program's overrides add `lowering` to `World`, and the
+ * stream then has `Present`: the same methods, optional, so the type of an
+ * optional call admits the undefined a pipe answers. */
+declare namespace __scriptcTerminalStream {
+  interface World {}
+  interface Declared {
+    /* The color depth Node derives from an environment object
+     * (process.env by default): 1, 4, 8 or 24 bits. */
+    getColorDepth(env?: object): number;
+    hasColors(count?: number): boolean;
+    hasColors(env?: object): boolean;
+    hasColors(count: number, env?: object): boolean;
+  }
+  interface Present {
+    getColorDepth?(env?: object): number;
+    hasColors?(count?: number): boolean;
+    hasColors?(env?: object): boolean;
+    hasColors?(count: number, env?: object): boolean;
+  }
+  type Methods = World extends { lowering: true } ? Present : Declared;
 }
 declare module "node:tty" {
   export * from "tty";

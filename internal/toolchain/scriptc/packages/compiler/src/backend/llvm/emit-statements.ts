@@ -1,4 +1,5 @@
 /* LlEmitter's statement emission: the statement switch, try/catch, switch, loop copies, speculative writes and string self-concatenation. */
+import { isDeferredDiagnosticFence } from "../../ir/deferred-fence.js";
 import { emitInlineArrayInit, inlineFieldTail } from "./inline-arrays.js";
 import { emitLoopBytesHeaders } from "./bytes-headers.js";
 import { noteBytesReceiver } from "./expr-bytes.js";
@@ -8,8 +9,22 @@ import {
   adoptingAwaitOf,
   MAX_BYTES_LOOP_VERSION_DEPTH,
 } from "./emitter.js";
-import { CAUGHT, F64, type IrExpr, type IrStmt, STRING, isRefCounted } from "../../ir/ir.js";
+import {
+  CAUGHT,
+  F64,
+  type IrExpr,
+  type IrStmt,
+  STRING,
+  isRefCounted,
+  keyedRecordFields,
+  typeEquals,
+} from "../../ir/ir.js";
 import { emitStringSliceSnapshot } from "./string-slices.js";
+import {
+  emitStringCursorAdvance,
+  emitStringCursorLoop,
+  matchCursorAdvance,
+} from "./string-cursor-loops.js";
 import {
   canDeferSplitPiece,
   emitSplitCursor,
@@ -17,6 +32,7 @@ import {
   emitSplitScratch,
   emitSplitSnapshot,
   emitSplitSpanNext,
+  type IndexedSplitLoop,
   loadSplitSnapshot,
   storeSplitSnapshot,
   stringSplit,
@@ -97,6 +113,8 @@ import {
 } from "./string-construction.js";
 import { emitStringInputs } from "./string-lifetimes.js";
 import { LOOPS } from "./loop-state.js";
+import { emitLaneLoop, emitLaneOuter, laneLoopPlan, outerLanePlan } from "./lanes.js";
+import { emitTypedArrayUpdate, matchTypedArrayUpdate } from "./typed-array-updates.js";
 import { loopUnrollAttachment, periodicGuardPeriod } from "./periodic-guards.js";
 import { containsLoop, loopAccessesTypedArrays } from "../loop-polls.js";
 import { emitConstantChoice, matchConstantChoice } from "./constant-choices.js";
@@ -104,6 +122,73 @@ import { emitFusedRecordSet } from "./record-entry-fusion.js";
 
 /** A callback loop version copies the loop; keep the copies small. */
 const MAX_CALLBACK_VERSION_COST = 400;
+
+/** `for (let i = 0; i < a.length; i++) { const x = a[i]; … }` over a split
+ * result whose array is never built (findSplitStreams): the cursor yields
+ * one piece per iteration, and the `a[i]` local owns it. The iteration's
+ * scope releases it, so every exit path balances the count and the split's
+ * scratch slot can reuse the allocation on the next iteration. The counter
+ * is not emitted: every use of it is one this form accounts for. */
+function emitIndexedSplitLoop(
+  emitter: LlEmitter,
+  s: IrStmt & { kind: "for" },
+  loop: IndexedSplitLoop,
+): void {
+  const B = emitter.B;
+  const stored = emitter.storedSplits.get(loop.arrayLocalId);
+  if (!stored)
+    throw new InternalCompilerError("llvm emitter bug: indexed split loop without a snapshot");
+  const snapshot = loadSplitSnapshot(emitter, stored);
+  const cursor = emitSplitCursor(emitter, snapshot);
+  const scratch = emitSplitScratch(emitter);
+  const lc = B.newLabel("isplit.c"),
+    lb = B.newLabel("isplit.b"),
+    lu = B.newLabel("isplit.u"),
+    le = B.newLabel("isplit.e");
+  const workerBudget = emitter.workerLoopBudget(s);
+  // The counter is a real local: the loop body may read it (the synthetic
+  // forEach helper passes it to the callback). Its initializer runs once in
+  // a scope that wraps the whole loop, and only the loop's own update may
+  // write it.
+  emitter.scopes.push([]);
+  if (s.init) emitter.emitStmt(s.init);
+  B.br(lc);
+  B.startBlock(lc);
+  const piece = emitSplitNext(emitter, snapshot, cursor, scratch);
+  const more = B.tmp();
+  B.line(`${more} = icmp ne ptr ${piece}, null`);
+  B.condBr(more, lb, le);
+  B.startBlock(lb);
+  emitter.jumpTargets.push({
+    kind: "loop",
+    brkLabel: le,
+    contLabel: lu,
+    labels: s.labels,
+    frameDepth: emitter.frames.length,
+    scopeDepth: emitter.scopes.length,
+    finallyDepth: emitter.finallyStack.length,
+  });
+  emitter.scopes.push([]);
+  const previous = emitter.currentSplitPiece;
+  emitter.currentSplitPiece = piece;
+  try {
+    emitter.emitStmts(s.body);
+  } finally {
+    emitter.currentSplitPiece = previous;
+  }
+  const endedWithJump = endsWithJump(s.body);
+  const scope = emitter.scopes.pop()!;
+  if (!endedWithJump) emitter.releaseScope(scope);
+  emitter.jumpTargets.pop();
+  B.br(lu);
+  B.startBlock(lu);
+  if (s.update) emitter.emitStmt(s.update);
+  emitter.emitWorkerLoopCheck(workerBudget);
+  B.br(lc);
+  B.startBlock(le);
+  const initScope = emitter.scopes.pop()!;
+  emitter.releaseScope(initScope);
+}
 
 export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
   const B = emitter.B;
@@ -118,9 +203,27 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         break;
       }
       const b = emitter.binding(s.localId);
+      // A piece of a streamed split's indexed loop: the cursor's +1 moves
+      // into this local, which the iteration's scope releases.
+      if (s.init && emitter.indexedSplitPieces.has(s.localId)) {
+        const piece = emitter.currentSplitPiece;
+        if (piece === null || b.kind !== "local")
+          throw new InternalCompilerError("llvm emitter bug: split piece outside its loop");
+        B.line(`store ptr ${piece}, ptr ${b.slot}`);
+        if (isRefCounted(b.type)) {
+          emitter.scopes[emitter.scopes.length - 1]!.push({ slot: b.slot, type: b.type });
+          emitter.noteLastUseMove(s, b);
+        }
+        break;
+      }
+      // A binding whose captures copy its value (value-captures.ts) owns
+      // that value like the box it replaces did: closures created later
+      // read the slot, so it takes none of the borrowed forms below.
+      const owning = emitter.valueBindings.has(s.localId);
       if (
         emitter.borrowedMapGets.has(s.localId) &&
         b.kind === "local" &&
+        !owning &&
         s.init?.kind === "mapIntrinsic"
       ) {
         // The map entry's own reference: no retain now, no release at scope
@@ -131,14 +234,29 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           break;
         }
       }
-      if (emitter.walkBorrows.has(s.localId) && b.kind === "local") {
+      if (emitter.walkBorrows.has(s.localId) && b.kind === "local" && !owning) {
         // A borrowed walk pointer: no retain now, no release at scope exit.
         const v = s.init === null ? "null" : emitter.emitReadReceiver(s.init).name;
         B.line(`store ptr ${v}, ptr ${b.slot}`);
         break;
       }
+      if (emitter.isTreeBorrow(s.localId) && b.kind === "local" && !owning) {
+        // A borrowed tree local: a pointer into a node someone else owns.
+        // A tree has no count to raise, and releasing the local at scope
+        // exit would destroy its owner's subtree, so it gets neither.
+        const v = s.init === null ? "null" : emitter.emitReadReceiver(s.init).name;
+        B.line(`store ptr ${v}, ptr ${b.slot}`);
+        break;
+      }
       const slice = emitter.scalarStringSlices.get(s.localId);
-      if (slice) {
+      // A slice of a string cursor's local: the cursor keeps the string the
+      // local entered its loop with, so a snapshot of that slot would hold
+      // the base rather than the rest the source slices. The declaration
+      // stores the slice the cursor's own read answers instead.
+      if (
+        slice &&
+        !(slice.receiver.kind === "varRef" && emitter.stringCursors.has(slice.receiver.localId))
+      ) {
         const snapshot = emitStringSliceSnapshot(emitter, slice);
         emitter.stringSlices.set(s.localId, snapshot);
         emitter.scopes[emitter.scopes.length - 1]!.push({ slot: snapshot.source, type: STRING });
@@ -148,6 +266,12 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (split) {
         const snapshot = storeSplitSnapshot(emitter, emitSplitSnapshot(emitter, split));
         emitter.storedSplits.set(s.localId, snapshot);
+        // `.length` is the piece count of the immutable snapshots; compute
+        // it at most once per declaration.
+        const lengthSlot = B.slot();
+        B.entryAllocas.push(`${lengthSlot} = alloca double`);
+        B.line(`store double 0x7FF8000000000000, ptr ${lengthSlot}`);
+        emitter.splitLengthSlots.set(s.localId, lengthSlot);
         emitter.scopes[emitter.scopes.length - 1]!.push(
           { slot: snapshot.sourceSlot, type: STRING },
           { slot: snapshot.separatorSlot, type: STRING },
@@ -245,7 +369,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
             ? (emitter.declare(`declare ptr @scr_box_new(i32)`), `call ptr @scr_box_new(i32 3)`)
             : boxNewCall(emitter.shapeHost, b.type);
         const box = B.tmp();
-        B.line(`${box} = ${boxNew} ; let ${b.local!.name} (boxed)`);
+        B.line(`${box} = ${boxNew} ; let ${llvmCommentText(b.local!.name)} (boxed)`);
         B.line(`store ptr ${box}, ptr ${b.slot}`);
         emitter.scopes[emitter.scopes.length - 1]!.push({
           slot: b.slot,
@@ -281,14 +405,17 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         if (isRefCounted(b.type)) {
           B.line(`store ptr null, ptr ${b.slot}`);
           emitter.scopes[emitter.scopes.length - 1]!.push({ slot: b.slot, type: b.type });
+        } else if (owning) {
+          // The box this slot replaces started zeroed.
+          B.line(`store ${emitter.llType(b.type)} zeroinitializer, ptr ${b.slot}`);
         }
         break;
       }
-      if (emitter.loopArrayBorrows.has(s) && s.init.kind === "arrayGet") {
+      if (!owning && emitter.loopArrayBorrows.has(s) && s.init.kind === "arrayGet") {
         emitBorrowedArrayRead(emitter, s.init, b.slot);
         break;
       }
-      const holeRead = emitter.loopArrayBorrows.has(s) ? dynHoleRead(s.init) : null;
+      const holeRead = !owning && emitter.loopArrayBorrows.has(s) ? dynHoleRead(s.init) : null;
       if (holeRead && s.init.kind === "ternary") {
         // A hole reads as the immortal undefined value, which needs no owner.
         const present = emitter.emitExpr(s.init.cond);
@@ -308,6 +435,36 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         B.startBlock(done);
         break;
       }
+      // The copy of an immutable local that this scope owns (the form
+      // ir/capture-values.ts gives a stable captured binding: reads use the
+      // source, closures name the copy). Both die with the scope, and the
+      // source's last read never moves it away while a closure still names
+      // the copy (local-extents.ts counts the copy as derived), so the copy
+      // borrows instead of holding a second reference.
+      if (owning && b.kind === "local" && isRefCounted(b.type) && s.init.kind === "varRef") {
+        const source = emitter.binding(s.init.localId);
+        const scope = emitter.scopes[emitter.scopes.length - 1]!;
+        if (
+          source.kind === "local" &&
+          source.local !== undefined &&
+          !source.local.mutable &&
+          !source.local.boxed &&
+          !source.local.tdz &&
+          !emitter.isTreeValue(b.type) &&
+          typeEquals(source.type, b.type) &&
+          scope.some(
+            (entry) =>
+              entry.slot === source.slot &&
+              entry.boxed !== true &&
+              entry.lazy !== true &&
+              entry.arena !== true &&
+              typeEquals(entry.type, b.type),
+          )
+        ) {
+          B.line(`store ptr ${emitter.emitReadReceiver(s.init).name}, ptr ${b.slot}`);
+          break;
+        }
+      }
       // A stable lexical alias cannot outlive its unchanged local owner.
       // Whole-value uses still retain their own copies, so returning or
       // storing the alias preserves the ordinary heap representation.
@@ -317,6 +474,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (
         b.kind === "local" &&
         b.local &&
+        !owning &&
         isRefCounted(b.type) &&
         !emitter.isTreeValue(b.type) &&
         emitter.stableCallBindings.has(s.localId) &&
@@ -339,6 +497,16 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       break;
     }
     case "assign": {
+      const cursor = emitter.stringCursors.get(s.localId);
+      if (cursor !== undefined) {
+        const advance = matchCursorAdvance(s.value, s.localId);
+        if (advance === null)
+          throw new InternalCompilerError(
+            `llvm emitter bug: string cursor write to ${s.localId} was not proven`,
+          );
+        emitStringCursorAdvance(emitter, cursor, advance);
+        break;
+      }
       if (emitter.int32Locals.has(s.localId)) {
         emitter.storeInt32Local(s.localId, emitter.emitExpr(s.value), s.value);
         break;
@@ -396,7 +564,11 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         break;
       }
       const b = emitter.binding(s.localId);
-      if (emitter.walkBorrows.has(s.localId) && b.kind === "local") {
+      if (
+        emitter.walkBorrows.has(s.localId) &&
+        b.kind === "local" &&
+        !emitter.valueBindings.has(s.localId)
+      ) {
         // Rebinding a borrowed walk pointer releases nothing.
         B.line(`store ptr ${emitter.emitReadReceiver(s.value).name}, ptr ${b.slot}`);
         break;
@@ -467,7 +639,15 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (emitter.checkedInt32Array(s.arr)) {
         // An int32 array with checked stores: the int32 arm stores an int32
         // value, and widens the array for any other first.
-        emitter.emitPublishedArrayGuard(arr.name, s.arr.type, 0, idx.name);
+        emitter.emitPublishedArrayGuard(
+          arr.name,
+          s.arr.type,
+          0,
+          idx.name,
+          f64Lit(0),
+          null,
+          emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
+        );
         const elem = s.arr.type.elem;
         const proven = emitter.provenDenseIndex(s.arr, s.index);
         emitter.emitByElementKind(arr.name, null, (acc, widened) => {
@@ -479,19 +659,59 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       }
       const acc = emitter.arrayAccess(s.arr, s.arr.type.elem);
       const int32 = emitter.emitInt32KindStoreCheck(s.arr, v, s.value);
-      emitter.emitPublishedArrayGuard(arr.name, s.arr.type, 0, idx.name);
-      if (acc === "ref") emitter.toHeap(v);
-      emitDenseArraySet(
-        emitter,
+      const noOp = emitter.emitPublishedArrayGuard(
         arr.name,
-        idx,
-        s.index,
-        acc,
-        s.arr.type.elem,
-        v.name,
-        emitter.provenDenseIndex(s.arr, s.index),
-        int32,
+        s.arr.type,
+        0,
+        idx.name,
+        f64Lit(0),
+        null,
+        emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
       );
+      if (noOp === null) {
+        if (acc === "ref") emitter.toHeap(v);
+        emitDenseArraySet(
+          emitter,
+          arr.name,
+          idx,
+          s.index,
+          acc,
+          s.arr.type.elem,
+          v.name,
+          emitter.provenDenseIndex(s.arr, s.index),
+          int32,
+        );
+        break;
+      }
+      {
+        // A sloppy-mode write to a frozen array is ignored: the guard
+        // answers "no write" there and the store is skipped. The value's
+        // reference moves into the array only on the storing path; the
+        // discarded write releases it, as the frame would have.
+        const B = emitter.B;
+        const skip = B.newLabel("arrset.skip");
+        const run = B.newLabel("arrset.run");
+        const join = B.newLabel("arrset.join");
+        B.condBr(noOp, skip, run);
+        B.startBlock(run);
+        if (acc === "ref") emitter.toHeap(v);
+        emitDenseArraySet(
+          emitter,
+          arr.name,
+          idx,
+          s.index,
+          acc,
+          s.arr.type.elem,
+          v.name,
+          emitter.provenDenseIndex(s.arr, s.index),
+          int32,
+        );
+        B.br(join);
+        B.startBlock(skip);
+        if (acc === "ref") emitter.releaseHeap(v.name, s.arr.type.elem);
+        B.br(join);
+        B.startBlock(join);
+      }
       break;
     }
     case "arraySetLength": {
@@ -516,7 +736,26 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         B.line(`call void @scr_arr_reserve_len(ptr ${arr.name}, double ${length.name})`);
         break;
       }
-      emitter.emitPublishedArrayGuard(arr.name, s.arr.type, s.pop === true ? 2 : 3);
+      // A sloppy-mode length store on a frozen array is ignored: the
+      // guard answers "no write" and the store is skipped.
+      const lengthNoOp =
+        s.pop === true
+          ? emitter.emitPublishedArrayGuard(arr.name, s.arr.type, 2)
+          : emitter.emitPublishedArrayGuard(
+              arr.name,
+              s.arr.type,
+              3,
+              f64Lit(0),
+              f64Lit(0),
+              null,
+              emitter.sloppyArrayWrites.has(`${s.loc.file}\0${s.loc.start}\0${s.loc.end}`),
+            );
+      const lengthDone = B.newLabel("arr.len.done");
+      if (lengthNoOp !== null) {
+        const run = B.newLabel("arr.len.run");
+        B.condBr(lengthNoOp, lengthDone, run);
+        B.startBlock(run);
+      }
       emitter.declare(`declare void @scr_arr_set_len(ptr, double)`);
       // Assigning the current length (a reused work array reset to where
       // it already is) changes nothing: the runtime's validation accepts
@@ -527,7 +766,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         lenNumber = B.tmp(),
         same = B.tmp();
       const resize = B.newLabel("arr.len.set"),
-        done = B.newLabel("arr.len.done");
+        done = lengthDone;
       B.line(`${lenPtr} = getelementptr inbounds %ScrArr, ptr ${arr.name}, i32 0, i32 1`);
       emitter.markMemoryPointer(lenPtr, "array:header");
       loadArrCount(emitter, len, lenPtr, emitter.fieldAliasAttachment(lenPtr));
@@ -814,11 +1053,13 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         emitter.emitPublishedFieldGuard(obj.name, null, "[key]");
       if (isRefCounted(v.type)) emitter.toHeap(v);
       const shape = emitter.recordShape(s.shapeId);
+      // The fields a key can name (never the hidden key-order index).
+      const keyed = keyedRecordFields(shape);
       // Signature-free shapes dispatch over their (one-typed) declared
       // fields and TRAP on a miss (scr_record_key_miss — JS would add
       // the property, which a monomorphic struct cannot); overflow
       // shapes keep the map insert tail.
-      const iv = shape.indexValue ?? shape.fields[0]?.type;
+      const iv = shape.indexValue ?? keyed[0]?.type;
       if (!iv)
         throw new InternalCompilerError(
           `llvm emitter bug: keyed write on field-free non-overflow shape ${s.shapeId}`,
@@ -840,7 +1081,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         // store anything, the documented divergence); undeclared keys
         // insert the dyn value into the overflow map as-is.
         emitter.declare(`declare void @scr_dyn_release(ptr)`);
-        for (const f of shape.fields) {
+        for (const f of keyed) {
           const hit = B.tmp();
           B.line(
             `${hit} = call zeroext i1 ${emitter.literalEquals(f.name)}(ptr ${key.name}) ; ${llvmCommentText(f.name)}`,
@@ -872,7 +1113,16 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           const pend = B.tmp();
           for (const line of emitter.pendingTestLines(pend)) B.line(line.trimStart());
           const lw = B.newLabel("rks.w");
-          B.condBr(pend, join, lw);
+          const dropped = emitter.pendingBailReleaseLines(f.type, nv);
+          if (dropped.length === 0) {
+            B.condBr(pend, join, lw);
+          } else {
+            const lp = B.newLabel("rks.p");
+            B.condBr(pend, lp, lw);
+            B.startBlock(lp);
+            for (const line of dropped) B.line(line.trimStart());
+            B.br(join);
+          }
           B.startBlock(lw);
           const { ptr, type, inline } = emitter.recordFieldPtr(obj.name, s.shapeId, f.name);
           if (inline) {
@@ -896,10 +1146,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         B.startBlock(join);
         // MAY THROW exactly when a dyn value can validate against a
         // declared field (stmts.ts's condition).
-        if (shape.fields.length > 0) emitter.emitPendingCheck();
+        if (keyed.length > 0) emitter.emitPendingCheck();
         break;
       }
-      for (const f of shape.fields) {
+      for (const f of keyed) {
         // typeEquals(f.type, iv) — the frontend fences everything else.
         const hit = B.tmp();
         B.line(
@@ -1008,6 +1258,13 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       break;
     }
     case "while": {
+      const cursor = emitter.stringCursorEmitting.has(s)
+        ? undefined
+        : emitter.stringCursorLoops.get(s);
+      if (cursor) {
+        emitStringCursorLoop(emitter, s, cursor);
+        break;
+      }
       const callbacks = callbackVersionBindings(emitter, s);
       if (callbacks) {
         emitCallbackVersionedLoop(emitter, s, callbacks);
@@ -1032,6 +1289,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         B.br(lc);
         B.startBlock(lc);
         enterLoopHeader(emitter, lc);
+        emitter.emitPositionForExpr(s.cond);
         B.condBr(emitter.emitCondition(s.cond), lb, exit);
         B.startBlock(lb);
         emitter.jumpTargets.push({
@@ -1056,6 +1314,13 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       break;
     }
     case "doWhile": {
+      const cursor = emitter.stringCursorEmitting.has(s)
+        ? undefined
+        : emitter.stringCursorLoops.get(s);
+      if (cursor) {
+        emitStringCursorLoop(emitter, s, cursor);
+        break;
+      }
       const callbacks = callbackVersionBindings(emitter, s);
       if (callbacks) {
         emitCallbackVersionedLoop(emitter, s, callbacks);
@@ -1084,6 +1349,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         B.br(lc);
         B.startBlock(lc);
         emitter.emitWorkerLoopCheck(workerBudget);
+        emitter.emitPositionForExpr(s.cond);
         B.condBr(emitter.emitCondition(s.cond), lb, exit);
       });
       B.startBlock(le);
@@ -1093,6 +1359,11 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       const callbacks = callbackVersionBindings(emitter, s);
       if (callbacks) {
         emitCallbackVersionedLoop(emitter, s, callbacks);
+        break;
+      }
+      const indexedSplit = emitter.indexedSplitLoops.get(s);
+      if (indexedSplit) {
+        emitIndexedSplitLoop(emitter, s, indexedSplit);
         break;
       }
       // The init's scope wraps the whole loop (break/continue must NOT
@@ -1262,7 +1533,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (integerLoop) {
         integerSlot = B.slot();
         B.entryAllocas.push(
-          `${integerSlot} = alloca ${emitter.sizeType} ; integer induction ${emitter.currentLocals.get(integerLoop.localId)!.name}`,
+          `${integerSlot} = alloca ${emitter.sizeType} ; integer induction ${llvmCommentText(emitter.currentLocals.get(integerLoop.localId)!.name)}`,
         );
         let start = "0";
         if (integerArrayLoop && s.init?.kind === "varDecl" && s.init.init) {
@@ -1287,7 +1558,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       } else if (countedLoop) {
         integerSlot = B.slot();
         B.entryAllocas.push(
-          `${integerSlot} = alloca i64 ; integer induction ${emitter.currentLocals.get(countedLoop.localId)!.name}`,
+          `${integerSlot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(countedLoop.localId)!.name)}`,
         );
         const start = emitCountedStart(emitter, countedLoop.start);
         B.line(`store i64 ${start}, ptr ${integerSlot}`);
@@ -1303,7 +1574,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         for (const follower of countedLoop.followers) {
           const slot = B.slot();
           B.entryAllocas.push(
-            `${slot} = alloca i64 ; integer induction ${emitter.currentLocals.get(follower.localId)!.name}`,
+            `${slot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(follower.localId)!.name)}`,
           );
           const followerStart = emitCountedStart(emitter, follower.start);
           B.line(`store i64 ${followerStart}, ptr ${slot}`);
@@ -1320,7 +1591,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         for (const counter of [pairedLoop.low, pairedLoop.high]) {
           const slot = B.slot();
           B.entryAllocas.push(
-            `${slot} = alloca i64 ; integer induction ${emitter.currentLocals.get(counter.localId)!.name}`,
+            `${slot} = alloca i64 ; integer induction ${llvmCommentText(emitter.currentLocals.get(counter.localId)!.name)}`,
           );
           const start = emitCountedStart(emitter, counter.start);
           B.line(`store i64 ${start}, ptr ${slot}`);
@@ -1360,7 +1631,7 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           const fresh = B.tmp();
           const old = B.tmp();
           B.line(
-            `${fresh} = ${boxNewCall(emitter.shapeHost, local.type)} ; per-iteration ${local.name}`,
+            `${fresh} = ${boxNewCall(emitter.shapeHost, local.type)} ; per-iteration ${llvmCommentText(local.name)}`,
           );
           B.line(`${old} = load ptr, ptr ${slot}`);
           const val = emitter.boxGet(old, local.type);
@@ -1509,8 +1780,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
           B.line(`${high} = load i64, ptr ${pairedSlots[1]}`);
           B.line(`${open} = icmp ${pairedLoop.inclusive ? "sle" : "slt"} i64 ${low}, ${high}`);
           B.condBr(open, lb, exit);
-        } else if (s.cond) B.condBr(emitter.emitCondition(s.cond), lb, exit);
-        else B.br(lb);
+        } else if (s.cond) {
+          emitter.emitPositionForExpr(s.cond);
+          B.condBr(emitter.emitCondition(s.cond), lb, exit);
+        } else B.br(lb);
         B.startBlock(lb);
         emitter.jumpTargets.push({
           kind: "loop",
@@ -1555,10 +1828,60 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
               B.line(`${next} = add nsw i64 ${old}, ${counter.step}`);
               B.line(`store i64 ${next}, ptr ${pairedSlots[i]}`);
             });
-          } else if (s.update) emitter.emitStmt(s.update);
+          } else if (s.update) {
+            emitter.emitPositionForStmt(s.update);
+            emitter.emitStmt(s.update);
+          }
           B.br(lc, backEdge);
         }
       };
+      // An element-wise typed-array update (`c[base + i] += a * b[base2 + i]`)
+      // runs a hand-emitted vector loop first; its store converts in-range
+      // lanes with vector i32 conversions and leaves any group with an
+      // out-of-range lane to the scalar loop (typed-array-updates.ts).
+      if (
+        countedLoop !== null &&
+        integerSlot !== null &&
+        countedLimit !== null &&
+        !stripMined &&
+        capturedLets.length === 0 &&
+        !containsLoop(s.body) &&
+        emitter.loopCopiesEnabled
+      ) {
+        const update =
+          s.body.length === 1 ? matchTypedArrayUpdate(s.body[0]!, countedLoop, emitter) : null;
+        if (update !== null)
+          emitTypedArrayUpdate(
+            emitter,
+            update,
+            integerSlot,
+            countedLimit,
+            B.newLabel("update.after"),
+          );
+      }
+      // A planned loop runs whole vectors first and leaves the rest to its
+      // own copies, which start at the counter the lane loop leaves behind
+      // (lanes.ts). The plan is consulted here, before any copy is chosen:
+      // the speculative, int32 and strip-mined copies keep their values in
+      // layouts the lane body does not write.
+      const outer = !stripMined && capturedLets.length === 0 ? outerLanePlan(emitter, s) : null;
+      const lane =
+        outer === null &&
+        integerLoop !== null &&
+        integerSlot !== null &&
+        !stripMined &&
+        capturedLets.length === 0
+          ? laneLoopPlan(emitter, s)
+          : null;
+      if (outer !== null) emitLaneOuter(emitter, outer, B.newLabel("lane.after"));
+      else if (lane !== null)
+        emitLaneLoop(
+          emitter,
+          lane,
+          integerLoop!.limitReceiver,
+          integerSlot!,
+          B.newLabel("lane.after"),
+        );
       emitter.emitLoopCopies(s, capturedLets.length === 0, le, (exit) => {
         // Speculative copies resume iterations inside the copy they enter,
         // which must keep its polls.
@@ -1750,7 +2073,9 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
         // fresh const binding. The box takes ownership of a ref element's
         // +1 and is released with the iteration's scope.
         const box = B.tmp();
-        B.line(`${box} = ${boxNewCall(emitter.shapeHost, elem)} ; per-iteration ${localInfo.name}`);
+        B.line(
+          `${box} = ${boxNewCall(emitter.shapeHost, elem)} ; per-iteration ${llvmCommentText(localInfo.name)}`,
+        );
         emitter.boxSet(box, elem, cur);
         B.line(`store ptr ${box}, ptr ${slot}`);
         emitter.scopes[emitter.scopes.length - 1]!.push({ slot, type: elem, boxed: true });
@@ -1812,7 +2137,10 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       if (!target || target.contLabel === null)
         throw new InternalCompilerError("llvm emitter bug: continue target not found");
       emitter.emitFinallysForJump(target.finallyDepth, target.frameDepth, target.scopeDepth);
-      if (!B.isTerminated()) B.terminate(`br label %${target.contLabel}`);
+      if (!B.isTerminated()) {
+        emitter.framePositions?.continueLoop(s.label);
+        B.terminate(`br label %${target.contLabel}`);
+      }
       break;
     }
     case "return": {
@@ -1951,14 +2279,49 @@ export function emitStmtBody(emitter: LlEmitter, s: IrStmt): void {
       break;
     }
     case "runtimeFence": {
-      // The deferred JS compile fence: throw a catchable Error naming
-      // the construct (message) with the SC code stamped on `code`,
-      // then unwind exactly like `throw`. SCR_ERR_ERROR = 0.
+      // Throw a catchable Error naming the construct (message) with the
+      // SC code stamped on `code`, then unwind exactly like `throw`.
+      // SCR_ERR_ERROR = 0. A fence that stands for a diagnostic the
+      // compiler deferred (ir/deferred-fence.ts) throws through the
+      // runtime's reporter, which names the site on stderr the first time
+      // it fires, keyed by the interned message constant: a handler that
+      // catches the Error cannot hide the refusal. A library keeps the
+      // plain throw: its archive carries no reporter, and what a library
+      // tells its host goes through the host's sink, not the process's
+      // stderr.
       const bytes = Buffer.byteLength(s.message, "utf8");
-      emitter.declare(`declare void @scr_throw_error_msg_code(i32, ptr, ${emitter.sizeType}, ptr)`);
-      B.line(
-        `call void @scr_throw_error_msg_code(i32 0, ptr ${emitter.cstr(s.message)}, ${emitter.sizeType} ${bytes}, ptr ${emitter.cstr(s.code)})`,
-      );
+      // A parameter boundary (`values where … is expected`): the guard is
+      // the compiler's, not a deferred gap, and Node throws a TypeError for
+      // a value outside a declared parameter type. SCR_ERR_TYPE = 1.
+      if (s.errorClass === "type") {
+        emitter.declare(
+          `declare void @scr_throw_error_msg_code(i32, ptr, ${emitter.sizeType}, ptr)`,
+        );
+        B.line(
+          `call void @scr_throw_error_msg_code(i32 1, ptr ${emitter.cstr(s.message)}, ${emitter.sizeType} ${bytes}, ptr ${emitter.cstr(s.code)})`,
+        );
+        emitter.emitUnwind();
+        break;
+      }
+      if (
+        emitter.mod.lib === undefined &&
+        isDeferredDiagnosticFence(s.code, s.message, s.loc.file)
+      ) {
+        // A site inside its own try/catch (`guarded`) reports only under
+        // SCRIPTC_DEFERRED_REPORT=all: the build named it instead.
+        const reporter = s.guarded === true ? "scr_deferred_fence_guarded" : "scr_deferred_fence";
+        emitter.declare(`declare void @${reporter}(ptr, ${emitter.sizeType}, ptr)`);
+        B.line(
+          `call void @${reporter}(ptr ${emitter.cstr(s.message)}, ${emitter.sizeType} ${bytes}, ptr ${emitter.cstr(s.code)})`,
+        );
+      } else {
+        emitter.declare(
+          `declare void @scr_throw_error_msg_code(i32, ptr, ${emitter.sizeType}, ptr)`,
+        );
+        B.line(
+          `call void @scr_throw_error_msg_code(i32 0, ptr ${emitter.cstr(s.message)}, ${emitter.sizeType} ${bytes}, ptr ${emitter.cstr(s.code)})`,
+        );
+      }
       emitter.emitUnwind();
       break;
     }
@@ -2053,6 +2416,7 @@ function storeIntegerTemp(
     local.mutable ||
     local.tdz === true ||
     emitter.captureIds.has(localId) ||
+    emitter.valueBindings.has(localId) ||
     !v.integer
   ) {
     emitter.integerTemps.delete(localId);
@@ -2062,7 +2426,7 @@ function storeIntegerTemp(
   let slot = emitter.integerTemps.get(localId)?.slot;
   if (slot === undefined) {
     slot = B.slot();
-    B.entryAllocas.push(`${slot} = alloca i64 ; integer ${local.name}`);
+    B.entryAllocas.push(`${slot} = alloca i64 ; integer ${llvmCommentText(local.name)}`);
   }
   B.line(`store i64 ${widenInteger(emitter, v.integer)}, ptr ${slot}`);
   emitter.integerTemps.set(localId, {
@@ -2234,7 +2598,9 @@ export function emitSwitch(emitter: LlEmitter, s: IrStmt & { kind: "switch" }): 
       if (stmt.kind !== "varDecl") continue;
       const local = emitter.currentLocals.get(stmt.localId)!;
       if (local.boxed || isRefCounted(local.type)) {
-        B.line(`store ptr null, ptr %${mangleLocal(local.id)} ; case-scoped ${local.name}`);
+        B.line(
+          `store ptr null, ptr %${mangleLocal(local.id)} ; case-scoped ${llvmCommentText(local.name)}`,
+        );
       }
     }
   }
@@ -2526,13 +2892,15 @@ function emitVersionedLoop(
     B.startBlock(fast);
     declareAliasScopes(emitter, scoped?.scopes ?? []);
     emitter.bytesBounds = new Set([...originalBounds, ...version.bounds]);
-    // Both fast copies read the string's length the guard took.
-    const length = guard?.length;
-    if (length != null && version.unitLengths.size > 0)
-      emitter.stringLengthReads = new Map([
-        ...originalLengthReads,
-        ...[...version.unitLengths].map((node) => [node, length] as const),
-      ]);
+    // Each fast copy reads the string's length its side of the guard took.
+    const lengthReads = (length: string | null | undefined): void => {
+      if (length != null && version.unitLengths.size > 0)
+        emitter.stringLengthReads = new Map([
+          ...originalLengthReads,
+          ...[...version.unitLengths].map((node) => [node, length] as const),
+        ]);
+    };
+    lengthReads(guard?.length);
     emitter.emitStmt(s);
     B.br(done);
     if (sharedFast !== undefined) {
@@ -2557,6 +2925,7 @@ function emitVersionedLoop(
         ...originalUnitReads,
         ...[...version.stringReads].map((node) => [node, units] as const),
       ]);
+      lengthReads(guard?.unitsLength);
       emitter.emitStmt(s);
       B.br(done);
     }
@@ -2744,7 +3113,7 @@ function emitSpeculativeLoop(
   for (const id of plan.locals.keys()) {
     const shadow = B.slot();
     B.entryAllocas.push(
-      `${shadow} = alloca i64 ; speculative integer ${emitter.currentLocals.get(id)?.name ?? id}`,
+      `${shadow} = alloca i64 ; speculative integer ${llvmCommentText(emitter.currentLocals.get(id)?.name ?? id)}`,
     );
     const entry = entries.get(id);
     if (entry !== undefined) {
@@ -3229,7 +3598,7 @@ function emitProvenLoop(
   for (const [id, range] of plan.locals) {
     const shadow = B.slot();
     B.entryAllocas.push(
-      `${shadow} = alloca i64 ; integer ${emitter.currentLocals.get(id)?.name ?? id}`,
+      `${shadow} = alloca i64 ; integer ${llvmCommentText(emitter.currentLocals.get(id)?.name ?? id)}`,
     );
     const value = B.tmp(),
       integer = B.tmp();

@@ -3,6 +3,7 @@ import { keyedHelperName } from "./stable-names.js";
 import { dynUndefinedExpr, varRef } from "../../ir/build.js";
 import {
   BOOL,
+  CAUGHT,
   DYN,
   F64,
   STRING,
@@ -20,6 +21,8 @@ import { typeKey, genResultRecord } from "../type-mapper.js";
 import type { Lowerer } from "./lowerer.js";
 import { extractIteratorValue, genStep, genValue, stepDrivable } from "./lower-generators.js";
 import { lowerSafeIndexRead } from "./array-values.js";
+import { requireLiveBytes } from "./buffers.js";
+import { isSafeToRepeat } from "./expressions/evaluation-safety.js";
 
 /** The conversion into an iterator-typed slot (a generator type): a
  * checked-dynamic iterator or a generator with other channel types steps
@@ -258,6 +261,10 @@ function intoChannel(lowerer: Lowerer, value: IrExpr, target: IrType): IrExpr | 
   return coerced;
 }
 
+/** The prefix of the keys dynIteratorAdapter interns its adapters under
+ * (Lowerer.valueHelpers). */
+export const ITERATOR_ADAPTER_KEY = "iterAdapt:";
+
 /** A checked-dynamic iterator (a Map, Set or array iterator, or any other
  * object following the iterator protocol) flowing into a generator-typed
  * slot (`IterableIterator<T>`, `Iterator<T>`, `Generator<T>`). The interned
@@ -280,7 +287,7 @@ function dynIteratorAdapter(
   );
   if (!resultType) return null;
   const loc = expr.loc;
-  const key = `iterAdapt:${typeKey(expected)}`;
+  const key = `${ITERATOR_ADAPTER_KEY}${typeKey(expected)}`;
   let name = lowerer.valueHelpers.get(key);
   if (!name) {
     name = keyedHelperName(lowerer, "%iter.adapt", key);
@@ -344,6 +351,19 @@ function dynIteratorAdapter(
     };
     const resumedFlag = local("resumed.0", BOOL, true);
     const closer = local("closer.0", DYN);
+    /* A consumer's throw resumes into this adapter while it is suspended in
+     * the yield below. The source iterator is the one Node's pipeline would
+     * have thrown into, so the adapter forwards the error to its throw when
+     * it has one (letting the source's own catch run) and follows the result;
+     * a source without one rethrows, as the consumer sees the failure. */
+    local("caught.0", CAUGHT);
+    const caughtDyn = (): IrExpr => ({
+      kind: "caughtToDyn",
+      value: varRef("caught.0", CAUGHT, loc),
+      type: DYN,
+      loc,
+    });
+    local("thrower.0", DYN);
     const stepOnce = (): IrStmt => ({
       kind: "assign",
       localId: "step.0",
@@ -439,8 +459,72 @@ function dynIteratorAdapter(
           {
             kind: "tryCatch",
             tryBody: [suspend(), setResumed(true, loc)],
-            catchBody: null,
-            catchLocalId: null,
+            catchBody: [
+              { kind: "varDecl", localId: "thrower.0", init: get(iterator, "throw"), loc },
+              {
+                kind: "if",
+                cond: {
+                  kind: "unary",
+                  op: "!",
+                  operand: {
+                    kind: "dynTest",
+                    test: "nullish",
+                    value: varRef("thrower.0", DYN, loc),
+                    type: BOOL,
+                    loc,
+                  },
+                  type: BOOL,
+                  loc,
+                },
+                then: [
+                  {
+                    kind: "assign",
+                    localId: "step.0",
+                    value: {
+                      kind: "libCall",
+                      fn: "dyn.iteratorResult",
+                      args: [
+                        {
+                          kind: "dynCall",
+                          callee: varRef("thrower.0", DYN, loc),
+                          receiver: iterator,
+                          calleeName: "iterator.throw",
+                          args: [caughtDyn()],
+                          type: DYN,
+                          loc,
+                        },
+                      ],
+                      type: DYN,
+                      loc,
+                    },
+                    loc,
+                  },
+                  /* The source stepped itself to answer the throw, so the
+                   * finally must leave it alone: resumed marks the yield as
+                   * resolved and the source advanced, and a throw the source
+                   * handled is that resolution. Set before the done check,
+                   * whose return runs the finally too. */
+                  setResumed(true, loc),
+                  {
+                    kind: "if",
+                    cond: {
+                      kind: "dynTest",
+                      test: "truthy",
+                      value: get(step, "done"),
+                      type: BOOL,
+                      loc,
+                    },
+                    then: [finish],
+                    else_: null,
+                    loc,
+                  },
+                  { kind: "continue", loc },
+                ],
+                else_: [{ kind: "throw", value: caughtDyn(), loc }],
+                loc,
+              },
+            ],
+            catchLocalId: "caught.0",
             finallyBody: [closeOrPark],
             loc,
           },
@@ -690,7 +774,20 @@ export function lowerBytesIteratorValue(
       loc,
     });
   }
-  return { kind: "call", callee: name, args: [receiver], type, loc };
+  // The factory validates the receiver where the iterator is created, not at
+  // the first `next()`: Node throws for a detached view even when the
+  // iterator is never advanced. The receiver is read once, before the check.
+  if (!lowerer.buffersMutable) return { kind: "call", callee: name, args: [receiver], type, loc };
+  let source = receiver;
+  const stmts: IrStmt[] = [];
+  if (!isSafeToRepeat(receiver)) {
+    const local = lowerer.declareHiddenLocal("%bytesIter", bytesT);
+    stmts.push({ kind: "varDecl", localId: local.id, init: receiver, loc });
+    source = varRef(local.id, bytesT, loc);
+  }
+  stmts.push(requireLiveBytes(source, method, loc));
+  const call: IrExpr = { kind: "call", callee: name, args: [source], type, loc };
+  return { kind: "seqExpr", stmts, result: call, type, loc };
 }
 
 /** `s[Symbol.iterator]()` on a string value: an interned generator over

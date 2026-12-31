@@ -1,5 +1,6 @@
+import { InternalCompilerError } from "../../errors.js";
 import { dynUndefinedExpr, varRef } from "../../ir/build.js";
-import { constructedValue } from "./constructor-returns.js";
+import { constructedDynValue } from "./constructor-returns.js";
 import {
   BOOL,
   DYN,
@@ -15,11 +16,16 @@ import {
 } from "../../ir/ir.js";
 import { transformExpr, transformStmtList } from "../../ir/traverse.js";
 import type { DispatchSites } from "./dispatch-sites.js";
+import { checkIncremental, EMPTY_DEPS, FixpointWorklist } from "./fixpoint-worklist.js";
 import type { Lowerer } from "./lowerer.js";
 import type { ParamShape } from "./call-signatures.js";
 import { classPrototypeData } from "./class-prototypes.js";
 import { classInstanceOf } from "./class-dynamic-dispatch.js";
-import { classDeclaresHasInstanceHook, inheritedBuiltinCtorFence } from "./lower-classes.js";
+import {
+  classDeclaresHasInstanceHook,
+  erasedGenericFamily,
+  inheritedBuiltinCtorFence,
+} from "./lower-classes.js";
 import { throwTypeError } from "./primitive-throws.js";
 
 const PREFIX = "%class.construct:";
@@ -36,7 +42,7 @@ export function checkedClassInstanceOf(
   refusal: string,
   loc: SrcLoc,
 ): IrExpr {
-  if (!lowerer.liftedFns.some((fn) => fn.name === INSTANCEOF)) {
+  if (lowerer.liftedFnNamed(INSTANCEOF) === undefined) {
     const params = [
       { localId: "value", name: "value", type: DYN },
       { localId: "callee", name: "callee", type: DYN },
@@ -89,7 +95,7 @@ export function checkedClassConstruction(
 ): IrExpr {
   const name =
     calleeText === undefined ? `${PREFIX}${args.length}` : `${PREFIX}${args.length}:${calleeText}`;
-  if (!lowerer.liftedFns.some((fn) => fn.name === name)) {
+  if (lowerer.liftedFnNamed(name) === undefined) {
     const params = [callee, ...args].map((_, index) => ({
       localId: `p.${index}`,
       name: `p${index}`,
@@ -154,7 +160,7 @@ export function primitiveCheckedConstruction(
   packed?: IrExpr,
 ): IrExpr {
   const name = `${PRIMITIVE}:${packed === undefined ? args.length : "spread"}`;
-  if (!lowerer.liftedFns.some((fn) => fn.name === name)) {
+  if (lowerer.liftedFnNamed(name) === undefined) {
     const params = [
       { localId: "p.0", name: "callee", type: DYN },
       { localId: "p.1", name: "message", type: STRING },
@@ -232,20 +238,30 @@ export function primitiveCheckedConstruction(
   };
 }
 
-/** Runtime-length constructor spreads keep argument evaluation before defaults. */
+/** True for every lifted construction helper that takes one argument pack;
+ * `calleeText`, when a site names the callee, follows the packed prefix. */
+function packedConstructionName(name: string): boolean {
+  return name === PACKED || name.startsWith(`${PACKED}:`);
+}
+
+/** Runtime-length constructor spreads keep argument evaluation before defaults.
+ * `calleeText` is the callee as V8 spells it in "<callee> is not a
+ * constructor", as for the fixed-arity helper. */
 export function checkedClassConstructionPacked(
   lowerer: Lowerer,
   callee: IrExpr,
   packed: IrExpr,
   loc: SrcLoc,
+  calleeText?: string,
 ): IrExpr {
-  if (!lowerer.liftedFns.some((fn) => fn.name === PACKED)) {
+  const name = calleeText === undefined ? PACKED : `${PACKED}:${calleeText}`;
+  if (lowerer.liftedFnNamed(name) === undefined) {
     const params = [
       { localId: "p.0", name: "callee", type: DYN },
       { localId: "p.1", name: "arguments", type: DYN },
     ];
     lowerer.liftedFns.push({
-      name: PACKED,
+      name,
       params,
       locals: params.map((param) => ({
         id: param.localId,
@@ -264,7 +280,7 @@ export function checkedClassConstructionPacked(
             args: [
               varRef("p.0", DYN, loc),
               varRef("p.1", DYN, loc),
-              { kind: "strLit", value: "constructor", type: STRING, loc },
+              { kind: "strLit", value: calleeText ?? "constructor", type: STRING, loc },
             ],
             type: DYN,
             loc,
@@ -275,7 +291,7 @@ export function checkedClassConstructionPacked(
       loc,
     });
   }
-  return { kind: "call", callee: PACKED, args: [callee, packed], type: DYN, loc };
+  return { kind: "call", callee: name, args: [callee, packed], type: DYN, loc };
 }
 
 function constructorArguments(
@@ -378,12 +394,15 @@ export class ClassConstructionDispatch {
   private readonly completed = new Map<string, Set<string>>();
   private prototypeHelper: IrFunction | null = null;
   private readonly prototypes = new Set<string>();
+  /** The bodies still to rewrite; see FixpointWorklist. */
+  private worklist: FixpointWorklist | null = null;
 
   process(lowerer: Lowerer, functions: readonly IrFunction[], sites: DispatchSites): boolean {
     const discover = (type: IrType): void => {
       if (type.kind === "classval") this.constructors.add(type.className);
       else if (type.kind === "union") lowerer.unions.get(type.unionId)?.arms.forEach(discover);
     };
+    const worklist = (this.worklist ??= new FixpointWorklist(sites));
     const prototypeReads = new Set<IrFunction>();
     for (const fn of functions) {
       const found = sites.of(fn);
@@ -393,7 +412,10 @@ export class ClassConstructionDispatch {
     let changed = false;
     for (const fn of functions) {
       if (fn === this.prototypeHelper || !prototypeReads.has(fn)) continue;
-      fn.body = transformStmtList(fn.body, {
+      const settled = !worklist.needsRewrite(fn, () => "");
+      if (settled && !checkIncremental) continue;
+      let touched = false;
+      const body = transformStmtList(fn.body, {
         stmt: (stmt) => stmt,
         expr: (expr) => {
           if (expr.kind !== "libCall" || expr.fn !== "dyn.classBasePrototype") return expr;
@@ -412,6 +434,7 @@ export class ClassConstructionDispatch {
             lowerer.liftedFns.push(this.prototypeHelper);
             changed = true;
           }
+          touched = true;
           return {
             kind: "call",
             callee: this.prototypeHelper.name,
@@ -421,6 +444,16 @@ export class ClassConstructionDispatch {
           };
         },
       });
+      if (settled) {
+        // The check mode: the full walk the worklist replaced.
+        if (touched)
+          throw new InternalCompilerError(
+            `the settled class-construction rewrite of ${fn.name} changed its body`,
+          );
+        continue;
+      }
+      if (touched) fn.body = body;
+      worklist.record(fn, EMPTY_DEPS);
     }
     if (this.prototypeHelper)
       for (const name of this.constructors) {
@@ -485,12 +518,28 @@ export class ClassConstructionDispatch {
           if (classDeclaresHasInstanceHook(info)) continue;
           const type: IrType = { kind: "classval", className: name };
           const callee = varRef("callee", DYN, loc);
-          const result = classInstanceOf(lowerer, varRef("value", DYN, loc), info, loc, {
-            kind: "dynCheck",
-            value: callee,
-            type,
-            loc,
-          });
+          // A generic class taken as a value is its erased instantiation,
+          // and JavaScript's one class answers for every instantiation: an
+          // instance of any of them (or of their subclasses) passes.
+          const family = erasedGenericFamily(lowerer, name);
+          const result =
+            family !== null && family.length > 1
+              ? family
+                  .map((member) => classInstanceOf(lowerer, varRef("value", DYN, loc), member, loc))
+                  .reduce((left, right): IrExpr => ({
+                    kind: "logical",
+                    op: "||",
+                    left,
+                    right,
+                    type: BOOL,
+                    loc,
+                  }))
+              : classInstanceOf(lowerer, varRef("value", DYN, loc), info, loc, {
+                  kind: "dynCheck",
+                  value: callee,
+                  type,
+                  loc,
+                });
           fn.body.unshift({
             kind: "if",
             cond: {
@@ -513,7 +562,7 @@ export class ClassConstructionDispatch {
         // takes no arguments here: arguments report at run time, as they do
         // at compile time for typed construction.
         const fence = inheritedBuiltinCtorFence(lowerer, info, loc);
-        if (fence !== null && fn.name !== PACKED && fn.params.length > 1) {
+        if (fence !== null && !packedConstructionName(fn.name) && fn.params.length > 1) {
           fn.body.unshift({
             kind: "if",
             cond: {
@@ -535,21 +584,21 @@ export class ClassConstructionDispatch {
           info.ctorParams,
           fn.params.slice(1).map((param) => varRef(param.localId, DYN, loc)),
           loc,
-          fn.name === PACKED ? varRef("p.1", DYN, loc) : undefined,
+          packedConstructionName(fn.name) ? varRef("p.1", DYN, loc) : undefined,
         );
         if (!args) continue;
-        const value = constructedValue(lowerer, info, {
+        // The result is an untyped value, so a constructor that returns an
+        // object of another kind answers that object (constructedDynValue).
+        const value = constructedDynValue(lowerer, info, {
           kind: "newValue",
           callee: { kind: "dynCheck", value: callee, type, loc },
           args,
           type: { kind: "object", className: name },
           loc,
         });
-        const body: IrStmt[] = [
-          { kind: "return", value: lowerer.coerceToExpected(value, DYN), loc },
-        ];
+        const body: IrStmt[] = [{ kind: "return", value, loc }];
         // A spread call's argument count is known only at run time.
-        if (fence !== null && fn.name === PACKED)
+        if (fence !== null && packedConstructionName(fn.name))
           body.unshift({
             kind: "if",
             cond: {

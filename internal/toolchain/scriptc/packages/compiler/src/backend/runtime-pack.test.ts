@@ -2,11 +2,12 @@ import { createHash } from "node:crypto";
 import { chmod, mkdtemp, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { compilerReleaseVersion } from "../library/sidecar.js";
 import { snapshotNativeArtifactDependencies } from "./native-toolchain.js";
 import { nativeArtifactDependenciesStillMatch } from "./native/artifact-stamps.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
+import { noLinkFeatures } from "./native-link-info-core.js";
 import {
   effectiveRuntimeFeatures,
   evaluateRuntimePredicate,
@@ -15,6 +16,7 @@ import {
   RuntimePackError,
   type RuntimePackManifest,
 } from "./runtime-pack.js";
+import { speedFlavorFallbackWarning, selectRuntimePackArtifacts } from "./runtime-pack-core.js";
 import { HUGE_TEXT_MIN_CODE_BYTES } from "./huge-text.js";
 import { createNativeLinkPlan } from "./link-plan.js";
 import {
@@ -37,54 +39,12 @@ const VERSION = compilerReleaseVersion();
  * is not a script interpreter line. */
 const PROGRAM_IMAGE = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00]);
 
-const BASE: NativeLinkFeatures = {
-  regex: false,
-  copying: false,
-  textDecoderLegacy: false,
-  bigintBytes: false,
-  fileHandle: false,
-  fetch: false,
-  zlib: false,
-  assert: false,
-  inspect: false,
-  dynInvoke: false,
-  dc: false,
-  dynAsync: false,
-  events: false,
-  emitter: false,
-  symbol: false,
-  bigint: false,
-  searchParams: false,
-  qs: false,
-  utilPromisify: false,
-  dynBuiltinClass: false,
-  dynBuiltinStream: false,
-  parseArgs: false,
-  stream: false,
-  net: false,
-  http: false,
-  http2: false,
-  dgram: false,
-  dnsPromises: false,
-  dgramDyn: false,
-  textCodecDyn: false,
-  watch: false,
-  watchFile: false,
-  foreignFfi: false,
-  nodeTest: false,
-  tls: false,
-  tlsCa: false,
-  cipher: false,
-  ecdh: false,
-  dh: false,
-  pki: false,
-  ed25519: false,
-  x509: false,
-  webcrypto: false,
-  perfLoop: false,
-};
+const BASE: NativeLinkFeatures = noLinkFeatures();
 
-async function fixture(target: NativeTargetSpec = MACOS_ARM64_TARGET) {
+async function fixture(
+  target: NativeTargetSpec = MACOS_ARM64_TARGET,
+  options: { icu?: boolean; systemIcu?: boolean } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "scriptc-runtime-pack-unit-"));
   const packagePath = join(root, "package.json");
   await writeFile(
@@ -107,8 +67,19 @@ async function fixture(target: NativeTargetSpec = MACOS_ARM64_TARGET) {
   const base = await artifact("artifacts/base.o", "base");
   const legacy = await artifact("artifacts/legacy.o", "legacy");
   const fileHandle = await artifact("artifacts/fileHandle.o", "fileHandle");
+  const staticPasswd = await artifact("artifacts/static.o", "static");
   const regex = await artifact("artifacts/regex.a", "regex");
   const zlib = await artifact("artifacts/zlib.a", "zlib");
+  const intl =
+    options.icu === true || options.systemIcu === true
+      ? await artifact("artifacts/intl.o", "intl")
+      : null;
+  // A pack that takes ICU from the host links no ICU object and no archive,
+  // but still installs the data file every Intl build needs.
+  const intlSystem =
+    options.systemIcu === true ? await artifact("artifacts/intlSystem.o", "intlSystem") : null;
+  const icuData =
+    options.systemIcu === true ? await artifact("artifacts/icu/icudt78l.dat", "icudt78l") : null;
   await writeFile(join(root, "license.txt"), "license");
   const units = [
     {
@@ -128,8 +99,32 @@ async function fixture(target: NativeTargetSpec = MACOS_ARM64_TARGET) {
           defines: ["SCR_TEST_FILE_HANDLE"],
           ...fileHandle,
         },
+        {
+          id: "static",
+          when: { staticLink: true },
+          defines: ["SCR_STATIC_PASSWD"],
+          ...staticPasswd,
+        },
       ],
     },
+    ...(intl === null
+      ? []
+      : [
+          {
+            source: "scr_intl.c",
+            predicate: "intl",
+            variants: [{ id: "default", when: {}, defines: [], ...intl }],
+          },
+        ]),
+    ...(intlSystem === null
+      ? []
+      : [
+          {
+            source: "scr_intl_icu_system.c",
+            predicate: "intl",
+            variants: [{ id: "default", when: {}, defines: [], ...intlSystem }],
+          },
+        ]),
   ];
   const manifest: RuntimePackManifest = {
     schema: "scriptc.runtime-pack.v1",
@@ -143,14 +138,14 @@ async function fixture(target: NativeTargetSpec = MACOS_ARM64_TARGET) {
       object_format: target.objectFormat,
       minimum_os: target.minimumOs,
     },
-    runtime_abi: { version: 48, marker: "scr_runtime_abi_v48" },
+    runtime_abi: { version: 54, marker: "scr_runtime_abi_v54" },
     compiler: {
       command: "clang",
       identity: "fixture clang",
       target: target.llvmTriple,
     },
     macros: {
-      executable: ["SCR_TEST_FILE_HANDLE", "SCR_TEXT_DECODER_LEGACY"],
+      executable: ["SCR_TEST_FILE_HANDLE", "SCR_TEXT_DECODER_LEGACY", "SCR_STATIC_PASSWD"],
       excluded: ["SCR_LIB", "SCR_THREAD_INSTANCES", "SCR_RC_AUDIT"],
       sanitizer: "external-toolchain-required",
     },
@@ -162,6 +157,7 @@ async function fixture(target: NativeTargetSpec = MACOS_ARM64_TARGET) {
       { id: "libregexp", predicate: { all: ["regex"], not: ["fileHandle"] }, ...regex },
       { id: "zlib", predicate: "fileHandle", ...zlib },
     ],
+    ...(icuData === null ? {} : { data: [icuData] }),
     system_libraries: [{ name: "System", predicate: true }],
     licenses: [{ path: "license.txt", license: "fixture" }],
   };
@@ -344,6 +340,24 @@ describe("runtime pack manifests", () => {
     expect(plain).toMatchObject({ jsObjectModel: false, dynTier: false, bigintBytes: false });
   });
 
+  test("the tty color tables serve the stream methods and the console unit", () => {
+    // scr_tty_colors.c is one unit with three callers: the stream object's
+    // getColorDepth/hasColors (events + ttyColors), a Console built with
+    // inspectOptions or colorMode, whose 'auto' mode colors by the
+    // environment's depth, and the console unit itself, which the inspect
+    // unit links.
+    const stream = effectiveRuntimeFeatures({ ...BASE, events: true, ttyColors: true });
+    expect(stream.ttyColorTables).toBe(true);
+    const consoleOptions = effectiveRuntimeFeatures({ ...BASE, consoleOptions: true });
+    expect(consoleOptions.ttyColorTables).toBe(true);
+    const inspect = effectiveRuntimeFeatures({ ...BASE, inspect: true });
+    expect(inspect.ttyColorTables).toBe(true);
+    const eventsOnly = effectiveRuntimeFeatures({ ...BASE, events: true });
+    expect(eventsOnly.ttyColorTables).toBe(false);
+    const plain = effectiveRuntimeFeatures(BASE);
+    expect(plain.ttyColorTables).toBe(false);
+  });
+
   test("static runtime-pack executable links dead-strip too", async () => {
     const { packagePath, root } = await fixture();
     const plan = await createNativeLinkPlan({
@@ -396,6 +410,27 @@ describe("runtime pack manifests", () => {
     expect(staticPlan.staticLink).toBe(true);
   });
 
+  test("a link plan carries the start-up symbols it is given, in order", async () => {
+    const { packagePath, root } = await fixture(LINUX_X64_GNU_TARGET);
+    const options = {
+      target: LINUX_X64_GNU_TARGET,
+      programObject: join(root, "program.o"),
+      outPath: join(root, "program"),
+      features: BASE,
+      ffi: null,
+      optimization: "release" as const,
+      resolver: () => packagePath,
+    };
+    const startupSymbols = ["sc_f_third", "sc_f_first", "sc_f_second"];
+    expect((await createNativeLinkPlan(options)).startupSymbols).toBeUndefined();
+    expect(
+      (await createNativeLinkPlan({ ...options, startupSymbols: [] })).startupSymbols,
+    ).toBeUndefined();
+    expect((await createNativeLinkPlan({ ...options, startupSymbols })).startupSymbols).toEqual(
+      startupSymbols,
+    );
+  });
+
   test("Linux links of large program code use huge text unless it is turned off", async () => {
     const { packagePath, root } = await fixture(LINUX_X64_GNU_TARGET);
     // An ELF64 relocatable object's headers with one executable section of
@@ -446,6 +481,31 @@ describe("runtime pack manifests", () => {
       "fileHandle.o",
     ]);
     expect(fileHandle.archives.map((path) => path.split("/").at(-1))).toEqual(["zlib.a"]);
+  });
+
+  test("a static link selects the static executable's unit variant", async () => {
+    const { packagePath, root } = await fixture(LINUX_X64_GNU_TARGET);
+    const options = {
+      target: LINUX_X64_GNU_TARGET,
+      programObject: join(root, "program.o"),
+      outPath: join(root, "program"),
+      features: BASE,
+      ffi: null,
+      optimization: "release" as const,
+      resolver: () => packagePath,
+    };
+    const dynamic = await createNativeLinkPlan(options);
+    const staticPlan = await createNativeLinkPlan({ ...options, staticLink: true });
+    expect(dynamic.runtimePack.features.staticLink).toBe(false);
+    expect(dynamic.runtimePack.selectedRuntimeArtifacts.map((a) => a.path)).toEqual([
+      "artifacts/base.o",
+    ]);
+    // The link mode, not a program fact, selects the pack's /etc/passwd
+    // build of the os unit: a static executable cannot load NSS modules.
+    expect(staticPlan.runtimePack.features.staticLink).toBe(true);
+    expect(staticPlan.runtimePack.selectedRuntimeArtifacts.map((a) => a.path)).toEqual([
+      "artifacts/static.o",
+    ]);
   });
 
   test("a stale manifest reports its identity independently from the package", async () => {
@@ -796,6 +856,71 @@ describe("runtime pack manifests", () => {
     );
   });
 
+  test("a probe link cannot write the executable the link produces", async () => {
+    const { root, packagePath } = await fixture();
+    const programObject = join(root, "program.o");
+    const output = join(root, "program");
+    const driver = join(root, "clang.mjs");
+    const realLink = join(root, "real-link");
+    const probeOutput = join(root, "probe-output");
+    await Promise.all([
+      writeFile(programObject, "program object"),
+      writeFile(
+        driver,
+        [
+          "#!/usr/bin/env node",
+          'import { existsSync, unlinkSync, writeFileSync } from "node:fs";',
+          `const realLink = ${JSON.stringify(realLink)};`,
+          `const probeOutput = ${JSON.stringify(probeOutput)};`,
+          "const args = process.argv.slice(2);",
+          'const outputIndex = args.indexOf("-o");',
+          "const output = args[outputIndex + 1];",
+          'if (args.includes("-print-prog-name=ld")) process.exit(0);',
+          'if (args.includes("-Wl,-t")) process.exit(1);',
+          // A driver whose `-###` runs the link keeps working after a sibling
+          // probe fails, so it can still reach the output the real link wrote.
+          'if (args.includes("-###")) {',
+          "  writeFileSync(probeOutput, output);",
+          '  writeFileSync(output, "probe executable");',
+          "  while (!existsSync(realLink)) await new Promise((resolve) => setTimeout(resolve, 5));",
+          "  unlinkSync(output);",
+          "  process.exit(0);",
+          "}",
+          'writeFileSync(output, "linked executable");',
+          'writeFileSync(realLink, "linked");',
+          // Keep the real link running long enough for the probe to arrive.
+          "await new Promise((resolve) => setTimeout(resolve, 300));",
+          "",
+        ].join("\n"),
+      ),
+    ]);
+    await chmod(driver, 0o755);
+    const plan = await createNativeLinkPlan({
+      target: MACOS_ARM64_TARGET,
+      programObject,
+      outPath: output,
+      features: BASE,
+      ffi: null,
+      optimization: "release",
+      resolver: () => packagePath,
+    });
+    let published = false;
+
+    await linkNativeExecutable(plan, {
+      linker: driver,
+      onArtifactReady: async () => {
+        published = true;
+      },
+    });
+
+    expect(await readFile(output, "utf8")).toBe("linked executable");
+    expect(published).toBe(false);
+    // The probe wrote a private path with the output's own basename.
+    const probed = await readFile(probeOutput, "utf8");
+    expect(probed).not.toBe(output);
+    expect(basename(probed)).toBe(basename(output));
+  });
+
   test("a Linux link proof covers the driver, the linker it selects and the pack", async () => {
     const { root, packagePath } = await fixture(LINUX_X64_GNU_TARGET);
     const programObject = join(root, "program.o");
@@ -967,6 +1092,41 @@ test("library runtime selection requires dedicated packs and never substitutes e
   await expect(loadRuntimePack(options)).rejects.toThrow("no release flavor");
 });
 
+test("a speed build of a pack without a speed flavor says so, once per pack", async () => {
+  const f = await fixture();
+  const options = {
+    target: MACOS_ARM64_TARGET,
+    features: BASE,
+    resolver: () => f.packagePath,
+    optimization: "speed" as const,
+  };
+  const reported: string[] = [];
+  const write = vi.spyOn(process.stderr, "write").mockImplementation((chunk: unknown) => {
+    reported.push(String(chunk));
+    return true;
+  });
+  try {
+    await loadRuntimePack(options);
+    await loadRuntimePack(options);
+  } finally {
+    write.mockRestore();
+  }
+  const warnings = reported.filter((text) => text.includes('has no "speed" flavor'));
+  // A build selects a pack more than once; the warning names the flavor, the
+  // reason and how to get it, and is printed once.
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toContain("--optimization=speed");
+  expect(warnings[0]).toContain("release runtime objects");
+  expect(warnings[0]).toContain("SCRIPTC_LLVM_CODEGEN");
+  // Only an executable speed build falls back; release and library builds
+  // have no speed posture to report.
+  expect(speedFlavorFallbackWarning(f.manifest, "speed", "executable")).toContain(
+    'has no "speed" flavor',
+  );
+  expect(speedFlavorFallbackWarning(f.manifest, "release", "executable")).toBeNull();
+  expect(speedFlavorFallbackWarning(f.manifest, "speed", "library")).toBeNull();
+});
+
 test("speed selects the pack's speed flavor and falls back to release objects without one", async () => {
   const f = await fixture();
   const options = {
@@ -1024,4 +1184,36 @@ test("speed selects the pack's speed flavor and falls back to release objects wi
   expect(() => parseRuntimePackManifest({ ...f.manifest, flavors: withoutExecutable })).toThrow(
     "malformed",
   );
+});
+
+describe("runtime pack Intl capability", () => {
+  test("the pack that carries scr_intl.c links it for a program that needs Intl", async () => {
+    const { manifest } = await fixture(LINUX_X64_GNU_TARGET, { icu: true });
+    const selected = selectRuntimePackArtifacts(manifest, { ...BASE, intl: true }, "release");
+    expect(selected.runtime.map((variant) => variant.path)).toContain("artifacts/intl.o");
+  });
+
+  test("a pack without ICU refuses Intl by target and names the packs that provide it", async () => {
+    const { manifest } = await fixture(MACOS_ARM64_TARGET);
+    expect(() => selectRuntimePackArtifacts(manifest, { ...BASE, intl: true }, "release")).toThrow(
+      /the macos-arm64 runtime pack has no Intl support: it carries no ICU, and only the linux-x64-gnu and macos-arm64 packs \(@scriptc\/runtime-linux-x64-gnu, @scriptc\/runtime-darwin-arm64\) provide Intl/,
+    );
+  });
+
+  test("a pack that takes ICU from the system links both Intl units and installs their data", async () => {
+    const { manifest } = await fixture(MACOS_ARM64_TARGET, { systemIcu: true });
+    const selected = selectRuntimePackArtifacts(manifest, { ...BASE, intl: true }, "release");
+    expect(selected.runtime.map((variant) => variant.path)).toEqual([
+      "artifacts/base.o",
+      "artifacts/intl.o",
+      "artifacts/intlSystem.o",
+    ]);
+    // No ICU archive is linked: the loader opens the system library instead.
+    expect(selected.archives).toEqual([]);
+    expect(selected.data.map((entry) => entry.path)).toEqual(["artifacts/icu/icudt78l.dat"]);
+    // A program without Intl installs neither unit nor data.
+    const plain = selectRuntimePackArtifacts(manifest, BASE, "release");
+    expect(plain.runtime.map((variant) => variant.path)).toEqual(["artifacts/base.o"]);
+    expect(plain.data).toEqual([]);
+  });
 });

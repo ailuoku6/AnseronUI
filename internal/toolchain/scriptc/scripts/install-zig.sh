@@ -1,7 +1,13 @@
 #!/bin/sh
+# install-zig.sh <version> [<cache-directory>]
+#
+# Installs the pinned Zig <version> for this host after checking the archive against the digest in
+# toolchain.sha256. With <cache-directory> it installs <cache-directory>/<target>, the layout setup-zig uses in
+# the runner tool cache, which is what the CI action fills; without one it installs /opt/zig-<version> and links
+# it into /usr/local/bin, which is what the Sandbox image does.
 set -eu
 
-version=${1:?usage: install-zig.sh <version>}
+version=${1:?usage: install-zig.sh <version> [cache-directory]}
 case "$version" in
   *[!0-9A-Za-z.+-]*) echo "invalid Zig version: $version" >&2; exit 1 ;;
 esac
@@ -9,52 +15,63 @@ esac
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64) target=x86_64-linux ;;
   Linux-aarch64 | Linux-arm64) target=aarch64-linux ;;
+  Darwin-x86_64) target=x86_64-macos ;;
+  Darwin-arm64 | Darwin-aarch64) target=aarch64-macos ;;
   *) echo "unsupported Zig host: $(uname -s)/$(uname -m)" >&2; exit 1 ;;
 esac
 
-if command -v zig >/dev/null 2>&1 && [ "$(zig version)" = "$version" ]; then
+# Without a cache directory the install is for the whole machine, so a copy of this version already on PATH is
+# the result; with one it is for a cache, which has to be filled even when the runner ships another Zig.
+if [ "$#" -lt 2 ] && command -v zig >/dev/null 2>&1 && [ "$(zig version)" = "$version" ]; then
   exit 0
 fi
 
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 
-curl --fail --silent --show-error --location \
-  https://ziglang.org/download/index.json \
-  --output "$temporary/index.json"
-index_size=$(wc -c <"$temporary/index.json" | tr -d ' ')
-if [ "$index_size" -gt 2097152 ]; then
-  echo "Zig download index exceeds 2 MiB" >&2
+# The archive's digest is pinned in toolchain.sha256, beside this script (the Sandbox image copies both).
+name="zig-$target-$version.tar.xz"
+archive="$temporary/$name"
+# The official host has been slow enough to time a job out, so the community mirrors setup-zig uses come first.
+# Every download is checked against the pin: a source that is slow, refuses, or serves another file is skipped,
+# and the whole search is bounded so one slow source cannot hold the job.
+sources="
+https://pkg.machengine.org/zig
+https://pkg.hexops.org/zig
+https://zig.linus.dev/zig
+https://zig.vortan.dev/zig
+https://ziglang.org/download/$version
+"
+deadline=$(($(date +%s) + 600))
+downloaded=
+for base in $sources; do
+  remaining=$((deadline - $(date +%s)))
+  [ "$remaining" -gt 0 ] || break
+  echo "install-zig: downloading $name from $base"
+  if curl --fail --silent --show-error --location --connect-timeout 15 --max-time "$remaining" \
+      --speed-limit 1024 --speed-time 60 "$base/$name" --output "$archive" &&
+    sh "$(dirname "$0")/verify-toolchain.sh" "$archive" "$name"; then
+    downloaded=1
+    break
+  fi
+  echo "install-zig: $base did not provide $name; trying the next source" >&2
+  rm -f "$archive"
+done
+if [ -z "$downloaded" ]; then
+  echo "install-zig: no source provided $name" >&2
   exit 1
 fi
 
-node --input-type=module - "$version" "$target" "$temporary/index.json" >"$temporary/metadata" <<'NODE'
-import { readFile } from "node:fs/promises";
-
-const [version, target, indexPath] = process.argv.slice(2);
-const release = JSON.parse(await readFile(indexPath, "utf8"))[version];
-const artifact = release?.[target];
-if (!artifact?.tarball || !artifact?.shasum || !artifact?.size) {
-  throw new Error(`Zig ${version} does not publish ${target}`);
-}
-const url = new URL(artifact.tarball);
-if (url.protocol !== "https:" || !/^[0-9a-f]{64}$/.test(artifact.shasum)) {
-  throw new Error(`Zig ${version} returned invalid ${target} metadata`);
-}
-process.stdout.write(`${url.href}\n${artifact.shasum}\n${artifact.size}\n`);
-NODE
-
-url=$(sed -n '1p' "$temporary/metadata")
-sha256=$(sed -n '2p' "$temporary/metadata")
-expected_size=$(sed -n '3p' "$temporary/metadata")
-archive="$temporary/zig.tar.xz"
-curl --fail --silent --show-error --location "$url" --output "$archive"
-printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --strict -
-actual_size=$(wc -c <"$archive" | tr -d ' ')
-if [ "$actual_size" != "$expected_size" ]; then
-  echo "Zig archive size mismatch: expected $expected_size, got $actual_size" >&2
-  exit 1
+if [ "$#" -ge 2 ]; then
+  destination=$2/$target
+  rm -rf "$destination"
+  mkdir -p "$destination"
+  tar -xJf "$archive" --directory "$destination" --strip-components=1
+  test "$("$destination/zig" version)" = "$version"
+  exit 0
 fi
+
+destination=/opt/zig-$version
 
 as_root() {
   if [ "$(id -u)" -eq 0 ]; then
@@ -64,7 +81,6 @@ as_root() {
   fi
 }
 
-destination="/opt/zig-$version"
 as_root rm -rf "$destination"
 as_root mkdir -p "$destination"
 as_root tar -xJf "$archive" --directory "$destination" --strip-components=1

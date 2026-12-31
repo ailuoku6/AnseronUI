@@ -1,4 +1,5 @@
 import * as ts from "../ts7/adapter.js";
+import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
 
 /** Every binding written after its declaration: plain, compound and
  * destructuring assignments, `++`/`--`, for-in/for-of targets, a redeclared
@@ -16,7 +17,7 @@ export function reassignedBindings(
     if (symbol) reassigned.add(symbol);
   };
   const markTarget = (target: ts.Expression): void => {
-    const e = peel(target);
+    const e = withoutParenthesesTypeWrappers(target);
     if (ts.isIdentifier(e)) mark(e);
     else if (ts.isArrayLiteralExpression(e) || ts.isObjectLiteralExpression(e)) {
       const walk = (n: ts.Node): void => {
@@ -77,6 +78,12 @@ function boundNames(name: ts.BindingName): ts.Identifier[] {
 export interface PresenceBindings {
   /** The identifier names the binding whose use is being proven. */
   sameBinding(node: ts.Identifier): boolean;
+  /** The expression is the value whose presence is being proven, for a
+   * read that is more than a binding (a member access). */
+  sameValue?(node: ts.Expression): boolean;
+  /** The call answers true only for a present value of its one argument
+   * (`Array.isArray(x)`: undefined is not an array). */
+  isPresentCall?(call: ts.CallExpression, argument: ts.Expression): boolean;
   /** The identifier is the global `undefined` value. */
   isUndefined(node: ts.Identifier): boolean;
   /** The call's type is `never`: it throws or never returns (`fail(...)`
@@ -98,7 +105,7 @@ export interface PresenceBindings {
  * from the binding's scope to the read stays valid inside nested closures
  * created after it. A hoisted function declaration may run before earlier
  * statements of its block, so statement-order proofs never cross one. */
-export function presentAtUse(use: ts.Identifier, bindings: PresenceBindings): boolean {
+export function presentAtUse(use: ts.Expression, bindings: PresenceBindings): boolean {
   let child: ts.Node = use;
   let parent: ts.Node | undefined = use.parent;
   while (parent) {
@@ -170,21 +177,9 @@ function isStatementList(node: ts.Node): boolean {
   );
 }
 
-function peel(node: ts.Expression): ts.Expression {
-  let e = node;
-  while (
-    ts.isParenthesizedExpression(e) ||
-    ts.isAsExpression(e) ||
-    ts.isTypeAssertion(e) ||
-    ts.isSatisfiesExpression(e) ||
-    ts.isNonNullExpression(e)
-  )
-    e = e.expression;
-  return e;
-}
-
 function isBinding(node: ts.Expression, bindings: PresenceBindings): boolean {
-  const e = peel(node);
+  const e = withoutParenthesesTypeWrappers(node);
+  if (bindings.sameValue?.(e) === true) return true;
   return ts.isIdentifier(e) && bindings.sameBinding(e);
 }
 
@@ -192,7 +187,7 @@ function isAbsentValue(
   node: ts.Expression,
   bindings: PresenceBindings,
 ): "undefined" | "null" | null {
-  const e = peel(node);
+  const e = withoutParenthesesTypeWrappers(node);
   if (ts.isIdentifier(e) && bindings.isUndefined(e)) return "undefined";
   if (ts.isVoidExpression(e)) return "undefined";
   if (e.kind === ts.SyntaxKind.NullKeyword) return "null";
@@ -201,7 +196,7 @@ function isAbsentValue(
 
 /** A literal that is never `undefined` and never loosely equal to it. */
 function isPresentLiteral(node: ts.Expression): boolean {
-  const e = peel(node);
+  const e = withoutParenthesesTypeWrappers(node);
   return (
     ts.isStringLiteral(e) ||
     ts.isNumericLiteral(e) ||
@@ -221,11 +216,21 @@ export function implies(
   outcome: boolean,
   bindings: PresenceBindings,
 ): boolean {
-  const e = peel(condition);
+  const e = withoutParenthesesTypeWrappers(condition);
   if (dereferences(e, bindings)) return true;
   if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken)
     return implies(e.operand, !outcome, bindings);
-  if (ts.isIdentifier(e)) return outcome && bindings.sameBinding(e);
+  // The condition being the value itself proves it truthy (present) when
+  // true; a false condition only rules out truthiness, not absence.
+  if (isBinding(e, bindings)) return outcome;
+  if (ts.isIdentifier(e)) return false;
+  // A predicate call is true only for a present value of its argument
+  // (`Array.isArray(x)`); its false outcome proves nothing.
+  if (ts.isCallExpression(e) && e.questionDotToken === undefined) {
+    const args = e.arguments?.nodes ?? [];
+    if (!outcome || args.length !== 1 || !isBinding(args[0]!, bindings)) return false;
+    return bindings.isPresentCall?.(e, args[0]!) === true;
+  }
   if (!ts.isBinaryExpression(e)) return false;
   const op = e.operatorToken.kind;
   if (op === ts.SyntaxKind.AmpersandAmpersandToken) {
@@ -250,13 +255,13 @@ export function implies(
     [e.left, e.right],
     [e.right, e.left],
   ] as const) {
-    const typeofOperand = peel(side);
+    const typeofOperand = withoutParenthesesTypeWrappers(side);
     if (
       ts.isTypeOfExpression(typeofOperand) &&
       isBinding(typeofOperand.expression, bindings) &&
-      ts.isStringLiteral(peel(other))
+      ts.isStringLiteral(withoutParenthesesTypeWrappers(other))
     ) {
-      const tag = (peel(other) as ts.StringLiteral).text;
+      const tag = (withoutParenthesesTypeWrappers(other) as ts.StringLiteral).text;
       return equal ? tag !== "undefined" : tag === "undefined";
     }
     if (!isBinding(side, bindings)) continue;
@@ -357,7 +362,9 @@ function isOptionalChainMember(node: ts.Node): boolean {
  * conditional branches, optional-chain continuations, and function bodies
  * do not. */
 export function dereferences(expression: ts.Expression, bindings: PresenceBindings): boolean {
-  const e = ts.isParenthesizedExpression(expression) ? peel(expression) : expression;
+  const e = ts.isParenthesizedExpression(expression)
+    ? withoutParenthesesTypeWrappers(expression)
+    : expression;
   if (ts.isPropertyAccessExpression(e) || ts.isElementAccessExpression(e)) {
     if (!e.questionDotToken && isBinding(e.expression, bindings)) return true;
     if (dereferences(e.expression, bindings)) return true;

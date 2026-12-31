@@ -4,6 +4,7 @@ import {
   F64,
   STRING,
   VOID,
+  isDynTypedRefType,
   type IrExpr,
   type IrFunction,
   type IrModule,
@@ -13,6 +14,7 @@ import {
   assignCompactLayouts,
   buildClassGraph,
   classFieldIndex,
+  classHolderNames,
   classIdLoadLines,
   classMembershipIntervals,
   emitClassMembershipHelper,
@@ -26,7 +28,10 @@ import {
   mangleClassRetain,
   mangleClassStruct,
   mangleClassTrace,
+  mangleRecordGcFree,
+  mangleRecordNew,
   mangleRecordRelease,
+  mangleRecordTrace,
 } from "../mangle.js";
 
 const loc = { file: "class-membership.ts", start: 0, end: 1 };
@@ -306,6 +311,79 @@ test("classes whose trace visits nothing start acyclic in a traced hierarchy", (
   expect(body(mangleClassReleaseDirect("Simple"))).toContain("icmp slt i32 %dbuf, -1");
 });
 
+test("types traced only as weak-collection keys are emitted without cycle-capable children", () => {
+  const key = { kind: "record" as const, shapeId: "key" };
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
+    records: [
+      { id: "key", fields: [{ name: "n", type: F64 }] },
+      { id: "holder", fields: [{ name: "key", type: key }] },
+      // A callback can reach anything: on a cycle with or without the key.
+      {
+        id: "listener",
+        fields: [
+          { name: "key", type: key },
+          { name: "hook", type: { kind: "func", params: [], ret: VOID } },
+        ],
+      },
+    ],
+    classes: [
+      {
+        name: "Tag",
+        fields: [
+          { name: "key", type: key },
+          { name: "text", type: STRING },
+        ],
+        methods: [],
+        loc,
+      },
+    ],
+    weakKeys: ["record:key", "object:Tag"],
+  };
+  const llvm = emitLlvmModule(mod, { pointerBits: 64 });
+  const body = (name: string): string =>
+    new RegExp(`^define internal [a-z]+ @${name}(?:\\.i32)?\\([^]*?^}`, "m").exec(llvm)?.[0] ?? "";
+  const line = (start: string): string =>
+    llvm.split("\n").find((text) => text.startsWith(start)) ?? "";
+  const record = (id: string): string => line(`@${mangleRecordTrace(id)}.cyctype = `);
+  // The collector's descriptor names no trace, the objects are never
+  // candidates, and the teardown releases the references by counting.
+  for (const id of ["key", "holder"]) {
+    expect(record(id)).toContain("{ ptr @scr_cyc_no_children, ");
+    expect(body(mangleRecordNew(id))).toContain("store i32 -1, ptr %sa.bufp");
+  }
+  expect(body(mangleRecordGcFree("holder"))).toContain(`@${mangleRecordRelease("key")}(`);
+  expect(line(`@${mangleClassTrace("Tag")}.cyctype = `)).toContain("{ ptr @scr_cyc_no_children, ");
+  expect(body(mangleClassNew("Tag"))).toContain("store i32 -1, ptr %sa.bufp");
+  // The weak analysis finds the traces that visit something in the table.
+  expect(body(mangleRecordTrace("holder"))).toContain("%visit");
+  const table = line("@sc_weak_traces = ");
+  expect(table).toContain(
+    `{ ptr @${mangleRecordTrace("holder")}.cyctype, ptr @${mangleRecordTrace("holder")} }`,
+  );
+  expect(table).toContain(
+    `{ ptr @${mangleClassTrace("Tag")}.cyctype, ptr @${mangleClassTrace("Tag")} }`,
+  );
+  expect(table).not.toContain(`@${mangleRecordTrace("key")}.cyctype`);
+  expect(table).not.toContain(`@${mangleRecordTrace("listener")}`);
+  expect(line("@scr_weak_traces = ")).toBe(
+    "@scr_weak_traces = constant { i64, ptr } { i64 2, ptr @sc_weak_traces }",
+  );
+  // A type on a cycle of its own stays the collector's.
+  expect(record("listener")).toContain(`{ ptr @${mangleRecordTrace("listener")}, `);
+  expect(body(mangleRecordNew("listener"))).toContain("store i32 0, ptr %sa.bufp");
+  expect(body(mangleRecordGcFree("listener"))).not.toContain(`@${mangleRecordRelease("key")}(`);
+  // Without a weak collection nothing is traced and no table is defined.
+  const unkeyed = structuredClone(mod);
+  delete unkeyed.weakKeys;
+  const plain = emitLlvmModule(unkeyed, { pointerBits: 64 });
+  expect(plain).not.toContain("scr_weak_traces");
+  expect(plain).not.toContain(`@${mangleRecordTrace("holder")}.cyctype`);
+});
+
 test("ProgramLifetime classes pack their fields after a 32-bit header", () => {
   const BOOL = { kind: "bool" as const };
   const nodeFields = [
@@ -391,7 +469,12 @@ test("references between ProgramLifetime instances are 32-bit indexes into their
     contracts: { programLifetime: ["Node"] },
   };
   // Linux executables without sanitizers (lowRegionTarget).
-  const llvm = emitLlvmModule(mod, { pointerBits: 64, objectAudit: false, lowRegion: true });
+  const llvm = emitLlvmModule(mod, {
+    pointerBits: 64,
+    objectAudit: false,
+    lowRegion: true,
+    targetTriple: "x86_64-unknown-linux-gnu",
+  });
   // parent and next take 4 bytes each; the string keeps its pointer.
   expect(llvm).toContain(`%${mangleClassStruct("Node")} = type { i32, i32 }`);
   expect(llvm).toContain(`%${mangleClassStruct("Leaf")} = type { i32, i32, ptr, i32 }`);
@@ -418,8 +501,22 @@ test("references between ProgramLifetime instances are 32-bit indexes into their
   expect(main).not.toContain("select");
   expect(lowRegionTarget("linux", false)).toBe(true);
   expect(lowRegionTarget("linux", true)).toBe(false);
-  expect(lowRegionTarget("darwin", false)).toBe(false);
+  expect(lowRegionTarget("darwin", false)).toBe(true);
+  expect(lowRegionTarget("darwin", true)).toBe(false);
   expect(lowRegionTarget("win32", false)).toBe(false);
+  // macOS keeps the window at a base (compactRefBaseOf): the layouts and the
+  // encoding are Linux's, and a read ORs the base into a nonzero reference.
+  const mac = emitLlvmModule(mod, {
+    pointerBits: 64,
+    objectAudit: false,
+    lowRegion: true,
+    targetTriple: "arm64-apple-macosx14.0.0",
+  });
+  expect(mac).toContain(`%${mangleClassStruct("Leaf")} = type { i32, i32, ptr, i32 }`);
+  const macMain = mac.split(/^define /m).find((fn) => fn.includes("; main\n")) ?? "";
+  expect(macMain).toMatch(/= or disjoint i64 %\S+, 1099511627776\n/);
+  expect(macMain).toMatch(/= select i1 %\S+, i64 0, i64 %\S+/);
+  expect(macMain).toMatch(/= ptrtoint ptr %\S+ to i64\n\s+%\S+ = lshr i64 %\S+, 3/);
   // Other targets, 32-bit targets and mortal classes keep pointers.
   const elsewhere = emitLlvmModule(mod, { pointerBits: 64, objectAudit: false });
   expect(elsewhere).toContain(`%${mangleClassStruct("Leaf")} = type { i32, ptr, ptr, ptr }`);
@@ -853,4 +950,82 @@ test("the young-in nursery flag adds the nursery entry to traced constructors on
     if (saved === undefined) delete process.env["SCRIPTC_YOUNG_NURSERY"];
     else process.env["SCRIPTC_YOUNG_NURSERY"] = saved;
   }
+});
+
+/** The scan classHolderNames replaced: every class against every class. */
+function bruteHolderNames(classes: ReadonlyMap<string, LlClassMeta>, name: string): string[] {
+  const target = classes.get(name)!;
+  const own = target.membership;
+  return [...classes.values()]
+    .filter(
+      (meta) =>
+        meta.root.def.name !== "%Error" &&
+        isDynTypedRefType({ kind: "object", className: meta.def.name }) &&
+        !own.some((range) => range.pre <= meta.pre && meta.pre <= range.post) &&
+        meta.membership.some((held) =>
+          own.some((range) => held.pre <= range.post && range.pre <= held.post),
+        ),
+    )
+    .sort((a, b) => b.pre - a.pre)
+    .map((meta) => meta.def.name);
+}
+
+function graphOf(
+  defs: { name: string; base?: string; genericOf?: string }[],
+): Map<string, LlClassMeta> {
+  const mod: IrModule = {
+    irVersion: 17,
+    sourceFile: loc.file,
+    entry: "main",
+    functions: [{ name: "main", params: [], returnType: VOID, locals: [], body: [], loc }],
+    classes: defs.map((def) => ({
+      name: def.name,
+      ...(def.base === undefined ? {} : { base: def.base }),
+      ...(def.genericOf === undefined ? {} : { genericOf: def.genericOf }),
+      fields: [],
+      methods: [],
+      loc,
+    })),
+  };
+  return buildClassGraph(mod, new Map());
+}
+
+test("classHolderNames names the classes a capsule of the type may hold", () => {
+  // A value statically typed `A` may have been boxed as `F` — a family
+  // whose instantiation `CF` sits in A's subtree (CF extends A and is
+  // erased into F). `B`, a subtype of A, is inside A's own membership and
+  // needs no holder test; CF's own holders are its family and its base.
+  // A class under the Error root never forms a typed capsule.
+  const classes = graphOf([
+    { name: "%Error" },
+    { name: "ErrChild", base: "%Error" },
+    { name: "A" },
+    { name: "B", base: "A" },
+    { name: "CF", base: "A", genericOf: "F" },
+    { name: "F" },
+    { name: "G" },
+  ]);
+  expect(classHolderNames(classes, "A")).toEqual(["F"]);
+  expect(classHolderNames(classes, "CF")).toEqual(["F", "A"]);
+  expect(classHolderNames(classes, "F")).toEqual(["A"]);
+  expect(classHolderNames(classes, "ErrChild")).toEqual([]);
+});
+
+test("classHolderNames walks a deep chain and retains nothing", () => {
+  const count = 2000;
+  const defs = Array.from({ length: count }, (_, i) => ({
+    name: `D${i}`,
+    ...(i === 0 ? {} : { base: `D${i - 1}` }),
+  }));
+  const classes = graphOf(defs);
+  const deepest = classHolderNames(classes, `D${count - 1}`);
+  expect(deepest.length).toBeGreaterThan(0);
+  expect(deepest[0]).toBe(`D${count - 2}`);
+  expect(deepest).toEqual(bruteHolderNames(classes, `D${count - 1}`));
+  const middle = classHolderNames(classes, `D${count / 2}`);
+  expect(middle[0]).toBe(`D${count / 2 - 1}`);
+  expect(middle).toEqual(bruteHolderNames(classes, `D${count / 2}`));
+  // Each call answers fresh: the emitter consumes the list when it builds
+  // one test per class, so nothing is cached per class.
+  expect(classHolderNames(classes, `D1`)).not.toBe(classHolderNames(classes, `D1`));
 });

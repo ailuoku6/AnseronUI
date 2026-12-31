@@ -7,13 +7,16 @@ import {
   restoreShapeOverlayState,
   setShapeOverlayDropped,
   shapeOverlayActive,
+  shapeOverlayEnabled,
   shapeOverlayMemoPlainFences,
   shapeOverlayReport,
 } from "./shape-inference/index.js";
 import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
+import { isImportFence } from "./import-fences.js";
+import { startupFailureDiag } from "../diagnostics/diagnostic.js";
 import type { IrModule } from "../ir/ir.js";
 import type { SrcLoc } from "../ir/ir.js";
-import type { NpmStaticStatus } from "../coverage/report.js";
+import type { NpmStaticStatus } from "./npm-static-status.js";
 import { entryExportFacts, type EntryExport } from "./lib-exports.js";
 import { entryContractFacts, type ContractFacts } from "./lib-contract.js";
 import {
@@ -21,6 +24,7 @@ import {
   npmBuiltinAliasOf,
   checkModuleOrder,
   checkPreflight,
+  isCjsJsFile,
   isNodeTypesPath,
   locOf,
   npmStaticDepSf7,
@@ -37,13 +41,34 @@ import {
   npmStaticOffenders,
   npmStaticPackageOfPath,
 } from "./npm-static.js";
-import { clearResolveCaches, resolveBareModule, resolveWorkspaceSourceModule } from "./resolve.js";
+import {
+  clearResolveCaches,
+  isInstalledPackagePath,
+  nearestPackageType,
+  resolveBareModule,
+  resolveWorkspaceSourceModule,
+} from "./resolve.js";
 import { isShimmedImport } from "./package-shims.js";
-import { provenanceEntryFor } from "./provenance-registry.js";
+import { trackedReadFile } from "./input-tracker.js";
+import { dirname, join } from "node:path";
+import {
+  provenanceActive,
+  provenanceEntryFor,
+  provenancePublishedPackages,
+  provenancePublishedSpecifiers,
+  setProvenanceStrict,
+  setPublishedImplementation,
+} from "./provenance-registry.js";
 import { isJsSourceFileName } from "./tsc-codes.js";
-import { isRelativeSpecifier, packageNameOfSpecifier } from "./workspace-registry.js";
-import { lowerToIr, type LowerOptions, type LowerResult } from "./lowering/lowerer.js";
+import {
+  isRelativeSpecifier,
+  npmPackageNameOf,
+  packageNameOfSpecifier,
+} from "./workspace-registry.js";
+import type { LowerOptions, LowerResult } from "./lowering/lowerer.js";
+import { lowerSharded } from "./lowering/sharded-build.js";
 import type { FrontendServices } from "./services.js";
+import type { Ladder, LadderRung } from "./npm-static-ladder.js";
 import {
   isIdentifier,
   isImportDeclaration,
@@ -51,6 +76,9 @@ import {
   isStringLiteral,
   isStringLiteralLike,
   SyntaxKind,
+  carriedSourceText,
+  sourceTextIncludes,
+  sourceTextMatches,
   type SourceFile,
 } from "./ts7/adapter.js";
 import { moduleSourceCandidates } from "./module-source-candidates.js";
@@ -60,9 +88,10 @@ import { NODE_API_MODULE } from "./node-api-import.js";
 import { erasedTypeOnlyImport } from "./type-only-imports.js";
 import { EXPERIMENTAL_MODULE } from "./experimental-import.js";
 import { readProjectConfig } from "../project-config.js";
-import { setFrontendIslands } from "../node-islands/boundary.js";
+import { recordFrontendIslandReads, setFrontendIslands } from "../node-islands/boundary.js";
 import { typePatchDiagnostics } from "./type-patches/layer.js";
 import { packageDirOf } from "../node-islands/origin.js";
+import type { Defines } from "./defines.js";
 import {
   scanFiles,
   type NodeIslandScan,
@@ -88,6 +117,7 @@ function packageDiagWhere(load: LoadResult, loc: SrcLoc): string {
 export interface ProgramLoadOptions {
   npmStatic?: readonly string[];
   externalTypes?: Readonly<Record<string, string>> | undefined;
+  define?: Defines | undefined;
 }
 
 /** A load owns its program resources until LoadResult.dispose(). Host
@@ -103,8 +133,9 @@ export type ProgramLoader = (
 /* ── the frontend, one pipeline shape ───────────────────────────────────
  * Load → preflight → lowering all ride the ONE tsgo program (program.ts +
  * lowering/ over the ts7 adapter) — the native TypeScript compiler is the
- * only frontend. Syntax-only parsing and isolated emit use TS7 as well.
- * Everything after
+ * only frontend since the phase-4 flip retired the 5.9.3 pipeline
+ * (typescript@5.9.3 survives solely behind the source-string parser and
+ * transpilation islands enforced by scripts/test-ts7.mjs). Everything after
  * lowering is IR-world, so analyze() and compile() consume this one
  * Frontend shape. */
 export interface Frontend {
@@ -132,7 +163,9 @@ export interface Frontend {
   /** The Node island detector's input (report-only): the program's
    * modules with their pre-scan markers, package import edges, and how
    * each refused package was refused. Call before dispose. */
-  nodeIslandScan?: ((opts: { userJs: boolean }) => NodeIslandScan) | undefined;
+  nodeIslandScan?:
+    | ((opts: { userJs: boolean; marked?: (file: string) => boolean }) => NodeIslandScan)
+    | undefined;
   /** Diagnostics that do not fail a build: unknown settings in the
    * project's scriptc configuration (SC8004), which builds do not use. */
   warnings?: ScrDiagnostic[];
@@ -155,9 +188,17 @@ export interface FrontendOptions {
    * the detector's scan of the program and its npm packages. Builds do not
    * read either. */
   nodeIslands?: boolean;
+  /** `--define` values: every program load resolves the JavaScript `if`
+   * statements they decide, and lowering sets the variables at startup. */
+  define?: Defines;
   /** The detector's scan alone, for a build that may run packages in Node
    * islands (executable/prepare.ts decides which). */
   islandScan?: boolean;
+  /** `--strict`: Node islands are refused and untyped values fail, so a
+   * provenance source's published dependencies compile from their shipped
+   * JavaScript instead of becoming islands or refusals (see the selection
+   * in loadFrontend). */
+  strict?: boolean;
 }
 
 export type FrontendFactory = (
@@ -182,7 +223,7 @@ function addDynamicImportGraph(load: LoadResult, scanned: Set<SourceFile>): void
   const added = new Set<SourceFile>();
   while (queue.length > 0) {
     const sf = queue.pop()!;
-    const packageJs = sf.fileName.includes("/node_modules/");
+    const packageJs = isInstalledPackagePath(sf.fileName);
     if (packageJs && !added.has(sf)) continue;
     const specs: { spec: string; kind: "import" | "require" }[] = [];
     // Every literal import() in the file, read from the syntax: a comment
@@ -190,7 +231,9 @@ function addDynamicImportGraph(load: LoadResult, scanned: Set<SourceFile>): void
     // the keyword has none. Package JavaScript loads its literal require()
     // calls the same way, nested ones included.
     const calls =
-      packageJs || sf.text.includes("import") ? moduleSourceCandidates(load.program, sf).calls : [];
+      packageJs || sourceTextIncludes(sf, "import")
+        ? moduleSourceCandidates(load.program, sf).calls
+        : [];
     for (const call of calls) {
       const arg = call.arguments.nodes[0];
       if (arg === undefined || !isStringLiteralLike(arg)) continue;
@@ -219,7 +262,7 @@ function addDynamicImportGraph(load: LoadResult, scanned: Set<SourceFile>): void
         resolveImport(load.program, sf, spec, kind) ??
         npmStaticDepSf7(load.program, sf, spec, kind);
       if (dep === null || scanned.has(dep)) continue;
-      if (dep.fileName.includes("/node_modules/") && !isJsSourceFileName(dep.fileName)) continue;
+      if (isInstalledPackagePath(dep.fileName) && !isJsSourceFileName(dep.fileName)) continue;
       // An import() whose graph Node refuses rejects: nothing in it loads.
       if (kind === "import" && load.dynamicImportRejections?.has(dep)) continue;
       scanned.add(dep);
@@ -229,6 +272,133 @@ function addDynamicImportGraph(load: LoadResult, scanned: Set<SourceFile>): void
   }
 }
 
+/** Adds the package modules a compiled package loads LAZILY to `scanned`: a
+ * `require()` call inside a function or a nested declaration lowers at the
+ * call, so its target is not in the startup module order — but that file's
+ * own top-level requires still name packages the program loads on that path,
+ * and library mode compiles the package whole. Package sources hide their
+ * dependency edges exactly there (fastify's logger-factory.js requires
+ * ./logger-pino.js inside createLogger, and only logger-pino.js requires
+ * pino). Every literal require()/import() call in the package's JavaScript
+ * counts, wherever it sits; the walk follows the files it reaches, including
+ * the files the package loader brought into the program for exactly this.
+ * A file the graph already holds keeps the graph's own static edges: the
+ * program pruned the ones a pure package's unused exports back (a
+ * re-exported module the program never reads, whose own `export *` would
+ * otherwise name a package), and rescanning its declarations here would add
+ * them back. Only the files this walk discovers owe their static
+ * declarations to it. */
+function addLazyRequireGraph(load: LoadResult, scanned: Set<SourceFile>): void {
+  const inGraph = new Set(scanned);
+  const queue = [...scanned];
+  while (queue.length > 0) {
+    const sf = queue.pop()!;
+    if (npmStaticPackageOfPath(sf.fileName) === null || !isJsSourceFileName(sf.fileName)) continue;
+    const candidates = moduleSourceCandidates(load.program, sf);
+    // `candidates.specifiers` also names every literal require() call, which
+    // resolves with the IMPORT conditions. A package's require edge must use
+    // its own ("@hapi/hoek" answers lib/index.js, not lib/index.mjs there),
+    // so the static declarations are read separately and the calls below.
+    const specs: { spec: string; kind: "import" | "require" }[] = [];
+    if (!inGraph.has(sf)) {
+      for (const stmt of sf.statements.nodes) {
+        if (
+          (isImportDeclaration(stmt) || isExportDeclaration(stmt)) &&
+          stmt.moduleSpecifier !== undefined &&
+          isStringLiteral(stmt.moduleSpecifier)
+        )
+          specs.push({ spec: stmt.moduleSpecifier.text, kind: "import" });
+      }
+    }
+    for (const call of candidates.calls) {
+      const arg = call.arguments.nodes[0];
+      if (arg === undefined || !isStringLiteralLike(arg)) continue;
+      if (call.expression.kind === SyntaxKind.ImportKeyword)
+        specs.push({ spec: arg.text, kind: "import" });
+      else if (isIdentifier(call.expression) && call.expression.text === "require")
+        specs.push({ spec: arg.text, kind: "require" });
+    }
+    for (const { spec, kind } of specs) {
+      if (canonicalBuiltinModule(spec) !== null) continue;
+      const dep =
+        resolveImport(load.program, sf, spec, kind) ??
+        npmStaticDepSf7(load.program, sf, spec, kind);
+      if (dep === null || scanned.has(dep) || dep.isDeclarationFile) continue;
+      if (isInstalledPackagePath(dep.fileName) && !isJsSourceFileName(dep.fileName)) continue;
+      scanned.add(dep);
+      queue.push(dep);
+    }
+  }
+}
+
+/** Whether a literal `import(spec)` of a package compiles natively: its
+ * installed entry is an ES module or a TypeScript source, whose graph the
+ * build embeds and evaluates at the call. A CommonJS entry keeps its
+ * pre-existing treatment (the refusal a static import of its exports object
+ * gets, which the automatic policy may answer with a Node island): its
+ * import() namespace is Node's CJS facade, which this build has no
+ * compiled story for. Null when nothing installed resolves the specifier. */
+function dynamicImportCompilesNatively(
+  program: LoadResult["program"],
+  fromFile: string,
+  spec: string,
+): boolean | null {
+  const js = resolveBareModule(fromFile, spec, "js-only");
+  if (js === null) return null;
+  const source = program.getSourceFile(js.typesFile);
+  if (source !== undefined) return !isCjsJsFile(source, program);
+  if (/\.(mjs|mts)$/.test(js.typesFile)) return true;
+  if (/\.(cjs|cts)$/.test(js.typesFile)) return false;
+  return nearestPackageType(js.typesFile) === "module";
+}
+
+/** The dependency names the package `pkg`, which owns `file`, declares:
+ * `dependencies` and `peerDependencies`, less anything it also marks
+ * `optionalDependencies` (an optional probe is not a dependency the build
+ * must compile). Null when no enclosing package.json names `pkg`. */
+function declaredDependencyNames(file: string, pkg: string): Set<string> | null {
+  for (let dir = dirname(file); ; dir = dirname(dir)) {
+    const manifest = trackedReadFile(join(dir, "package.json"));
+    if (manifest !== null) {
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(manifest);
+      } catch {
+        return null;
+      }
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const json = parsed as Record<string, unknown>;
+        if (json["name"] === pkg) {
+          const names = new Set<string>();
+          const optional = json["optionalDependencies"];
+          const optionalNames = new Set(
+            optional !== null && typeof optional === "object" && !Array.isArray(optional)
+              ? Object.keys(optional)
+              : [],
+          );
+          for (const field of ["dependencies", "peerDependencies"]) {
+            const deps = json[field];
+            if (deps === null || typeof deps !== "object" || Array.isArray(deps)) continue;
+            for (const name of Object.keys(deps)) if (!optionalNames.has(name)) names.add(name);
+          }
+          return names;
+        }
+      }
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return null;
+  }
+}
+
+/** `declaredDependencyNames` for the package that owns `file`, when the file
+ * belongs to an installed package. Null for a project file or a package
+ * whose package.json cannot be read. */
+function declaredDependencyNamesOfFile(file: string): Set<string> | null {
+  if (!isInstalledPackagePath(file)) return null;
+  const pkg = npmPackageNameOf(file);
+  return pkg === null ? null : declaredDependencyNames(file, pkg);
+}
+
 function detectAutoPackages(
   load: LoadResult,
   statuses: NpmStaticStatus[],
@@ -236,8 +406,17 @@ function detectAutoPackages(
   judged?: Set<string>,
   sites?: Map<string, SrcLoc>,
   transitive: Set<string> = new Set(),
+  witness?: Set<string>,
 ): string[] {
   const chosen: string[] = [];
+  // Whether the package was already decided, recording that the answer
+  // depends on it: `judged` starts with the frontend's island packages, so a
+  // rung's outcome is a function of the island set through exactly the names
+  // this walk asks about (see LadderRung).
+  const judgedAlready = (pkg: string): boolean => {
+    witness?.add(pkg);
+    return judged?.has(pkg) ?? false;
+  };
   // package → the resolved types file AND the file whose import found it:
   // the runtime-JS probe below must resolve from the SAME importing file,
   // or a package visible only to a nested package.json realm (a pnpm
@@ -252,6 +431,9 @@ function detectAutoPackages(
   // dependencies.
   const scanned = new Set([...load.moduleOrder, load.entry]);
   addDynamicImportGraph(load, scanned);
+  // Library mode compiles a package whole: the modules a function-scoped
+  // require loads are part of its source graph, so their edges count.
+  if (mode === "lib") addLazyRequireGraph(load, scanned);
   const transitiveFiles =
     transitive.size === 0
       ? []
@@ -260,7 +442,7 @@ function detectAutoPackages(
           return !scanned.has(sf) && pkg !== null && transitive.has(pkg);
         });
   for (const sf of [...scanned, ...transitiveFiles]) {
-    if (mode === "auto" && sf.fileName.includes("/node_modules/")) continue;
+    if (mode === "auto" && isInstalledPackagePath(sf.fileName)) continue;
     // `--npm-static=pkg...` opts pkg's whole dependency closure in: every
     // package its compiled files import is selected the same explicit way,
     // without the declaration eligibility bar.
@@ -285,19 +467,50 @@ function detectAutoPackages(
           edges.push({ spec: req.spec, loc: locOf(req.node) });
       }
     }
-    // A program file's literal require() calls outside top-level require
-    // statements (inside functions, in expressions) name packages the
-    // program loads at run time too. They count only to refuse a package
-    // that ships no declarations, which then runs in a Node island; any
-    // other package keeps the top-level edge rule.
+    // A program file's literal import("pkg") names a package the module
+    // graph must hold: the specifier is static, so the selection judges the
+    // package exactly as a static import would, and the compiled module is
+    // what the import() site evaluates at the call. Without this edge the
+    // package stays outside the graph and the site refuses with SC2013,
+    // even though nothing about the load is decided at run time.
+    if (
+      owner === null &&
+      !isInstalledPackagePath(sf.fileName) &&
+      sourceTextIncludes(sf, "import")
+    ) {
+      for (const call of moduleSourceCandidates(load.program, sf).calls) {
+        const arg = call.arguments.nodes[0];
+        if (
+          call.expression.kind !== SyntaxKind.ImportKeyword ||
+          arg === undefined ||
+          !isStringLiteralLike(arg)
+        )
+          continue;
+        // A CommonJS package keeps its old treatment: selecting it here
+        // would replace the island the automatic policy gives it with the
+        // dynamic-import refusal for its exports object.
+        if (dynamicImportCompilesNatively(load.program, sf.fileName, arg.text) !== true) continue;
+        edges.push({ spec: arg.text, loc: locOf(call) });
+      }
+    }
+    // A literal require() call outside a top-level require statement (inside
+    // a function, in an expression) names a package the program loads at run
+    // time too. In a program file it counts only to refuse a package that
+    // ships no declarations, which then runs in a Node island. In a COMPILED
+    // package's file it is a dependency of that package when the package.json
+    // declares the specifier: the module graph never holds that edge (the
+    // call runs later), so the dependency joins the selection here. React's
+    // react-reconciler calls require("scheduler") inside its exported
+    // factory, and an app's render calls that factory.
+    const installedFile = isInstalledPackagePath(sf.fileName);
+    const declaredForFile = installedFile ? declaredDependencyNamesOfFile(sf.fileName) : null;
     if (
       mode === "lib" &&
       !viaTransitive &&
-      owner === null &&
-      !sf.fileName.includes("/node_modules/") &&
+      (!installedFile || declaredForFile !== null) &&
       // Any spelling of a call (`require (`, a comment before the paren):
       // the syntax scan below decides.
-      /\brequire\b/.test(sf.text)
+      sourceTextMatches(sf, /\brequire\b/)
     ) {
       const topLevel = new Set(edges.map((e) => `${e.spec}@${e.loc.start}`));
       for (const call of moduleSourceCandidates(load.program, sf).calls) {
@@ -309,6 +522,13 @@ function detectAutoPackages(
           call.expression.text !== "require"
         )
           continue;
+        // A compiled package's nested require counts only for a dependency
+        // its own package.json declares; anything else may be an optional
+        // probe the app never reaches.
+        if (declaredForFile !== null) {
+          const name = packageNameOfSpecifier(arg.text);
+          if (name === null || !declaredForFile.has(name)) continue;
+        }
         const loc = locOf(call);
         if (topLevel.has(`${arg.text}@${loc.start}`)) continue;
         edges.push({ spec: arg.text, loc, nested: true });
@@ -330,6 +550,9 @@ function detectAutoPackages(
     }
     for (const { spec, loc, nested } of edges) {
       if (load.externalTypes?.has(spec)) continue;
+      // A required JSON document is data the package reads, not a package
+      // dependency of its own: it never needs declarations or an opt-in.
+      if (spec.endsWith(".json")) continue;
       // scriptc's own packages are not npm dependencies: contract types are
       // declarations only, and @scriptc/threads and @scriptc/experimental
       // exports lower at their use sites (threads-import.ts,
@@ -359,7 +582,7 @@ function detectAutoPackages(
       if (npmBuiltinAliasOf(spec) !== null) continue;
       // Explicit attempts name the runtime package. Types-first resolution
       // may instead identify its @types twin, which has no runtime to admit.
-      if (judged?.has(packageNameOfSpecifier(spec))) continue;
+      if (judgedAlready(packageNameOfSpecifier(spec))) continue;
       const npm = resolveNpmImport(sf.fileName, spec);
       if (npm !== null && isNodeTypesPath(npm.typesFile)) continue;
       // The runtime package Node loads. Types-first resolution answers an
@@ -378,7 +601,7 @@ function detectAutoPackages(
       )
         continue;
       if (npm === null || runtimePkg !== null) {
-        if (mode !== "lib" || runtimePkg === null || judged!.has(runtimePkg)) continue;
+        if (mode !== "lib" || runtimePkg === null || judgedAlready(runtimePkg)) continue;
         judged!.add(runtimePkg);
         sites!.set(runtimePkg, loc);
         if (viaTransitive) {
@@ -394,7 +617,7 @@ function detectAutoPackages(
         // JavaScript importer has no declarations to check.
         const refusal =
           npm === null
-            ? owner === null && !sf.fileName.includes("/node_modules/")
+            ? owner === null && !isInstalledPackagePath(sf.fileName)
               ? "it ships no own .d.ts declaration surface"
               : null
             : definitelyTypedMismatch(runtimePkg, npm.typesFile);
@@ -410,7 +633,7 @@ function detectAutoPackages(
         });
         continue;
       }
-      if (judged?.has(npm.packageName)) continue;
+      if (judgedAlready(npm.packageName)) continue;
       // An @types twin with no runtime package installed has nothing to
       // compile (Node cannot load it either).
       if (viaTransitive && !npm.packageName.startsWith("@types/")) {
@@ -427,6 +650,8 @@ function detectAutoPackages(
     }
   }
   for (const [pkg, { typesFile, fromFile, spec, owner }] of seen) {
+    // npmStaticIneligibleReason reads the package's island membership.
+    witness?.add(pkg);
     judged?.add(pkg);
     // A package without a root entry (no "main", "exports" or index file)
     // can still serve the subpath the program imports.
@@ -436,7 +661,7 @@ function detectAutoPackages(
       pkg,
       typesFile,
       jsEntry !== null && isJsSourceFileName(jsEntry.typesFile) ? jsEntry.typesFile : null,
-      mode === "lib" && isJsSourceFileName(typesFile) && fromFile.includes("/node_modules/"),
+      mode === "lib" && isJsSourceFileName(typesFile) && isInstalledPackagePath(fromFile),
     );
     if (reason === null) chosen.push(pkg);
     else
@@ -515,8 +740,8 @@ export function runFrontend(
   // only live loads, releasing each immediately on normal fallback; this
   // also closes both the current program and a failed temporary probe.
   const active: ReturnType<ProgramLoader>[] = [];
-  const trackedLoader: ProgramLoader = (path, options) => {
-    const load = loadProgram(path, options);
+  const trackedLoader: ProgramLoader = (path, loadOptions) => {
+    const load = loadProgram(path, { ...loadOptions, define: options.define });
     active.push(load);
     return {
       ...load,
@@ -570,6 +795,57 @@ export function runFrontend(
   }
 }
 
+/** Everything a rung's answer is a function of besides the island set: the
+ * entry, the npm-static list the rung loads with, the external-type map that
+ * decides what that load compiles, and the packages a `pkg...` selection
+ * opted in transitively. The last is not in the list: `runFrontend` strips
+ * the `...` before the load, so `pkg` and `pkg...` load the same list and
+ * answer differently — the transitive walk skips the declaration bar. */
+function ladderKey(
+  entryPath: string,
+  requested: readonly string[],
+  externalTypes: Readonly<Record<string, string>> | undefined,
+  transitive: ReadonlySet<string>,
+): string {
+  const types =
+    externalTypes === undefined
+      ? ""
+      : Object.keys(externalTypes)
+          .sort()
+          .map((spec) => `${spec}=${externalTypes[spec]}`)
+          .join("\n");
+  return `${entryPath}\n${requested.join("\n")}\n${[...transitive].sort().join("\n")}\n\n${types}`;
+}
+
+/** The recorded answer for this rung under an island set that answers the
+ * same about every package the recorded walk asked about.
+ *
+ * The island set is the one input the key does not spell out: it reaches a
+ * rung only by naming packages — a judged package is skipped, an island's
+ * undeclared subpath files serve their any-surface stub, and its imports
+ * pass the preflight fences — so the rung records every package whose
+ * membership it read together with the answers it ran under. Two island sets
+ * that agree on each of those packages leave every read unchanged, and a walk
+ * whose reads are unchanged cannot diverge. */
+function ladderRead(
+  ladder: Ladder,
+  key: string,
+  islands: ReadonlySet<string>,
+): LadderRung | undefined {
+  const entries = ladder.get(key);
+  if (entries === undefined) return undefined;
+  for (const entry of entries) {
+    let same = true;
+    for (const pkg of entry.witness)
+      if (islands.has(pkg) !== entry.islands.has(pkg)) {
+        same = false;
+        break;
+      }
+    if (same) return entry;
+  }
+  return undefined;
+}
+
 /** A file path as the frontend and the island decision spell it. */
 function normalizeFile(file: string): string {
   return file.replaceAll("\\", "/");
@@ -588,6 +864,10 @@ function loadFrontend(
   transitive: Set<string> = new Set(),
   options: FrontendOptions = {},
 ): Frontend {
+  // The strict provenance lane compiles a mapped source's published
+  // dependencies from their shipped JavaScript; every other build keeps the
+  // island path (provenance-registry.ts).
+  setProvenanceStrict(options.strict === true);
   // Resolver package/workspace metadata is intentionally shared across the
   // several load attempts of ONE auto-detection fixpoint, but never across
   // separate compiles in a long-lived process.  A cache miss must observe
@@ -630,11 +910,16 @@ function loadFrontend(
   let requested: string[] = [];
   let reusableScout: ReturnType<typeof loadProgram> | null = null;
   let reusablePreflight: ScrDiagnostic[] | null = null;
+  let scoutServices: FrontendServices | undefined;
   if (npmStatic === "auto" || npmStatic === "lib") {
     const scout = loadProgram(entryPath, { externalTypes });
+    scoutServices = scout.services;
     let retained = false;
     try {
-      const scoutPreflight = checkPreflight(scout);
+      // The scout is a rung like the ones below: its one consumer is the
+      // package walk, which reads the module order and never a diagnostic.
+      // Its diagnostics are read only when it is retained.
+      checkModuleOrder(scout);
       requested =
         npmStatic === "lib"
           ? [
@@ -645,10 +930,11 @@ function loadFrontend(
       // With no package to opt in, the scout already IS the final frontend:
       // same roots, resolution posture, preflight, and module order. Retain it
       // instead of spawning a second tsgo server and checking the whole graph
-      // again — the common library-mode path has no bare npm imports.
+      // again — the common library-mode path has no bare npm imports. Its
+      // full preflight completes the walk above instead of repeating it.
       if (requested.length === 0) {
+        reusablePreflight = checkPreflight(scout);
         reusableScout = scout;
-        reusablePreflight = scoutPreflight;
         retained = true;
       }
     } finally {
@@ -656,6 +942,101 @@ function loadFrontend(
     }
   } else if (npmStatic !== undefined) {
     requested = [...new Set(npmStatic)];
+  }
+  // --strict --provenance-sources, resolution order: a mapped source
+  // compiles its dependencies from their attested TypeScript source when a
+  // mapping exists; the packages that stayed on published JavaScript
+  // (provenance-registry.ts `published`) compile from their shipped
+  // JavaScript, typed by the declarations the app's dependency mapping
+  // resolves the imports to. Strict refuses every Node island (SC8001), and
+  // a note would leave the program without the implementation it calls, so
+  // the package joins the program here. Outside --strict the default build
+  // keeps its island path, and this selection never runs.
+  if (options.strict === true && provenanceActive()) {
+    // The automatic selection already refused some of these packages for not
+    // shipping their own declarations. That refusal is a rule of the auto
+    // policy, not of this lane: the declarations here type the importer and
+    // the shipped JavaScript is the compile target, so a package the scout
+    // judged that way is considered again (and its stale refusal dropped if
+    // this lane selects it). A package in a Node island or an explicit
+    // selection stays judged.
+    const refusedByScout = new Set(
+      statuses.filter((entry) => entry.status === "refused").map((entry) => entry.package),
+    );
+    for (const { name, value } of provenancePublishedPackages()) {
+      if (requested.includes(name)) continue;
+      if (judged.has(name) && !refusedByScout.has(name)) continue;
+      // A workspace source package is program code already, and a package
+      // scriptc implements itself is its shim's business: neither is a
+      // published implementation to compile.
+      if (resolveWorkspaceSourceModule(entryPath, name) !== null) continue;
+      if (isShimmedImport(entryPath, name)) continue;
+      // Probe the specifiers the mapped sources actually import, never the
+      // package root first: a declaration-less package may export only
+      // subpaths (`"exports": { "./sub": … }` with no "."), which Node
+      // resolves fine, and a package's root entry need not exist for the
+      // subpath the program imports. Each specifier answers with its own
+      // shipped-JavaScript entry; one that resolves nowhere stays
+      // unresolved instead of falling back to the package root.
+      const resolved = provenancePublishedSpecifiers(name).flatMap((spec) => {
+        const answer =
+          resolveBareModule(entryPath, spec, "js-only") ??
+          resolveBareModule(entryPath, spec, "js-only", "require");
+        return answer === null ? [] : [{ spec, file: answer.typesFile }];
+      });
+      // A type-only import loads nothing in Node: the package joins the
+      // program only when the app has an implementation of it (a value can
+      // be typed by its declarations), and its absence is not an error.
+      if (resolved.length === 0 && !value) continue;
+      const reason =
+        resolved.length === 0
+          ? "no runtime JS entry resolves in the app's realm"
+          : // Its declarations type the importer (the app's dependency
+            // mapping); the JavaScript is the compile target, so a package
+            // without its own .d.ts is still selected and each value that
+            // stays untyped reports where it is used. One ineligible entry
+            // speaks for the package, as the root entry used to.
+            (resolved
+              .map(({ file }) => npmStaticIneligibleReason(name, file, file, true))
+              .find((entry) => entry !== null) ?? null);
+      if (reason === null) {
+        requested.push(name);
+        for (const { spec, file } of resolved) setPublishedImplementation(spec, file);
+        // The scout's refusal is superseded: the package is program code now.
+        for (let i = statuses.length - 1; i >= 0; i--) {
+          if (statuses[i]!.package === name && statuses[i]!.status === "refused")
+            statuses.splice(i, 1);
+        }
+      } else if (value) {
+        // One refusal per package: when the scout already recorded one, this
+        // lane's reason replaces it (its declaration rule does not apply
+        // here, so the earlier detail would name the wrong remedy).
+        const stale = statuses.find(
+          (entry) => entry.package === name && entry.status === "refused",
+        );
+        if (stale === undefined)
+          statuses.push({
+            package: name,
+            status: "refused",
+            detail: reason,
+            hint: npmStaticOptInHint(name, null),
+          });
+        else {
+          stale.detail = reason;
+          stale.hint = npmStaticOptInHint(name, null);
+        }
+      }
+    }
+  }
+  // The automatic selection selected nothing, so its scout was kept to skip
+  // a second program load. The strict lane above can still add packages to
+  // that empty request: the kept program holds none of their implementations,
+  // and lowering it would report them static and refuse their uses. Load the
+  // program with the selection instead.
+  if (requested.length > 0 && reusableScout !== null) {
+    reusableScout.dispose();
+    reusableScout = null;
+    reusablePreflight = null;
   }
 
   // One exact --external-types mapping makes the containing package an
@@ -688,14 +1069,29 @@ function loadFrontend(
   // remove that package from the active source graph. Reloading restores
   // its declarations for analysis; the recorded refusal stops executable
   // and library builds with a package-specific diagnostic.
-  let load = reusableScout ?? loadProgram(entryPath, { npmStatic: requested, externalTypes });
-  let preflight = reusablePreflight ?? checkPreflight(load);
+  //
+  // `held` is the fixpoint's working program: the ladder below answers a rung
+  // with no load at all, so it may be absent until the converged rung needs
+  // one. `load` is the program the rest of the pipeline reads.
+  const islandsForLadder = options.islandPackages ?? new Set<string>();
+  // Only the library fixpoint walks rungs, and an overlay build keeps its
+  // first program's diagnostics for the fallback below: no memo there.
+  const ladder =
+    npmStatic === "lib" && !shapeOverlayEnabled() && scoutServices !== undefined
+      ? scoutServices.npmStaticLadder
+      : null;
+  let held: ReturnType<typeof loadProgram> | null = reusableScout;
+  let preflight: ScrDiagnostic[] = reusablePreflight ?? [];
+  if (held === null && ladder === null) {
+    held = loadProgram(entryPath, { npmStatic: requested, externalTypes });
+    preflight = checkPreflight(held);
+  }
   // Shape inference never makes the preflight fail: when the overlay's
   // program reports diagnostics the program without it does not (its type
   // references can load package files the program would not), the build
   // continues without the overlay.
-  if (preflight.length > 0 && load.shapeOverlayState !== undefined) {
-    restoreShapeOverlayState(load.shapeOverlayState);
+  if (held !== null && preflight.length > 0 && held.shapeOverlayState !== undefined) {
+    restoreShapeOverlayState(held.shapeOverlayState);
     if (shapeOverlayActive()) {
       const key = (d: ScrDiagnostic): string => `${d.code}|${d.loc.file}|${d.loc.start}`;
       setShapeOverlayDropped(true);
@@ -703,8 +1099,8 @@ function loadFrontend(
       const plainPreflight = checkPreflight(plain);
       const known = new Set(plainPreflight.map(key));
       if (preflight.some((d) => !known.has(key(d)))) {
-        load.dispose();
-        load = plain;
+        held.dispose();
+        held = plain;
         preflight = plainPreflight;
         if (process.env["SCRIPTC_DEBUG_SHAPE_FALLBACK"] !== undefined)
           process.stderr.write(
@@ -723,24 +1119,78 @@ function loadFrontend(
   // reloads; ineligible ones record a refusal. Bounded by the dependency
   // count (every iteration settles
   // at least one new package for good).
+  //
+  // A rung's only consumer is the next `detectAutoPackages`, which reads the
+  // module order and the dynamic-import rejections. Its diagnostics are read
+  // only if it turns out to be the fixpoint's LAST rung, so they wait for the
+  // single full preflight below (which completes this walk rather than
+  // repeating it). A rung this build already walked answers from the ladder,
+  // and the load that would only reproduce its program is skipped.
+  let walked = false;
   if (npmStatic === "lib") {
-    let reloaded = false;
     for (;;) {
-      const grown = detectAutoPackages(load, statuses, "lib", judged, npmSites, transitive);
+      const key = ladder === null ? "" : ladderKey(entryPath, requested, externalTypes, transitive);
+      const known = ladder === null ? undefined : ladderRead(ladder, key, islandsForLadder);
+      let grown: readonly string[];
+      if (known !== undefined) {
+        grown = known.grown;
+        for (const status of known.statuses) statuses.push(status);
+        for (const [pkg, loc] of known.sites) npmSites.set(pkg, loc);
+        for (const pkg of known.judged) judged.add(pkg);
+        for (const pkg of known.transitive) transitive.add(pkg);
+      } else {
+        const witness = new Set<string>();
+        const statusMark = statuses.length;
+        const siteMark = new Set(npmSites.keys());
+        const judgedMark = new Set(judged);
+        const transitiveMark = new Set(transitive);
+        // Everything this rung reads the island set through: the boundary's
+        // own answers while the load and its structure walk run, and the
+        // judged lookups in the walk below.
+        recordFrontendIslandReads(witness);
+        try {
+          if (held === null) {
+            held = loadProgram(entryPath, { npmStatic: requested, externalTypes });
+            checkModuleOrder(held);
+            walked = true;
+          }
+          grown = detectAutoPackages(held, statuses, "lib", judged, npmSites, transitive, witness);
+        } finally {
+          recordFrontendIslandReads(null);
+        }
+        if (grown.length > 0 && ladder !== null) {
+          const sites: (readonly [string, SrcLoc])[] = [];
+          for (const [pkg, loc] of npmSites) if (!siteMark.has(pkg)) sites.push([pkg, loc]);
+          const entries = ladder.get(key) ?? [];
+          entries.push({
+            grown,
+            statuses: statuses.slice(statusMark),
+            sites,
+            judged: [...judged].filter((pkg) => !judgedMark.has(pkg)),
+            transitive: [...transitive].filter((pkg) => !transitiveMark.has(pkg)),
+            islands: new Set(islandsForLadder),
+            witness: [...witness],
+          });
+          ladder.set(key, entries);
+        }
+      }
       if (grown.length === 0) break;
       requested = [...requested, ...grown];
-      load.dispose();
-      load = loadProgram(entryPath, { npmStatic: requested, externalTypes });
-      // A rung's only consumer is the next `detectAutoPackages`, which reads
-      // the module order and the dynamic-import rejections. Its diagnostics
-      // are read only if it turns out to be the fixpoint's LAST rung, so they
-      // wait for the single full preflight below (which completes this walk
-      // rather than repeating it).
-      checkModuleOrder(load);
-      reloaded = true;
+      if (held !== null) {
+        held.dispose();
+        held = null;
+      }
     }
-    if (reloaded) preflight = checkPreflight(load);
   }
+  if (held === null) {
+    // The converged rung's answer came from the ladder; the frontend still
+    // owns the one program it lowers.
+    held = loadProgram(entryPath, { npmStatic: requested, externalTypes });
+    checkModuleOrder(held);
+    walked = true;
+  }
+  let load = held;
+  if (walked) preflight = checkPreflight(load);
   const effective = new Set(requested);
   // Packages refused only because the program does not typecheck against
   // their inferred surface (no offender, no package-anchored diagnostic).
@@ -803,12 +1253,13 @@ function loadFrontend(
   // declaration-only members, or a .d.ts type-GUARD an inferred JS
   // function cannot reproduce). Those SC0001s anchor in USER files no
   // offender or
-  // message attribution reaches, so each package is probed by LEAVE-ONE-OUT
-  // (n is the opt-in count — a handful of extra analysis loads): the set
-  // minus that package is exactly the load that would follow dropping it. A
-  // package whose removal clears or changes the errors is a culprit and
-  // falls back with a note. A package whose absence leaves the errors
-  // untouched is not; and when NO package attributes, the flag's own typing
+  // message attribution reaches, so packages are probed by LEAVE-ONE-OUT
+  // (halved, so a handful of extra analysis loads): the set minus a group is
+  // the load that would follow dropping it, and a group whose absence
+  // changes the errors splits until one package remains. A package whose
+  // removal clears or changes the errors is a culprit and falls back with a
+  // note. A package whose absence leaves the errors untouched is not; and
+  // when NO package attributes, the flag's own typing
   // produced the diagnostic, so the set keeps every package and the error is
   // reported as the one diagnostic it is. Explicit opt-ins degrade the same
   // way — the ratified stance for bundle-shaped dists is graceful
@@ -841,13 +1292,22 @@ function loadFrontend(
     // error is reported as the one diagnostic it is (the splice at the end
     // of this function has the same stance for a program that only fails
     // after the drop).
-    const diagKey = (d: ScrDiagnostic): string => `${d.code}|${d.loc.file}|${d.loc.start}`;
+    //
+    // Identity is the diagnostic's whole text, not its span: two SC0001s at
+    // one location are different errors when they say different things
+    // (another package's inferred export surface produces a different
+    // complaint at the same call site). Comparing spans alone made a drop
+    // that replaces an error look like a drop that changes nothing, which
+    // is exactly the evidence the halving below relies on.
+    const diagKey = (d: ScrDiagnostic): string =>
+      `${d.code}|${d.loc.file}|${d.loc.start}|${d.message}`;
     let baselineKeys: Set<string> | null = null;
     // Each load installs its own package set as npm-static's live state
     // (program.ts), and lowering and the program-source classification read
     // that state after this function returns. A load opened here with a
     // probe's set therefore has to be followed by one reload of the set the
-    // retained program keeps, unless a culprit reload already reset it.
+    // retained program keeps, unless a culprit reload already reset it or the
+    // preflight has already stopped the build (the reload below).
     let probeStateStale = false;
     const programOwnsDiagnostic = (): boolean => {
       if (baselineKeys === null) {
@@ -883,14 +1343,42 @@ function loadFrontend(
           .join("\n");
       const loadKeys = sc0001Keys(preflight);
       const culprits: string[] = [];
-      for (const p of [...effective]) {
-        const rest = [...effective].filter((q) => q !== p);
+      // No probe is skipped for want of a budget: a cut-off is what let the
+      // second of two packages go unprobed (the group probe above it spent
+      // the budget the leaf needed), turning a recoverable fallback into a
+      // reported error. The search visits the interior group of each split
+      // it follows, at most n-1 of them, plus the n leaves: 2n-1 loads in
+      // the worst case, and one load for the shape the attribution exists
+      // for (an error no subset removes, where the whole-set probe prunes
+      // every package at once).
+      const changes = (group: readonly string[]): boolean => {
+        const rest = [...effective].filter((q) => !group.includes(q));
         const probe = loadProgram(entryPath, { npmStatic: rest, externalTypes });
         probeStateStale = true;
         const probeDiags = checkPreflight(probe);
         probe.dispose();
-        if (sc0001Keys(probeDiags) !== loadKeys) culprits.push(p);
-      }
+        return sc0001Keys(probeDiags) !== loadKeys;
+      };
+      // Attribute by halving: dropping a WHOLE group is one load, and a group
+      // whose absence leaves every diagnostic identical — same code, span and
+      // text — is pruned without probing its members one by one. A group
+      // whose absence does change them splits in two until a single package
+      // is left, and a leaf is always probed: that comparison is the
+      // leave-one-out one the linear scan made, so a package whose own drop
+      // changes the errors is named however its neighbours behaved. pi's
+      // shape (21 packages, every single drop unchanged) costs one load for
+      // the whole set.
+      const attribute = (group: readonly string[]): void => {
+        if (group.length === 0 || !changes(group)) return;
+        if (group.length === 1) {
+          culprits.push(group[0]!);
+          return;
+        }
+        const mid = Math.ceil(group.length / 2);
+        attribute(group.slice(0, mid));
+        attribute(group.slice(mid));
+      };
+      attribute([...effective]);
       if (culprits.length > 0) {
         for (const p of culprits) dropWithNote(p);
         if (scanIslands) scanDroppedPackages(load, lastResortDropped.splice(0), droppedScan);
@@ -900,7 +1388,18 @@ function loadFrontend(
         probeStateStale = false;
       }
     }
-    if (probeStateStale) {
+    // The reload restores the retained program's package set as npm-static's
+    // live state, which lowering and the program-source classification read
+    // after this function returns. A preflight holding a diagnostic outside
+    // the import fences stops both before they read it: the analysis stops
+    // before lowering and a build fails on the diagnostic. Then the program
+    // that reported the blockers stands and the reload is skipped, because it
+    // would rebuild the whole graph for a state nothing reads. The analysis
+    // reads the preflight without the island modules' own blockers (it stops
+    // on `withoutIslandModules`), so only those count here: a blocker inside
+    // an island module leaves the lowering running, and the state it reads
+    // has to be the one the program was compiled with.
+    if (probeStateStale && !withoutIslandModules(preflight).some((d) => !isImportFence(d.code))) {
       load.dispose();
       load = loadProgram(entryPath, { npmStatic: [...effective], externalTypes });
       preflight = checkPreflight(load);
@@ -932,13 +1431,25 @@ function loadFrontend(
   // Type patches that did not apply as written (SC8030–SC8033) warn; the
   // build goes on with the packages' own declarations there.
   const patchDiagnostics = typePatchDiagnostics()?.diagnostics ?? [];
-  const buildWarnings = [...(report ? [] : configDiagnostics), ...patchDiagnostics];
+  // A program Node refuses before any module runs compiles to that refusal
+  // (LoadResult.startupCrash); the build says so (SC6201).
+  const crash = load.startupCrash ?? null;
+  const startupWarnings =
+    crash === null
+      ? []
+      : [startupFailureDiag(crash.className, crash.message, crash.loc, crash.hint)];
+  const buildWarnings = [
+    ...(report ? [] : configDiagnostics),
+    ...patchDiagnostics,
+    ...startupWarnings,
+    ...(load.importWarnings ?? []),
+  ];
   return {
     preflight: withoutIslandModules(
       report && configDiagnostics.length > 0 ? [...configDiagnostics, ...preflight] : preflight,
     ),
     ...(buildWarnings.length > 0 ? { warnings: buildWarnings } : {}),
-    entryText: () => finalLoad.entry.text,
+    entryText: () => finalLoad.elidedSources?.get(finalLoad.entry.fileName) ?? finalLoad.entry.text,
     entryExports: (names) => entryExportFacts(finalLoad.program, finalLoad.entry, names),
     // The contract scans the PROGRAM's source files, not the runtime
     // module order: a type-only module (nothing but exported types) has no
@@ -970,7 +1481,12 @@ function loadFrontend(
           finalLoad.entry,
           ...finalLoad.moduleOrder,
           ...finalLoad.program.getImplementationSourceFiles().filter((sf) => !sf.isDeclarationFile),
-        ].map((sf) => [sf.fileName, sf.text]),
+          // A file compiled with imports elided is recorded as it was
+          // before the elision: the same offsets, and the text on disk.
+        ].map((sf) => [
+          sf.fileName,
+          finalLoad.elidedSources?.get(sf.fileName) ?? carriedSourceText(sf),
+        ]),
       );
       // SC8004 and type patch diagnostics point into the project's
       // package.json.
@@ -997,20 +1513,33 @@ function loadFrontend(
         }
         return kept;
       };
+      const lowerOptionsFor = (l: typeof finalLoad): LowerOptions => ({
+        ...opts,
+        define: options.define,
+        frontendServices: l.services,
+        startupCrash: l.startupCrash ?? null,
+        admittedOpinions: l.admittedOpinions,
+        inlineRequireCycleCalls: l.inlineRequireCycleCalls,
+        moduleEdges: l.moduleEdges,
+        unitOriginalTexts: l.elidedSources,
+        dynamicImportRejections: l.dynamicImportRejections,
+        projectCheckJs: l.typeWorld?.projectCheckJs ?? false,
+        dependencyJs: l.dependencyJs,
+        parameterPropertiesFirst: l.parameterPropertiesFirst,
+        legacyDecoratorFiles: l.typeWorld?.legacyDecoratorFiles,
+        decoratorMetadataFiles: l.typeWorld?.decoratorMetadataFiles,
+        externalTypes: l.externalTypes,
+        externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
+      });
       const lowerLoad = (l: typeof finalLoad): LowerResult => {
-        if (l.shapeOverlayState !== undefined) restoreShapeOverlayState(l.shapeOverlayState);
-        return lowerToIr(l.program, l.entry, lowerOrder(l), {
-          ...opts,
-          frontendServices: l.services,
-          startupCrash: l.startupCrash ?? null,
-          admittedOpinions: l.admittedOpinions,
-          inlineRequireCycleCalls: l.inlineRequireCycleCalls,
-          moduleEdges: l.moduleEdges,
-          dynamicImportRejections: l.dynamicImportRejections,
-          projectCheckJs: l.typeWorld?.projectCheckJs ?? false,
-          externalTypes: l.externalTypes,
-          externalTypeSpecifiersByFile: l.externalTypeSpecifiersByFile,
-        });
+        const overlay = l.shapeOverlayState;
+        if (overlay !== undefined) restoreShapeOverlayState(overlay);
+        // A sharded build runs several lowerings of the same program
+        // (sharded-build.ts); each starts from the overlay state the load
+        // handed this build.
+        const beforeBuild =
+          overlay === undefined ? undefined : () => restoreShapeOverlayState(overlay);
+        return lowerSharded(l.program, l.entry, lowerOrder(l), lowerOptionsFor(l), beforeBuild);
       };
       const lowerOnce = (): LowerResult => lowerLoad(finalLoad);
       let lowered = lowerOnce();
@@ -1187,7 +1716,7 @@ function loadFrontend(
     npmImportSites: npmSites,
     nodeIslandScan: !scanIslands
       ? undefined
-      : ({ userJs }) => {
+      : ({ userJs, marked }) => {
           const files = new Set<SourceFile>([finalLoad.entry, ...finalLoad.moduleOrder]);
           addDynamicImportGraph(finalLoad, files);
           // Package edges matter only when the program has npm packages: one
@@ -1195,11 +1724,12 @@ function loadFrontend(
           const npm =
             statuses.length > 0 ||
             droppedScan.modules.length > 0 ||
-            [...files].some((sf) => sf.fileName.includes("/node_modules/"));
+            [...files].some((sf) => isInstalledPackagePath(sf.fileName));
           const scanned = scanFiles(finalLoad.program, [...files], {
             userJs,
             dropped: false,
             edges: npm,
+            ...(marked === undefined ? {} : { marked }),
           });
           return {
             modules: [...droppedScan.modules, ...scanned.modules],

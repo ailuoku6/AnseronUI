@@ -7,20 +7,32 @@
  * construction and `instanceof` view the array as the class object
  * (arrayClassView). */
 import * as ts from "../../ts7/adapter.js";
+import { withoutParenthesesTypeWrappers } from "../../outer-expressions.js";
 import { type Lowerer } from "../lowerer.js";
 import { isJsSourceFile, locOf } from "../../program.js";
-import { stripTypeWrappers } from "../typed-arguments.js";
 import { keyedHelperName } from "../stable-names.js";
 import { dynUndefinedExpr, nodeThrowExpr } from "../../../ir/build.js";
+import { completeArgs, completeFuncValueArgs } from "../call-arguments.js";
 import { lowerArrayFromCall, lowerArrayOfCall } from "../containers/array-construction.js";
 import { boundedArrayHofHelper } from "../containers/array-callbacks.js";
-import { storedClassValueType, type ClassInfo } from "../lower-classes.js";
+import {
+  findGenericMethodOn,
+  lowerClassGenericMethodCall,
+  storedClassValueType,
+  type ClassInfo,
+} from "../lower-classes.js";
+import { isClassCallback } from "../class-callbacks.js";
+import { isSafeToRepeat } from "../expressions/evaluation-safety.js";
+import { mapExprChildren, mapStmtChildren } from "../../../ir/traverse.js";
+import { ARRAY_METHODS } from "../surfaces.js";
+import { v8CalleeText } from "../expressions/narrowing.js";
 import {
   BOOL,
   DYN,
   F64,
   STRING,
   UNDEFINED_T,
+  VOID,
   arrayOf,
   typeEquals,
   type IrExpr,
@@ -88,6 +100,30 @@ export function arrayRootOf(info: ClassInfo | null | undefined): ClassInfo | nul
   return null;
 }
 
+/** Whether a class declared `extends Array` over the elements of `array`
+ * declares the field, method or accessor `name`: an array of that type can be one
+ * of its instances. (Whether the class is constructed is known only once
+ * lowering has reached every `new`; the dispatch tests constructed classes
+ * only.) */
+export function arrayClassDeclaresMember(
+  lowerer: Lowerer,
+  array: Extract<IrType, { kind: "array" }>,
+  name: string,
+): boolean {
+  for (const info of lowerer.classes.values()) {
+    const elem = info.extendsArray?.elem;
+    if (elem === undefined || !typeEquals(elem, array.elem)) continue;
+    if (
+      info.fields.has(name) ||
+      lowerer.findMethodOn(info, name) ||
+      lowerer.findMethodOn(info, `get:${name}`) ||
+      lowerer.findMethodOn(info, `set:${name}`)
+    )
+      return true;
+  }
+  return false;
+}
+
 /** The array a class instance is (a reinterpret: the same object). */
 export function arrayOfClassInstance(info: ClassInfo, value: IrExpr, loc: SrcLoc): IrExpr {
   const root = arrayRootOf(info)!;
@@ -103,22 +139,208 @@ export function arrayClassView(info: ClassInfo, value: IrExpr, loc: SrcLoc): IrE
 /** The receiver of a member that `info` declares, read on `value` (the
  * lowered `node`): an array value is viewed as the class object. An array
  * whose elements are not the class's (a species result of another element
- * type, narrowed back to the class by `instanceof`) is refused. */
+ * type, narrowed back to the class by `instanceof`) is refused. An element
+ * read of an array of instances (`live[i].refresh()`) holds the array with
+ * the element hole's unit arm: an absent element throws Node's TypeError
+ * for reading (or setting) `member`, and a present one is the instance. */
 export function arrayClassReceiver(
   lowerer: Lowerer,
   info: ClassInfo,
   value: IrExpr,
-  node: ts.Node,
+  node: ts.Expression,
+  member: string,
+  action: "read" | "set" = "read",
+  deferred?: DeferredArrayClassCheck[],
 ): IrExpr {
-  if (value.type.kind !== "array") return value;
   const root = arrayRootOf(info);
+  if (value.type.kind === "union" && root?.extendsArray !== undefined) {
+    const present = lowerer.runtimeOptionalPropertyReceiver(
+      node,
+      value,
+      arrayOf(root.extendsArray.elem),
+      member,
+      action,
+    );
+    if (present !== null) value = present;
+  }
+  if (value.type.kind !== "array") return value;
   if (root?.extendsArray === undefined || !typeEquals(value.type.elem, root.extendsArray.elem))
     lowerer.unsupported(
       "SC1090",
       node,
       "members of an Array subclass on an array whose elements are another type (a species result narrowed back to the class)",
     );
-  return arrayClassView(info, value, locOf(node));
+  return checkedArrayClassView(lowerer, info, value, node, member, action, deferred);
+}
+
+/** The class test of a method call's receiver that waits for its
+ * arguments (applyDeferredArrayClassCheck): `local` holds the receiver
+ * array, which `value` computes. */
+export interface DeferredArrayClassCheck {
+  local: string;
+  value: IrExpr;
+  info: ClassInfo;
+  message: string;
+  loc: SrcLoc;
+  /** The call whose written arguments evaluate before the TypeError. */
+  call: ts.CallExpression;
+}
+
+/** The class object of `value`, an array the checker types as an instance
+ * of `info`. The class's type is its array type, so a plain array reaches
+ * here as well: one parsed from JSON into a `C[]` parameter, or an array
+ * asserted to be the class (`xs as C`). Only an array whose class is `info`
+ * has the class's fields after its header, so any other array throws the
+ * catchable TypeError: Node's "is not a function" for a method call, and
+ * for a field or accessor, which Node would read as a missing property of
+ * the plain array, a TypeError naming the member. `this` inside the class
+ * (an instance viewed as its array) is an instance already. */
+function checkedArrayClassView(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  value: IrExpr,
+  node: ts.Expression,
+  member: string,
+  action: "read" | "set",
+  deferred: DeferredArrayClassCheck[] | undefined,
+): IrExpr {
+  const loc = locOf(node);
+  if (
+    value.kind === "upcast" &&
+    value.value.type.kind === "object" &&
+    value.value.type.className === info.def.name
+  )
+    return value.value;
+  const objectType: IrType = { kind: "object", className: info.def.name };
+  const repeat = isSafeToRepeat(value);
+  const stable = repeat ? null : lowerer.declareHiddenLocal("%arrayClassRecv", value.type);
+  const ref = (): IrExpr =>
+    repeat ? value : { kind: "varRef", localId: stable!.id, type: value.type, loc };
+  const access = node.parent;
+  const callExpr =
+    access !== undefined &&
+    ts.isCallExpression(access.parent) &&
+    access.parent.expression === access
+      ? access.parent
+      : null;
+  const className = info.def.jsName ?? info.def.name;
+  const message = callExpr
+    ? `${v8CalleeText(callExpr.expression)} is not a function`
+    : `Cannot ${action} '${member}' of an array that is not a ${className} instance`;
+  // A method call reads the callee, then evaluates the arguments, and only
+  // then finds the callee is not a function: the call's lowering tests the
+  // class after the arguments (applyDeferredArrayClassCheck).
+  if (callExpr !== null && deferred !== undefined) {
+    const local = lowerer.declareHiddenLocal("%arrayClassRecv", value.type);
+    deferred.push({ local: local.id, value, info, message, loc, call: callExpr });
+    return arrayClassView(info, { kind: "varRef", localId: local.id, type: value.type, loc }, loc);
+  }
+  const result: IrExpr = {
+    kind: "ternary",
+    cond: { kind: "instanceOf", value: ref(), className: info.def.name, type: BOOL, loc },
+    then: arrayClassView(info, ref(), loc),
+    else_: nodeThrowExpr(1, "", message, objectType, loc),
+    type: objectType,
+    loc,
+  };
+  if (stable === null) return result;
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: stable.id, init: value, loc }],
+    result,
+    type: objectType,
+    loc,
+  };
+}
+
+/** The method call `result` with its receiver's deferred class test: the
+ * receiver array and each argument evaluate in order into locals, and the
+ * call runs on the class view only when the array is an instance, where
+ * Node's "is not a function" TypeError is thrown otherwise. For a call
+ * shape without the receiver in its first argument, an array that is not
+ * an instance evaluates the arguments on a path of its own before the
+ * TypeError. */
+export function applyDeferredArrayClassCheck(
+  lowerer: Lowerer,
+  result: IrExpr,
+  check: DeferredArrayClassCheck,
+): IrExpr {
+  const { local, value, info, message, loc } = check;
+  const array: IrExpr = { kind: "varRef", localId: local, type: value.type, loc };
+  const isInstance: IrExpr = {
+    kind: "instanceOf",
+    value: array,
+    className: info.def.name,
+    type: BOOL,
+    loc,
+  };
+  const failUnless: IrStmt = {
+    kind: "if",
+    cond: { kind: "unary", op: "!", operand: isInstance, type: BOOL, loc },
+    then: [{ kind: "exprStmt", expr: nodeThrowExpr(1, "", message, { kind: "void" }, loc), loc }],
+    else_: null,
+    loc,
+  };
+  const holdsReceiver = (arg: IrExpr | undefined): boolean => {
+    let e = arg;
+    while (e?.kind === "upcast") e = e.value;
+    return e?.kind === "downcast" && e.value.kind === "varRef" && e.value.localId === local;
+  };
+  let found = false;
+  const rewriteStmt = (stmt: IrStmt): IrStmt => mapStmtChildren(stmt, rewrite, rewriteStmt);
+  const rewrite = (expr: IrExpr): IrExpr => {
+    if (found) return expr;
+    if ((expr.kind === "call" || expr.kind === "virtualCall") && holdsReceiver(expr.args[0])) {
+      found = true;
+      const stmts: IrStmt[] = [{ kind: "varDecl", localId: local, init: value, loc }];
+      const args = expr.args.map((arg, i) => {
+        // A literal keeps its value; any other argument is held, since a
+        // later argument can change what it reads (`m(x, x = 2)`).
+        if (i === 0 || arg.kind === "numLit" || arg.kind === "strLit" || arg.kind === "boolLit")
+          return arg;
+        const held = lowerer.declareHiddenLocal("%arrayClassArg", arg.type);
+        stmts.push({ kind: "varDecl", localId: held.id, init: arg, loc });
+        return { kind: "varRef", localId: held.id, type: arg.type, loc } as IrExpr;
+      });
+      // A statement throws, so a method that returns nothing needs no value
+      // on the failing path.
+      stmts.push(failUnless);
+      return { kind: "seqExpr", stmts, result: { ...expr, args }, type: expr.type, loc };
+    }
+    return mapExprChildren(expr, rewrite, rewriteStmt);
+  };
+  const rewritten = rewrite(result);
+  if (found) return rewritten;
+  // Another call shape (a method a program can replace through its
+  // prototype reads its slot from the instance before the arguments): an
+  // array that is not an instance evaluates the written arguments, packed
+  // as the dynamic arguments of a call, and then throws, and an instance
+  // runs the call as it was lowered.
+  const effects = lowerer.completeArgs(
+    check.call.arguments.nodes,
+    [{ type: DYN, mode: "dynRest" }],
+    loc,
+    check.call,
+  );
+  return {
+    kind: "seqExpr",
+    stmts: [
+      { kind: "varDecl", localId: local, init: value, loc },
+      {
+        kind: "if",
+        cond: { kind: "unary", op: "!", operand: isInstance, type: BOOL, loc },
+        then: [
+          ...effects.map((expr): IrStmt => ({ kind: "exprStmt", expr, loc })),
+          { kind: "exprStmt", expr: nodeThrowExpr(1, "", message, { kind: "void" }, loc), loc },
+        ],
+        else_: null,
+        loc,
+      },
+    ],
+    result,
+    type: result.type,
+    loc,
+  };
 }
 
 function thisArray(info: ClassInfo, thisLocal: IrLocal, loc: SrcLoc): IrExpr {
@@ -592,6 +814,284 @@ export function programDeclaresArrayClass(lowerer: Lowerer): boolean {
   return false;
 }
 
+/** The method names at least one class declared `extends Array` implements.
+ * Node looks a method up on the receiver's prototype chain, so a call on an
+ * array the checker types as a plain array can reach such a method when the
+ * array is an instance; those calls dispatch on the receiver's class
+ * (lowerWithArrayOverrideDispatch). Programs with no such method keep the
+ * plain lowering, so their IR does not change. */
+export function programOverriddenArrayMethods(lowerer: Lowerer): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const info of lowerer.classes.values()) {
+    if (!info.extendsArray || info.decl === null) continue;
+    for (const name of info.methods.keys()) {
+      if (
+        name.startsWith("get:") ||
+        name.startsWith("set:") ||
+        name.startsWith("#") ||
+        name.startsWith("%")
+      )
+        continue;
+      names.add(name);
+    }
+    for (const name of info.genericMethods?.keys() ?? []) names.add(name);
+    // An own field with an Array method's name shadows the prototype method
+    // on the instance, as a class field always does.
+    for (const name of info.fields.keys()) {
+      if (name.startsWith("#") || name.startsWith("%")) continue;
+      names.add(name);
+    }
+  }
+  return names;
+}
+
+/** The classes declared `extends Array` that implement `name`, in a stable
+ * order: a base-typed call tests the receiver's class against each. A
+ * generic method (`map<U>`) counts: it is the only way a TypeScript class
+ * can override the generic Array methods. */
+function arrayOverrideCandidates(lowerer: Lowerer, name: string): ClassInfo[] {
+  const candidates: ClassInfo[] = [];
+  for (const info of lowerer.classes.values()) {
+    if (!info.extendsArray || info.decl === null) continue;
+    const sig = info.methods.get(name);
+    if (sig !== undefined && sig.abstract !== true) candidates.push(info);
+    else if (info.genericMethods?.has(name)) candidates.push(info);
+    else if (info.fields.has(name)) candidates.push(info);
+  }
+  return candidates.sort((a, b) => (a.def.name < b.def.name ? -1 : 1));
+}
+
+/** Why a direct call of `name` on `info` would bypass a prototype value the
+ * program may have put there: a legacy decorator wraps it, or the program
+ * reads, replaces or defines it on a class prototype. Null when the compiled
+ * method is the only answer. */
+function prototypeBypass(
+  lowerer: Lowerer,
+  info: ClassInfo,
+  name: string,
+): "decorated" | "replaced" | null {
+  if (
+    info.legacyMemberDecorations?.some((d) => !d.static && d.kind === "method" && d.name === name)
+  )
+    return "decorated";
+  return lowerer.prototypeMethodAccesses.has(name) ? "replaced" : null;
+}
+
+/** Throws the named refusal for a prototype value a direct call would
+ * bypass. */
+function refusePrototypeBypass(
+  lowerer: Lowerer,
+  access: ts.PropertyAccessExpression,
+  name: string,
+  why: "decorated" | "replaced",
+): never {
+  return lowerer.unsupported(
+    "SC1090",
+    access,
+    why === "decorated"
+      ? `calling '${name}' on an array where a class that extends Array has a decorated '${name}' (Node calls the prototype's wrapped method; a compiled direct call would bypass the decorator)`
+      : `calling '${name}' on an array where a class that extends Array's '${name}' is read, replaced or defined through its prototype (bind the receiver to the class's own type first)`,
+  );
+}
+
+/** The call `name` on the class `info`'s own method, over the array `ref`
+ * viewed as the class's instance. */
+function arrayOverrideCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  ref: IrExpr,
+  info: ClassInfo,
+  want: IrType,
+): IrExpr | null {
+  const name = access.name.text;
+  const loc = locOf(call);
+  const view = arrayClassView(info, ref, loc);
+  const found = lowerer.findMethodOn(info, name);
+  let direct: IrExpr;
+  if (found === null && info.fields.has(name)) {
+    // An own field shadowing the Array method: Node calls the field's value
+    // (and throws its "is not a function" TypeError when it is not
+    // callable), so the field is read off the class view and called with the
+    // call's arguments.
+    const fieldType = info.fields.get(name)!;
+    const field: IrExpr = {
+      kind: "fieldGet",
+      obj: view,
+      className: info.def.name,
+      field: name,
+      type: fieldType,
+      loc,
+    };
+    if (fieldType.kind === "func") {
+      const args = completeFuncValueArgs(lowerer, call, fieldType, loc);
+      direct = {
+        kind: "callValue",
+        callee: field,
+        receiver: lowerer.receiverFreeCallbackFields.has(name)
+          ? undefined
+          : lowerer.coerceToExpected(view, DYN),
+        args,
+        type: fieldType.ret,
+        loc,
+      } as IrExpr;
+    } else
+      // A field whose value is not a compiled function (an untyped slot, a
+      // union, or data): Node calls whatever the field holds, which the
+      // builtin signature cannot report. Refuse the call by name instead of
+      // running the builtin.
+      lowerer.unsupported(
+        "SC1090",
+        access,
+        `calling '${name}' on an array where a class that extends Array declares a field named '${name}' that is not a compiled function (Node calls the field's value; the builtin would run instead)`,
+      );
+  } else if (found !== null && found.sig.abstract !== true) {
+    // A legacy method decorator wraps the override on the prototype, and a
+    // program that reads or replaces the method's prototype value may run
+    // another function there. The direct call would bypass both, so the
+    // base-typed call refuses instead of answering with the compiled body.
+    const bypass =
+      prototypeBypass(lowerer, info, name) ??
+      (isClassCallback(lowerer, info, name) ? ("replaced" as const) : null);
+    if (bypass !== null) refusePrototypeBypass(lowerer, access, name, bypass);
+    const args = completeArgs(lowerer, call.arguments.nodes, found.sig.params, loc, call);
+    lowerer.noteEdge(`%${found.declarer.def.name}.${name}`);
+    direct = {
+      kind: "call",
+      callee: `%${found.declarer.def.name}.${name}`,
+      args: [view, ...args],
+      type: found.sig.ret,
+      loc,
+    };
+  } else {
+    // A generic override (`map<U>`): the only spelling TypeScript accepts
+    // for the generic Array methods. It monomorphizes per call site like
+    // every generic method.
+    const generic = findGenericMethodOn(lowerer, info, name);
+    if (generic === null) return null;
+    // The same prototype rule as a non-generic override: a program that
+    // reads, replaces or defines the method's prototype value may run
+    // another function there, which a direct call would bypass. A generic
+    // method is no entry in `methods`, so isClassCallback cannot see it.
+    const bypass = prototypeBypass(lowerer, info, name);
+    if (bypass !== null) refusePrototypeBypass(lowerer, access, name, bypass);
+    direct = lowerClassGenericMethodCall(lowerer, call, access, info, generic, view, true);
+  }
+  return typeEquals(direct.type, want)
+    ? direct
+    : lowerer.coerceToExpected(direct, want, direct.type);
+}
+
+/** A call to an Array prototype method on an array the checker types as a
+ * plain array (`const xs: number[] = instance; xs.push(1)`). Node finds the
+ * method on the instance's prototype chain, so an instance of a class
+ * declared `extends Array` that implements the method runs the class's
+ * method; every other array keeps the builtin. The receiver is evaluated
+ * once, the way a call evaluates it before its arguments, and only the
+ * branch the receiver's class selects runs. Programs whose Array subclasses
+ * implement none of the called names keep the plain lowering. */
+export function lowerWithArrayOverrideDispatch(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  access: ts.PropertyAccessExpression,
+  lower: () => IrExpr | null,
+): IrExpr | null {
+  const name = access.name.text;
+  if (!programOverriddenArrayMethods(lowerer).has(name)) return lower();
+  const mapped = lowerer.mapTypeOf(lowerer.typeOf(access.expression));
+  if (mapped?.kind !== "array") return lower();
+  // Only a name the builtin lowering answers can be dispatched from:
+  // a class member the array lowering does not know (`add`, `top`) is the
+  // class path's call, which runs before this one.
+  if (!arrayMethodLoweringName(call, name)) return lower();
+  const candidates = arrayOverrideCandidates(lowerer, name);
+  if (candidates.length === 0) return lower();
+  const loc = locOf(call);
+  const receiver = lowerer.lowerExpr(access.expression);
+  const arrayType = receiver.type;
+  if (arrayType.kind !== "array") return lower();
+  // An instance has the class's element type: a string[] call never reaches a
+  // class that extends Array<number>.
+  const matching = candidates.filter((info) => {
+    const elem = arrayRootOf(info)?.extendsArray?.elem;
+    return elem !== undefined && typeEquals(elem, arrayType.elem);
+  });
+  if (matching.length === 0) return lower();
+  const local = lowerer.declareHiddenLocal("%arrayBaseReceiver", receiver.type);
+  const ref: IrExpr = { kind: "varRef", localId: local.id, type: receiver.type, loc };
+  const builtin = lowerer.withExpressionOverride(access.expression, ref, lower);
+  if (builtin === null) return null;
+  const branches: IrExpr[] = [];
+  const tests: ClassInfo[] = [];
+  for (const info of matching) {
+    const branch = arrayOverrideCall(lowerer, call, access, ref, info, builtin.type);
+    if (branch === null) continue;
+    branches.push(branch);
+    tests.push(info);
+  }
+  if (builtin.type.kind === "void") {
+    // A method that returns nothing has no value to select between: the
+    // class test becomes control flow, and the call's value is the empty
+    // function's.
+    let otherwise: IrStmt[] = [{ kind: "exprStmt", expr: builtin, loc }];
+    for (let i = branches.length - 1; i >= 0; i--)
+      otherwise = [
+        {
+          kind: "if",
+          cond: { kind: "instanceOf", value: ref, className: tests[i]!.def.name, type: BOOL, loc },
+          then: [{ kind: "exprStmt", expr: branches[i]!, loc }],
+          else_: otherwise,
+          loc,
+        },
+      ];
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: local.id, init: receiver, loc }, ...otherwise],
+      result: { kind: "call", callee: arrayVoidHelper(lowerer, loc), args: [], type: VOID, loc },
+      type: VOID,
+      loc,
+    };
+  }
+  let result: IrExpr = builtin;
+  for (let i = branches.length - 1; i >= 0; i--) {
+    result = {
+      kind: "ternary",
+      cond: { kind: "instanceOf", value: ref, className: tests[i]!.def.name, type: BOOL, loc },
+      then: branches[i]!,
+      else_: result,
+      type: builtin.type,
+      loc,
+    };
+  }
+  return {
+    kind: "seqExpr",
+    stmts: [{ kind: "varDecl", localId: local.id, init: receiver, loc }],
+    result,
+    type: builtin.type,
+    loc,
+  };
+}
+
+/** Whether lowerArrayMethodCall answers the call `name(...)` (the names it
+ * lowers, plus the iterator spellings it takes without arguments). */
+function arrayMethodLoweringName(call: ts.CallExpression, name: string): boolean {
+  if (ARRAY_METHODS.has(name) || name === "sort" || name === "shift" || name === "splice")
+    return true;
+  return (
+    (name === "values" || name === "keys" || name === "entries") &&
+    call.arguments.nodes.length === 0
+  );
+}
+
+/** The empty function an override dispatch over a void method calls for
+ * its value (`forEach` returns nothing). */
+function arrayVoidHelper(lowerer: Lowerer, loc: SrcLoc): string {
+  const name = "%arrayDispatchVoid";
+  if (lowerer.liftedFnNamed(name) === undefined)
+    lowerer.liftedFns.push({ name, params: [], returnType: VOID, locals: [], body: [], loc });
+  return name;
+}
+
 /** The Array methods that create their result through ArraySpeciesCreate:
  * whether the species constructor receives the result's length (map,
  * slice, splice; the others pass 0), whether the length is set after the
@@ -631,7 +1131,7 @@ export function lowerWithArraySpecies(
   const receiver = lowerer.lowerExpr(access.expression);
   if (receiver.type.kind !== "array") return lower();
   const local = lowerer.declareHiddenLocal("%speciesReceiver", receiver.type);
-  const key = stripTypeWrappers(access.expression);
+  const key = withoutParenthesesTypeWrappers(access.expression);
   lowerer.stagedArguments.set(key, { localId: local.id, type: receiver.type });
   let result: IrExpr | null;
   try {
@@ -639,7 +1139,19 @@ export function lowerWithArraySpecies(
   } finally {
     lowerer.stagedArguments.delete(key);
   }
-  if (result === null || result.type.kind !== "array") return result;
+  if (result === null) return result;
+  if (result.type.kind !== "array")
+    // The method lowered through the receiver's checked-dynamic view, not
+    // into an array of its own: no species instance is created, but the
+    // receiver was staged above and must still be evaluated once, in
+    // source order, before the result.
+    return {
+      kind: "seqExpr",
+      stmts: [{ kind: "varDecl", localId: local.id, init: receiver, loc }],
+      result,
+      type: result.type,
+      loc,
+    };
   const receiverRef: IrExpr = { kind: "varRef", localId: local.id, type: receiver.type, loc };
   if (mode.callback) {
     // The species constructor runs before the first callback: the

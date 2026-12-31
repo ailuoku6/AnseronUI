@@ -1,7 +1,7 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { expect, test, vi } from "vitest";
+import { dirname, join } from "node:path";
+import { afterAll, expect, test, vi } from "vitest";
 import {
   checkModuleOrder,
   checkPreflight,
@@ -15,6 +15,70 @@ import {
 import * as ts from "./ts7/ast.js";
 import { AstNode } from "./ts7/ast-node.js";
 import { SemanticChecker } from "./ts7/semantic-checker.js";
+import { DECL_BOUNDARY_PREFIX } from "./decl-projection.js";
+import { elideProgramImports } from "./import-elision.js";
+import { cjsVoidInitPreambleTargets, type CjsVoidInitPreamble } from "./program.js";
+import { isFallbackDtsPath } from "./dts-paths.js";
+import * as adapter from "./ts7/adapter.js";
+import { closeSourceParser, parseSourceFile } from "./ts7/source-parser-node.js";
+
+afterAll(closeSourceParser);
+
+// The elision's own function, counted: a load asks it once.
+vi.mock("./import-elision.js", async (original) => {
+  const actual = await original<typeof import("./import-elision.js")>();
+  return { ...actual, elideProgramImports: vi.fn(actual.elideProgramImports) };
+});
+
+test("a load decides tsc's import elision once: the declaration-typed world holds the files as written", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-elision-worlds-"));
+  const write = (name: string, text: string): void => {
+    mkdirSync(join(dir, name, ".."), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  };
+  write("package.json", '{"type":"module","dependencies":{"parse-kit":"1.0.0"}}');
+  // No verbatimModuleSyntax: tsc drops the import of `Options` below.
+  write(
+    "tsconfig.json",
+    '{"compilerOptions":{"target":"es2022","module":"esnext","moduleResolution":"bundler","strict":true,"allowImportingTsExtensions":true,"noEmit":true}}',
+  );
+  write(
+    "node_modules/parse-kit/package.json",
+    '{"name":"parse-kit","version":"1.0.0","type":"module","main":"./index.js","types":"./index.d.ts"}',
+  );
+  // The JavaScript types the result `any`; the declarations name it.
+  write(
+    "node_modules/parse-kit/index.js",
+    "export function read(text) {\n  return JSON.parse(text);\n}\n",
+  );
+  write(
+    "node_modules/parse-kit/index.d.ts",
+    "export interface Reading {\n  n: number;\n}\nexport declare function read(text: string): Reading;\n",
+  );
+  write("options.ts", "export interface Options {\n  scale: number;\n}\n");
+  const entry = join(dir, "main.ts");
+  write(
+    "main.ts",
+    'import { Options } from "./options.ts";\nimport { read } from "parse-kit";\nconst options: Options = { scale: 2 };\nconst reading = read(\'{"n":3}\');\nconsole.log(reading.n * options.scale);\n',
+  );
+  const decided = vi.mocked(elideProgramImports);
+  decided.mockClear();
+  const load = loadProgram(entry, { npmStatic: ["parse-kit"] });
+  try {
+    const text = load.program.getSourceFile(entry)!.text;
+    // The lowering world's file: the import tsc drops is declared type-only
+    // after the text, and the package's result is typed by its declarations.
+    // The declaration projection pairs this file with the same file of the
+    // declaration-typed world, which holds it as written.
+    expect(text).toContain('import type { Options } from "./options.ts";');
+    expect(text).toContain(DECL_BOUNDARY_PREFIX);
+    expect(decided).toHaveBeenCalledTimes(1);
+    expect(checkPreflight(load)).toEqual([]);
+  } finally {
+    load.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("program-root discovery does not fetch types for unrelated string calls", () => {
   const dir = mkdtempSync(join(tmpdir(), "scriptc-root-queries-"));
@@ -58,6 +122,18 @@ test("ambiguous module classification bounds ancestor work on deep expressions",
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+function preflightDiagnosticsFor(files: Record<string, string>) {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-lazy-cycle-"));
+  for (const [name, source] of Object.entries(files)) writeFileSync(join(dir, name), source);
+  const load = loadProgram(join(dir, "main.cjs"));
+  try {
+    return checkPreflight(load);
+  } finally {
+    load.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 function requireOrderDiagnostics(source: string, dependency = "exports.value = 'ready';\n") {
   const dir = mkdtempSync(join(tmpdir(), "scriptc-require-order-"));
@@ -230,6 +306,28 @@ function probe() { return check(); }
   ).toEqual([]);
 });
 
+test("a lazy require admits the cycle it closes at run time", () => {
+  expect(
+    preflightDiagnosticsFor({
+      "main.cjs": "const root = require('./index.cjs'); console.log(root.tag, root.check());\n",
+      "index.cjs":
+        "const common = require('./common.cjs');\nmodule.exports = { tag: 'root', check: common.check };\n",
+      "common.cjs": "exports.check = function () { return require('./schemas.cjs').value; };\n",
+      "schemas.cjs": "const root = require('./index.cjs');\nexports.value = root.tag + '!';\n",
+    }),
+  ).toEqual([]);
+});
+
+test("an eager cycle inside a lazy subtree keeps full analysis", () => {
+  const diagnostics = preflightDiagnosticsFor({
+    "main.cjs": "const common = require('./common.cjs'); console.log(common.load());\n",
+    "common.cjs": "exports.load = function () { return require('./a.cjs').value; };\n",
+    "a.cjs": "const b = require('./b.cjs');\nexports.value = b.value + 1;\n",
+    "b.cjs": "const a = require('./a.cjs');\nexports.value = a.value + 1;\n",
+  });
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+});
+
 test("a require cycle whose modules export first and use each other only later is admitted", () => {
   expect(
     requireOrderDiagnostics(
@@ -248,10 +346,6 @@ test.for([
   [
     "an export after the require",
     "const Main = require('./main.cjs');\nmodule.exports = { Dep: 1 };\n",
-  ],
-  [
-    "a top-level use of the cycle binding",
-    "module.exports = 1;\nconst Main = require('./main.cjs');\nnew Main();\n",
   ],
   [
     "an escaping export object",
@@ -273,7 +367,98 @@ const dep = require('./dep.cjs');
   expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
 });
 
-test("function publication does not admit CommonJS cycles", () => {
+test("a require cycle admits a top-level use after the binding's own export", () => {
+  // Node runs this program: main.cjs initializes the class and exports it
+  // BEFORE it requires the dependency, so the dependency's `new Main()` runs
+  // after the export settled (Node exits 0 with no output, and the corpus
+  // program `cjs-cycle-use-after-export` compares the compiled answer with
+  // Node's). The cycle analysis admits the same shape.
+  const diagnostics = requireOrderDiagnostics(
+    `
+class Main {}
+module.exports = Main;
+const dep = require('./dep.cjs');
+`,
+    "module.exports = 1;\nconst Main = require('./main.cjs');\nnew Main();\n",
+  );
+  expect(diagnostics).toEqual([]);
+});
+
+test("an early call whose function reads a module-scope const keeps SC1016", () => {
+  // Node throws the const's TDZ ReferenceError from the call itself: the
+  // answer depends on the cycle's evaluation order, so the cycle stays
+  // refused by name.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return LIMIT;
+}
+const LIMIT = 7;
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
+  );
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+});
+
+test("an early call whose function uses function-local const and let is admitted", () => {
+  // A function-local binding is initialized by its own statement before any
+  // later statement of the same function reads it, and a local that shadows
+  // a module binding resolves to the local: Node answers the call normally.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  const base = 20;
+  let extra = 1;
+  extra = extra + 1;
+  return base + extra;
+}
+`,
+    'const main = require("./main.cjs");\nconsole.log(main.read());\n',
+  );
+  expect(diagnostics).toEqual([]);
+});
+
+test("an early call whose function reads a let require alias is admitted", () => {
+  // The alias is the cycle's own require binding: an early read is its TDZ
+  // ReferenceError, which the require done flag reproduces at run time, and
+  // a later read answers the module object.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return alias;
+}
+let alias = require('./dep.cjs');
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
+  );
+  expect(diagnostics).toEqual([]);
+});
+
+test("an early call whose function reads a var require alias keeps SC1016", () => {
+  // A var alias is hoisted: an early read answers undefined in Node, and the
+  // alias plumbing has no done flag to answer that with yet, so the call
+  // keeps the refusal instead of reading the module view.
+  const diagnostics = requireOrderDiagnostics(
+    `
+exports.read = read;
+const dep = require('./dep.cjs');
+function read() {
+  return alias;
+}
+var alias = require('./dep.cjs');
+`,
+    'const main = require("./main.cjs");\nmain.read();\n',
+  );
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+});
+
+test("function publication admits a CommonJS cycle whose call keeps the TDZ check", () => {
   const diagnostics = requireOrderDiagnostics(
     `
 exports.read = read;
@@ -282,7 +467,11 @@ function read() { return dep.value; }
 `,
     "const main = require('./main.cjs'); exports.value = main.read();\n",
   );
-  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(true);
+  // `read` is published before the require, and the compiled callee reads
+  // `dep` through the TDZ check, so the call is exact: Node throws its
+  // ReferenceError at the same statement (tests/harness/cjs-cycle-publication
+  // .test.ts pins the Node/native parity).
+  expect(diagnostics.some((diag) => diag.code === "SC1016")).toBe(false);
 });
 
 test.for([
@@ -296,9 +485,14 @@ test.for([
   ["const value = alias; export function read() { return value; }", null],
   ["class Box { static value = first; } export function read() { return 1; }", null],
   ["class Box { [alias] = 1; } export function read() { return 1; }", null],
+  // A namespace member read answers the exporter's live binding, and the
+  // exact initialization rule checks the read: Node throws its ReferenceError
+  // for `whole.first` before `first` initialized, and the compiled read
+  // throws the same one (node main.ts and the binary both answer
+  // "Cannot access 'first' before initialization").
   [
     'import * as whole from "./main.ts"; const value = whole.first; export function read() { return value; }',
-    "the namespace import 'whole'",
+    null,
   ],
   ["export default first + 1; export function read() { return 1; }", "default export expression"],
 ])("cycle binding indexes preserve initialization safety: %s", ([body, refused]) => {
@@ -579,5 +773,271 @@ test("asking for the module order first leaves the report and the order as they 
     single.dispose();
     ordered.dispose();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+/** The first `= void 0` export write in `source` as a preamble the lowering
+ * may elide (program.ts, cjsVoidInitPreambleTargets). */
+function voidPreambleOf(source: string): CjsVoidInitPreamble | null {
+  const file = parseSourceFile("/pkg/index.js", source, "js");
+  const writes: adapter.BinaryExpression[] = [];
+  adapter.walkPreorder(file, (node) => {
+    if (!adapter.isExpressionStatement(node)) return undefined;
+    let e: adapter.Expression = node.expression;
+    while (adapter.isParenthesizedExpression(e)) e = e.expression;
+    if (adapter.isBinaryExpression(e) && e.operatorToken.kind === adapter.SyntaxKind.EqualsToken) {
+      let tail: adapter.Expression = e.right;
+      while (
+        adapter.isBinaryExpression(tail) &&
+        tail.operatorToken.kind === adapter.SyntaxKind.EqualsToken
+      )
+        tail = tail.right;
+      if (tail.kind === adapter.SyntaxKind.VoidExpression) writes.push(e);
+    }
+    return undefined;
+  });
+  if (writes.length === 0) throw new Error("no void write");
+  return cjsVoidInitPreambleTargets(writes[0]!);
+}
+
+/** Whether the first `= void 0` export write in `source` is a preamble the
+ * lowering may elide. */
+function voidPreambleDropped(source: string): boolean {
+  return voidPreambleOf(source) !== null;
+}
+
+test("a void export preamble lowers to nothing when both conditional arms assign", () => {
+  expect(
+    voidPreambleDropped(`
+exports.now = void 0;
+if (typeof performance === 'object') { exports.now = function () { return 1; }; }
+else { exports.now = function () { return 2; }; }
+exports.later = function () { return exports.now(); };
+`),
+  ).toBe(true);
+});
+
+test("a void export preamble lowers to nothing when a later statement assigns", () => {
+  expect(
+    voidPreambleDropped(`
+exports.now = void 0;
+exports.now = function () { return 1; };
+`),
+  ).toBe(true);
+});
+
+test("a void export preamble lowers inside a wrapper function whose branches assign", () => {
+  expect(
+    voidPreambleDropped(`
+(function () {
+  exports.now = void 0;
+  if (typeof performance === 'object') { exports.now = function () { return 1; }; }
+  else { exports.now = function () { return 2; }; }
+})();
+`),
+  ).toBe(true);
+});
+
+test("a chained void preamble lowers when every arm replaces every member", () => {
+  expect(
+    voidPreambleDropped(`
+exports.a = exports.b = void 0;
+if (typeof performance === 'object') { exports.a = exports.b = function () { return 'p'; }; }
+else { exports.a = exports.b = function () { return 'd'; }; }
+`),
+  ).toBe(true);
+});
+
+test.each([
+  ["no later assignment", `exports.now = void 0;\n`],
+  [
+    "only one arm assigns",
+    `exports.now = void 0;\nif (cond) { exports.now = function () { return 1; }; }\n`,
+  ],
+  ["another void write", `exports.now = void 0;\nexports.now = void 0;\n`],
+  [
+    "an assignment whose value reads the member",
+    `exports.now = void 0;\nexports.now = exports.now || function () { return 1; };\n`,
+  ],
+  [
+    "a read between the write and the assignment",
+    `exports.now = void 0;\nconsole.log(exports.now);\nexports.now = function () { return 1; };\n`,
+  ],
+  [
+    "a class declaration between the write and the assignment",
+    `exports.now = void 0;\nclass C {}\nexports.now = function () { return 1; };\n`,
+  ],
+  [
+    "a condition that reads the member",
+    `exports.now = void 0;\nif (exports.now) { exports.now = function () { return 1; }; }\nelse { exports.now = function () { return 2; }; }\n`,
+  ],
+  [
+    "an early return inside a function",
+    `function init() {\n  exports.now = void 0;\n  if (cond) return;\n  exports.now = function () { return 1; };\n}`,
+  ],
+  [
+    "an assignment inside a loop",
+    `function init() {\n  exports.now = void 0;\n  for (var i = 0; i < 2; i++) { if (cond) return; }\n  exports.now = function () { return 1; };\n}`,
+  ],
+  [
+    "an assignment inside a try block",
+    `function init() {\n  exports.now = void 0;\n  try { exports.now = function () { return 1; }; } catch (e) {}\n}`,
+  ],
+  [
+    "an assignment inside a switch",
+    `exports.now = void 0;\nswitch (kind) { default: exports.now = function () { return 1; }; }\n`,
+  ],
+])("a void export preamble stays when there is %s", (_what, source) => {
+  expect(voidPreambleDropped(source)).toBe(false);
+});
+
+test("a void 0 preamble has no operand to evaluate when it is elided", () => {
+  expect(
+    voidPreambleOf(`exports.now = void 0;\nexports.now = function () { return 1; };\n`)?.effect,
+  ).toBeNull();
+});
+
+test("an elided preamble keeps an effectful void operand to evaluate", () => {
+  const preamble = voidPreambleOf(`
+exports.now = void mark();
+if (cond) { exports.now = function () { return 1; }; }
+else { exports.now = function () { return 2; }; }
+`);
+  expect(preamble).not.toBeNull();
+  const effect = preamble!.effect;
+  expect(effect === null ? "" : adapter.getTextOfNode(effect)).toBe("mark()");
+});
+
+test("a pure void operand has nothing to evaluate", () => {
+  expect(
+    voidPreambleOf(`exports.now = void "value";\nexports.now = function () { return 1; };\n`)
+      ?.effect,
+  ).toBeNull();
+});
+
+test("a void export preamble stays when one conditional arm assigns a different member", () => {
+  expect(
+    voidPreambleDropped(`
+exports.now = void 0;
+if (cond) { exports.now = function () { return 1; }; }
+else { exports.later = function () { return 2; }; }
+`),
+  ).toBe(false);
+});
+
+test("`export *` over a CommonJS module re-exports the names Node's lexer finds", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-cjs-star-"));
+  const write = (name: string, text: string): void => {
+    mkdirSync(join(dir, dirname(name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  };
+  write("package.json", '{"type":"module"}');
+  write(
+    "tsconfig.json",
+    '{"compilerOptions":{"target":"es2022","module":"nodenext","moduleResolution":"nodenext","strict":true,"allowJs":true,"noEmit":true}}',
+  );
+  write(
+    "impl.cjs",
+    "'use strict';\nfunction jsx() { return 1; }\nconst Fragment = 'f';\nmodule.exports = { jsx, Fragment };\n",
+  );
+  // The conditional whole export React ships: the names live on the table
+  // the taken branch required, not on this module's own statements.
+  write(
+    "runtime.cjs",
+    "'use strict';\nif (true) {\n  module.exports = require('./impl.cjs');\n} else {\n  module.exports = require('./impl.cjs');\n}\n",
+  );
+  write("main.ts", 'export const local = 1;\nexport * from "./runtime.cjs";\n');
+  const load = loadProgram(join(dir, "main.ts"));
+  try {
+    const sf = load.program.getSourceFile(join(dir, "main.ts"));
+    expect(sf?.text).toContain('import "./runtime.cjs";');
+    expect(sf?.text).toContain('export { "jsx", "Fragment" } from "./runtime.cjs";');
+    expect(sf?.text).toContain('as "module.exports"');
+    expect(checkPreflight(load)).toEqual([]);
+  } finally {
+    load.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a config-less project retires the bundled fallback when a dependency pulls @types/node", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-node-fallback-"));
+  const write = (name: string, text: string): void => {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  };
+  // No tsconfig.json: the project plans the bundled Node fallback. A
+  // dependency's type directive still resolves the installed @types/node,
+  // and the two declaration sets must not both load.
+  write("package.json", '{"type":"module","dependencies":{"dep":"1.0.0"}}');
+  write(
+    "node_modules/@types/node/package.json",
+    '{"name":"@types/node","version":"24.10.1","types":"index.d.ts"}',
+  );
+  write(
+    "node_modules/@types/node/index.d.ts",
+    "declare var BufferEncoding: string;\ndeclare var console: { log(...data: unknown[]): void };\ndeclare var __scriptcNodeTypesProbe: number;\n",
+  );
+  write(
+    "node_modules/dep/package.json",
+    '{"name":"dep","version":"1.0.0","type":"module","main":"./index.js","types":"./index.d.ts"}',
+  );
+  write(
+    "node_modules/dep/index.d.ts",
+    '/// <reference types="node" />\nexport declare function env(): string;\n',
+  );
+  write("node_modules/dep/index.js", 'export function env() {\n  return "value";\n}\n');
+  write("main.ts", 'import { env } from "dep";\nconsole.log(env());\n');
+  const load = loadProgram(join(dir, "main.ts"));
+  try {
+    const files = load.program.getSourceFiles().map((file) => file.fileName);
+    expect(files.some((file) => file.includes("@types/node"))).toBe(true);
+    expect(files.some((file) => isFallbackDtsPath(file))).toBe(false);
+    expect(load.typeWorld?.nodeFallback).toBe(false);
+    expect(checkPreflight(load)).toEqual([]);
+  } finally {
+    load.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("undici-types pulled by a dependency does not retire the bundled fallback", () => {
+  const dir = mkdtempSync(join(tmpdir(), "scriptc-undici-only-"));
+  const write = (name: string, text: string): void => {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), text);
+  };
+  // No tsconfig.json and no @types/node: the fallback declarations carry the
+  // Node globals. A dependency's reference to undici-types alone must not
+  // make them stand down.
+  write("package.json", '{"type":"module","dependencies":{"dep":"1.0.0"}}');
+  write(
+    "node_modules/undici-types/package.json",
+    '{"name":"undici-types","version":"7.0.0","types":"index.d.ts"}',
+  );
+  write(
+    "node_modules/undici-types/index.d.ts",
+    "declare var __undiciTypesProbe: number;\nexport {};\n",
+  );
+  write(
+    "node_modules/dep/package.json",
+    '{"name":"dep","version":"1.0.0","type":"module","main":"./index.js","types":"./index.d.ts"}',
+  );
+  write(
+    "node_modules/dep/index.d.ts",
+    '/// <reference types="undici-types" />\nexport declare function env(): string;\n',
+  );
+  write("node_modules/dep/index.js", 'export function env() {\n  return "value";\n}\n');
+  write("main.ts", 'import { env } from "dep";\nconsole.log(env());\n');
+  const load = loadProgram(join(dir, "main.ts"));
+  try {
+    const files = load.program.getSourceFiles().map((file) => file.fileName);
+    expect(files.some((file) => file.includes("undici-types"))).toBe(true);
+    expect(files.some((file) => isFallbackDtsPath(file))).toBe(true);
+    expect(load.typeWorld?.nodeFallback).toBe(true);
+    expect(checkPreflight(load)).toEqual([]);
+  } finally {
+    load.dispose();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

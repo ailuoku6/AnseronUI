@@ -12,6 +12,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef SCR_WORKERS
+/* The allocator reads its tunables through the locked environment accessor.
+ * This harness links no script context, and the window contract does not
+ * involve the environment: answer through the platform getenv, leave the
+ * lock a no-op. */
+const char *scr_context_getenv(const char *name) { return getenv(name); }
+void scr_context_env_process_lock(void) {}
+void scr_context_env_process_unlock(void) {}
+#endif
 #include <sys/resource.h>
 
 #define COUNT 400000
@@ -69,7 +79,13 @@ int main(void) {
     memset(blocks[i], (int)(i & 0xff), SIZE);
   }
   check(scr_sa.span != 0 && scr_sa.span < ((uintptr_t)12 << 30), "the window is smaller");
-  for (size_t i = 0; i < COUNT; i++) check(in_arena(blocks[i]), "every block comes from the arena");
+  /* The startup budget (SCR_SA_SCRATCH_BYTES) is served by the system
+   * allocator; the first small allocation past it opens the window. Every
+   * block from there on comes from the arena. */
+  size_t first_in = 0;
+  while (first_in < COUNT && !in_arena(blocks[first_in])) first_in++;
+  for (size_t i = first_in; i < COUNT; i++)
+    check(in_arena(blocks[i]), "every block past the startup budget comes from the arena");
   pthread_t threads[THREADS];
   for (int t = 0; t < THREADS; t++)
     check(pthread_create(&threads[t], NULL, allocate, thread_blocks[t]) == 0, "start a thread");

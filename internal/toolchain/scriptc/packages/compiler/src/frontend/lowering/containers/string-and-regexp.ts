@@ -31,7 +31,7 @@ import { own } from "../lowerer.js";
 import { isRequireMainFilename } from "../expressions/optional-chains.js";
 import { isSafeToDiscard } from "../expressions/evaluation-safety.js";
 import { STRING_INDEX_METHODS, STRING_REPLACE_METHODS, STR_METHODS } from "../surfaces.js";
-import { execResultCaptureMask } from "./exec-result-uses.js";
+import { EXEC_RESULT_INDEX_ONLY_MASK, execResultCaptureMask } from "./exec-result-uses.js";
 import { lowerStringReplacement } from "./string-replacement.js";
 import { lowerReplacerCallback, regexLiteralCapturesOf } from "./replacer-params.js";
 import {
@@ -874,12 +874,18 @@ export function lowerRegexMethodCall(
     // A result read only through null tests and constant indices skips
     // the captures and properties no reader uses.
     const mask = execResultCaptureMask(lowerer, call);
-    if (mask !== null) lowerer.regexGroupResults = true;
+    // `.index` alongside a read capture needs the full result; every other
+    // admitted shape skips the unread captures (and, when none is read,
+    // the whole element array).
+    const elide = mask !== null && (!mask.indexRead || mask.capturesUnread);
+    if (elide) lowerer.regexGroupResults = true;
+    const maskArg =
+      mask === null ? 0 : mask.capturesUnread ? EXEC_RESULT_INDEX_ONLY_MASK : mask.mask;
     const execCall = (regex: IrExpr): IrExpr => ({
       kind: "regexIntrinsic",
-      method: mask === null ? "exec" : "execGroups",
+      method: elide ? "execGroups" : "exec",
       receiver: subject,
-      args: mask === null ? [regex] : [regex, numLit(mask, loc)],
+      args: elide ? [regex, numLit(maskArg, loc)] : [regex],
       type: resultT,
       loc,
     });
@@ -945,13 +951,15 @@ export function lowerRegexMethodCall(
     // A result read like execGroups' skips the same captures when the
     // regex is not global (a global regex still answers every match).
     const mask = execResultCaptureMask(lowerer, call);
-    if (mask !== null) {
+    const elide = mask !== null && (!mask.indexRead || mask.capturesUnread);
+    if (elide) {
       lowerer.regexGroupResults = true;
+      const maskArg = mask!.capturesUnread ? EXEC_RESULT_INDEX_ONLY_MASK : mask!.mask;
       return {
         kind: "regexIntrinsic",
         method: "matchGroups",
         receiver,
-        args: [re, numLit(mask, loc), numLit(0, loc)],
+        args: [re, numLit(maskArg, loc), numLit(0, loc)],
         type: resultT,
         loc,
       };
@@ -1081,7 +1089,8 @@ export function lowerRegexMethodCall(
   return null;
 }
 
-/** `s.replace(/&/g, "&amp;").replace(/</g, "&lt;")…`: consecutive global
+/** `s.replace(/&/g, "&amp;").replace(/</g, "&lt;")…`, or the same steps
+ * spelled `s.replaceAll("&", "&amp;")`, in any mix: consecutive global
  * replacements of one literal character by plain text (no `$`), where no
  * replacement text contains a character a later step replaces. Replacing
  * every character in one scan is then exactly the steps in turn, and the
@@ -1103,7 +1112,6 @@ function lowerReplaceCharChain(lowerer: Lowerer, call: ts.CallExpression): IrExp
     const [pattern, replacement] = node.arguments.nodes;
     if (
       !pattern ||
-      !ts.isRegularExpressionLiteral(pattern) ||
       !replacement ||
       !(ts.isStringLiteral(replacement) || ts.isNoSubstitutionTemplateLiteral(replacement)) ||
       replacement.text.includes("$") ||
@@ -1112,7 +1120,15 @@ function lowerReplaceCharChain(lowerer: Lowerer, call: ts.CallExpression): IrExp
       !lowerer.isStdlibMember(callee)
     )
       break;
-    const char = globalCharPattern(pattern.text);
+    // `replaceAll("&", …)` is the same step as `replace(/&/g, …)`: every
+    // occurrence of one character, with the same `$` patterns in the
+    // replacement. `replace("&", …)` replaces the first occurrence only.
+    const char = ts.isRegularExpressionLiteral(pattern)
+      ? globalCharPattern(pattern.text)
+      : callee.name.text === "replaceAll" &&
+          (ts.isStringLiteral(pattern) || ts.isNoSubstitutionTemplateLiteral(pattern))
+        ? literalCharPattern(pattern.text)
+        : null;
     if (char === null) break;
     steps.push({ char, text: replacement.text });
     node = callee.expression;
@@ -1136,6 +1152,15 @@ function lowerReplaceCharChain(lowerer: Lowerer, call: ts.CallExpression): IrExp
     type: STRING,
     loc,
   };
+}
+
+/** The character a one-character string pattern matches, for an ASCII
+ * character other than NUL (which separates the replacement texts); null
+ * otherwise. */
+function literalCharPattern(text: string): string | null {
+  if (text.length !== 1) return null;
+  const code = text.charCodeAt(0);
+  return code > 0 && code < 0x80 ? text : null;
 }
 
 /** The character a `/c/g` literal matches, for one printable ASCII
@@ -1547,9 +1572,12 @@ function lowerLocaleCompareCall(
     );
   }
   const receiver = lowerMethodReceiver(lowerer, access.expression, STRING, access.name.text);
-  const arg = lowerer.lowerExpr(call.arguments.nodes[0]!);
-  if (arg.type.kind !== "string")
-    lowerer.badType(call.arguments.nodes[0]!, lowerer.typeOf(call.arguments.nodes[0]!));
+  // Node's localeCompare takes ToString of its argument: a string-typed
+  // argument may still carry an undefined arm at run time (a dictionary
+  // read behind `!`, a runtime-optional slot), which converts to the text
+  // "undefined" instead of being refused.
+  const argNode = call.arguments.nodes[0]!;
+  const arg = lowerer.ensureString(lowerer.lowerExpr(argNode), argNode);
   return { kind: "libCall", fn: "str.localeCompare", args: [receiver, arg], type: F64, loc };
 }
 
@@ -1605,7 +1633,11 @@ const DYN_STRING_KIND_METHODS: ReadonlySet<string> = new Set([
 ]);
 
 /** Number methods a dyn receiver dispatches by runtime kind here. */
-const DYN_NUMBER_KIND_METHODS: ReadonlySet<string> = new Set(["toPrecision", "toExponential"]);
+const DYN_NUMBER_KIND_METHODS: ReadonlySet<string> = new Set([
+  "toPrecision",
+  "toExponential",
+  "toFixed",
+]);
 
 /** Annex B CreateHTML: the tag and the attribute (null for none). */
 const HTML_METHODS: Readonly<Record<string, readonly [string, string | null]>> = {
@@ -1809,7 +1841,7 @@ function buildNumberMethod(
   stmts: IrStmt[],
 ): IrExpr | null {
   const loc = locOf(call);
-  if (name !== "toPrecision" && name !== "toExponential") return null;
+  if (name !== "toPrecision" && name !== "toExponential" && name !== "toFixed") return null;
   const digits = optionalNumber(
     lowerer,
     args[0],
@@ -1826,6 +1858,43 @@ function buildNumberMethod(
       type: STRING,
       loc,
     };
+  if (name === "toFixed") {
+    // The omitted fractionDigits form is the ties-up integer conversion
+    // (num.toFixed0). A written argument that holds undefined is
+    // ToIntegerOrInfinity's 0 with the exact decimal integer answer
+    // (num.toFixed), not the omitted-digits fast path.
+    const integer: IrExpr = {
+      kind: "libCall",
+      fn: "num.toFixed0",
+      args: [x],
+      type: STRING,
+      loc,
+    };
+    if (call.arguments.nodes.length === 0) return integer;
+    const explicit: IrExpr = {
+      kind: "libCall",
+      fn: "num.toFixed",
+      args: [x, digits.value],
+      type: STRING,
+      loc,
+    };
+    const explicitZero: IrExpr = {
+      kind: "libCall",
+      fn: "num.toFixed",
+      args: [x, numLit(0, loc)],
+      type: STRING,
+      loc,
+    };
+    if (digits.has.kind === "boolLit") return digits.has.value ? explicit : explicitZero;
+    return {
+      kind: "ternary",
+      cond: digits.has,
+      then: explicit,
+      else_: explicitZero,
+      type: STRING,
+      loc,
+    };
+  }
   const shortest: IrExpr = {
     kind: "libCall",
     fn: "num.toExponential",
@@ -1951,6 +2020,7 @@ export function lowerDynPrimitiveMethodCall(
   name: string,
   calleeName: string,
   recv: IrExpr,
+  preEvaluated?: readonly IrExpr[],
 ): IrExpr | null {
   const stringMethod = DYN_STRING_KIND_METHODS.has(name);
   const numberMethod = DYN_NUMBER_KIND_METHODS.has(name);
@@ -1961,7 +2031,14 @@ export function lowerDynPrimitiveMethodCall(
   const local = lowerer.declareHiddenLocal("%primitiveReceiver", DYN);
   stmts.push({ kind: "varDecl", localId: local.id, init: recv, loc });
   const r = varRef(local.id, DYN, loc);
-  const { args } = evaluatedOperands(lowerer, call, stmts, DYN);
+  const { args } =
+    preEvaluated === undefined
+      ? evaluatedOperands(lowerer, call, stmts, DYN)
+      : {
+          args: preEvaluated.map((value, i) =>
+            hoist(lowerer, lowerer.coerceToExpected(value, DYN), stmts, `%primitiveArg${i}`),
+          ),
+        };
   let result: IrExpr = {
     kind: "dynInvoke",
     recv: r,

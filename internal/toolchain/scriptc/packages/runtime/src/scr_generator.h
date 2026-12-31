@@ -80,6 +80,11 @@ void scr_gen_set_unstarted_return(ScrGen *g, void (*hook)(void *));
 void scr_gen_set_tag(ScrGen *g, const char *tag);
 /* An adapter generator prints with the tag of the generator it adapts. */
 void scr_gen_copy_tag(ScrGen *g, const ScrGen *from);
+/* Records the receiver of the call that made `g`, which scr_gen_receiver
+ * answers on the generator's fiber. The spawn wrappers of a program that
+ * reads a generator's `this` call it; no other generator holds one. It
+ * lives in scr_gen_receiver.c, a unit only those programs link. */
+void scr_gen_capture_receiver(ScrGen *g);
 const char *scr_gen_tag(const ScrGen *g);
 /* scr_gen_tag for units that also link without the generator runtime (a
  * library links none): the generator runtime sets it when it creates a
@@ -201,12 +206,63 @@ ScrDyn *scr_fetch_headers_new(ScrDyn *init);
 ScrPromise *scr_fetch_static(ScrStr *url, ScrDyn *init); /* +1 promise<Response handle> */
 ScrDyn *scr_fetch_response_new(ScrDyn *body, ScrDyn *init); /* borrowed args; +1 Response handle or NULL pending */
 ScrDyn *scr_fetch_response_json_static(ScrDyn *data, ScrDyn *init); /* Response.json; borrowed args; +1 Response handle or NULL pending */
+ScrDyn *scr_fetch_response_error(void); /* Response.error(); +1 Response handle */
+ScrDyn *scr_fetch_response_redirect(ScrDyn *url, ScrDyn *status); /* Response.redirect(url, status?); borrowed args; +1 Response handle or NULL pending */
 ScrArr *scr_fetch_response_light(ScrDyn *response); /* @hono/node-server shim: borrowed; +1 string[] */
+/* The typed Response property reads (lowerStaticResponseRead): the value
+ * sf_response_get models, unboxed; a receiver that is not a Response handle
+ * throws Node's "Illegal invocation" TypeError (may throw). */
+double scr_fetch_response_status(ScrDyn *response);
+bool scr_fetch_response_ok(ScrDyn *response);
+ScrStr *scr_fetch_response_status_text(ScrDyn *response); /* +1 */
+ScrStr *scr_fetch_response_url(ScrDyn *response); /* +1 */
+bool scr_fetch_response_redirected(ScrDyn *response);
+ScrStr *scr_fetch_response_type(ScrDyn *response); /* +1 */
+bool scr_fetch_response_body_used(ScrDyn *response);
+ScrDyn *scr_fetch_response_headers(ScrDyn *response); /* +1 Headers handle */
+ScrDyn *scr_fetch_response_body(ScrDyn *response); /* +1 web-stream handle or null */
+ScrDyn *scr_fetch_response_clone(ScrDyn *response); /* +1 Response handle or NULL pending */
+/* The typed Headers methods (lowerStaticHeadersCall): the handle's own
+ * get/has/forEach, called at a fixed name; borrowed args, result +1. */
+ScrDyn *scr_fetch_headers_get(ScrDyn *headers, ScrDyn *name); /* +1 string or null */
+bool scr_fetch_headers_has(ScrDyn *headers, ScrDyn *name);
+void scr_fetch_headers_for_each(ScrDyn *headers, ScrDyn *callback, ScrDyn *this_arg);
+/* The typed RequestInit literal (lowerStaticRequestInit): the fields a
+ * static literal names at their static types; absent fields carry a false
+ * flag. +1 dictionary for the existing constructor. */
+ScrDyn *scr_fetch_request_init(
+    bool has_method, ScrStr *method, bool has_headers, ScrDyn *headers,
+    bool has_body, ScrDyn *body, bool has_signal, ScrDyn *signal,
+    bool has_redirect, ScrStr *redirect, bool has_cache, ScrStr *cache,
+    bool has_credentials, ScrStr *credentials, bool has_duplex, ScrStr *duplex);
+/* The typed HeadersInit literal (lowerStaticHeadersInit): an empty mutable
+ * Headers handle the compiler appends the literal's pairs to. */
+ScrDyn *scr_fetch_headers_builder_new(void); /* +1 Headers handle */
+void scr_fetch_headers_builder_add(ScrDyn *builder, ScrDyn *name, ScrDyn *value);
 ScrPromise *scr_fetch_response_json(ScrDyn *response); /* +1 promise<dyn> */
 ScrPromise *scr_fetch_response_text(ScrDyn *response); /* +1 promise<dyn> */
 ScrPromise *scr_fetch_response_array_buffer(ScrDyn *response); /* +1 promise<dyn> */
 ScrPromise *scr_fetch_response_bytes(ScrDyn *response); /* +1 promise<dyn> */
+ScrPromise *scr_fetch_response_blob(ScrDyn *response); /* +1 promise<Blob> */
 ScrDyn *scr_fetch_abort_controller_new(void); /* +1 AbortController handle */
+bool scr_dyn_abort_signal_is(const ScrDyn *value); /* `value instanceof AbortSignal` */
+/* The typed AbortSignal/AbortController member entries the compiler lowers
+ * a typed receiver to (scr_fetch.c, also in the signal-only scr_abort.c
+ * build). `signal`/`controller` are borrowed handles; `reason`, `type`,
+ * `listener` and `options` are borrowed dyn values. */
+ScrDyn *scr_abort_controller_signal(ScrDyn *controller); /* +1 signal or NULL pending */
+void scr_abort_controller_abort(ScrDyn *controller, ScrDyn *reason);
+bool scr_abort_signal_aborted(ScrDyn *signal);
+ScrDyn *scr_abort_signal_reason(ScrDyn *signal); /* +1 */
+ScrDyn *scr_abort_signal_onabort(ScrDyn *signal); /* +1 */
+void scr_abort_signal_set_onabort(ScrDyn *signal, const ScrDyn *value);
+void scr_abort_signal_throw_if_aborted(ScrDyn *signal);
+void scr_abort_signal_add_listener(ScrDyn *signal, ScrDyn *type,
+                                   ScrDyn *listener, ScrDyn *options);
+void scr_abort_signal_remove_listener(ScrDyn *signal, ScrDyn *type,
+                                      ScrDyn *listener, ScrDyn *options);
+bool scr_abort_signal_dispatch(ScrDyn *signal, ScrDyn *event);
+ScrDyn *scr_abort_signal_any_array(ScrArr *signals); /* borrowed elements; +1 */
 /* Borrowed number; +1 AbortSignal handle or NULL pending. */
 ScrDyn *scr_fetch_abort_timeout(ScrDyn *delay);
 ScrDyn *scr_fetch_abort_now(ScrDyn *reason); /* borrowed reason; +1 handle */
@@ -255,11 +311,29 @@ typedef struct ScrWebStreamSource {
   bool (*read_into)(void *ctx, const ScrFetchReadSink *sink, void *sink_ctx);
   ScrPromise *(*cancel)(void *ctx, ScrDyn *reason);
   void (*release)(void *ctx);
+  /* Optional: the most bytes the next read_into may produce, so a
+   * type: "bytes" stream can ask the source for no more than the pending
+   * read's view holds instead of losing the rest of a larger chunk. */
+  void (*set_read_limit)(void *ctx, size_t bytes);
 } ScrWebStreamSource;
 /* A checked-dynamic ReadableStream (+1 handle) with a zero high-water mark
  * that reads one chunk of `source` per pull (scr_webstreams.c). ctx's
  * reference moves in; the stream releases it when it goes away. */
 ScrDyn *scr_webstream_readable_over(const ScrWebStreamSource *source, void *ctx);
+/* The over-source over an explicit queuing strategy: the strategy's
+ * highWaterMark and size (NULL = the default size algorithm) drive the
+ * controller's pulls and desiredSize as new ReadableStream(source, strategy)
+ * does them. A null or undefined strategy keeps the zero high-water mark.
+ * A strategy the check refuses answers NULL with the exception pending and
+ * leaves ctx's reference with the caller; otherwise ctx's reference moves
+ * in. */
+ScrDyn *scr_webstream_readable_over_opts(const ScrWebStreamSource *source, void *ctx,
+                                         ScrDyn *strategy);
+/* The same source as Node's type: "bytes" stream: a BYOB reader hands the
+ * stream its own view and the source's chunks are written into it, with the
+ * controller's auto-allocated reads asked for 16 KiB at a time. ctx's
+ * reference moves in. */
+ScrDyn *scr_webstream_bytes_over(const ScrWebStreamSource *source, void *ctx);
 /* Installs the web stream classes (webstream.install): a program whose
  * JavaScript uses a ReadableStream member the fetch unit's streams lack
  * calls it at startup, which links the classes that fetch bodies then
@@ -272,5 +346,55 @@ void scr_webstream_install(void);
 ScrDyn *scr_webstream_class(double kind);
 /* `value instanceof <class>` for those classes (value borrowed). */
 bool scr_webstream_instanceof(ScrDyn *value, double kind);
+/* `ReadableStream.from(iterable)` (webstream.from): the class's static,
+ * which steps a synchronous or asynchronous iterable, a compiled generator
+ * among them; +1. The call also counts as a runtime iterator step, so a
+ * program that passes a generator here registers its member getters. */
+ScrDyn *scr_webstream_from(ScrDyn *iterable);
+/* node:stream/web's ReadableStreamTee(stream[, cloneForBranch2])
+ * (webstream.tee): the two branches of the default tee, the second reading
+ * a structuredClone of each chunk when cloneForBranch2 is truthy; an array
+ * of the two streams (+1), or NULL with Node's argument TypeError pending. */
+ScrDyn *scr_ws_tee_call(ScrDyn *stream, ScrDyn *clone);
+/* A TransformStream whose transformer callbacks are native: the web
+ * compression streams' zlib transform, flush and cancel (scr_webstreams.c).
+ * Each callback runs with `state` (a box made with retain/release/trace) as
+ * its capture. `resume`, when given, runs on the readable side's pull: the
+ * point a native transformer may enqueue its next output chunk. A NULL
+ * cancel leaves Node's default; +1 box, or NULL with the exception pending. */
+ScrDyn *scr_webstream_native_transform(ScrDynThunk transform, ScrDynThunk flush, ScrDynThunk cancel,
+                                       void *state, void *(*retain)(void *), void (*release)(void *),
+                                       void (*trace)(void *, ScrTraceVisit, void *),
+                                       bool (*resume)(void *));
+/* The transform box's readable and writable streams (+1). */
+ScrDyn *scr_webstream_transform_readable(ScrDyn *transform);
+ScrDyn *scr_webstream_transform_writable(ScrDyn *transform);
+/* Enqueues `chunk` on the controller argument a transformer callback
+ * received. False with the exception pending when it is not a
+ * TransformStreamDefaultController. */
+bool scr_webstream_controller_enqueue(ScrDyn *controller, ScrDyn *chunk);
+/* Whether the transform's readable side has an outstanding read request,
+ * which a native transformer's next chunk can satisfy. */
+bool scr_webstream_controller_has_request(ScrDyn *controller);
+/* Settles the pull a native transformer's enqueue satisfied directly (the
+ * chunk went to a waiting reader instead of the readable queue). */
+void scr_webstream_controller_pull_done(ScrDyn *controller);
+/* The transform's readable queue size in the strategy's units (the queued
+ * chunk count for a strategy without a size function). */
+double scr_webstream_controller_queue_size(ScrDyn *controller);
+/* A native transformer enqueued output with no pending read: the writable
+ * side must not park the next write for a reader that may never come (Node's
+ * compression streams keep their two sides independent). */
+void scr_webstream_controller_clear_write_backpressure(ScrDyn *controller);
+/* Errors both sides of the transform with `error`, the way a rejecting
+ * transform callback does; for a native transformer's asynchronous
+ * failure. */
+void scr_webstream_controller_fail(ScrDyn *controller, ScrDyn *error);
+/* CompressionStream and DecompressionStream (scr_webstream_compress.c):
+ * the class constructor webstream.compressClass reads, and the brand test
+ * webstream.compressInstanceOf runs. Their kinds are the last two in the
+ * frontend's WEB_STREAM_CLASSES order. */
+ScrDyn *scr_webstream_compress_class(double kind);
+bool scr_webstream_compress_instanceof(ScrDyn *value, double kind);
 
 #endif /* SCR_GENERATOR_H */

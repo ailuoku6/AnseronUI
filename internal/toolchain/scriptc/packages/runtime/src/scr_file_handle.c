@@ -22,8 +22,26 @@
 #ifndef O_BINARY
 #define O_BINARY 0
 #endif
+/* A non-blocking open is a POSIX FIFO guarantee the callers below rely on
+ * (the flag has no effect on a regular file or a directory); the Windows
+ * CRT, which has no O_NONBLOCK, keeps the plain flag. */
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
 #ifndef O_SYNC
 #define O_SYNC 0
+#endif
+/* The descriptor a Blob keeps must not survive an exec: a child spawned
+ * between the open and a later fcntl would inherit it. O_CLOEXEC (POSIX) and
+ * the Windows CRT's _O_NOINHERIT are part of the open itself, so no window
+ * exists; a platform with neither keeps the caller's fcntl-based close-on-
+ * exec. */
+#if defined(_WIN32) && defined(_O_NOINHERIT)
+#define SCR_FILE_HANDLE_NOINHERIT _O_NOINHERIT
+#elif defined(O_CLOEXEC)
+#define SCR_FILE_HANDLE_NOINHERIT O_CLOEXEC
+#else
+#define SCR_FILE_HANDLE_NOINHERIT 0
 #endif
 
 /* One shared mutable descriptor slot gives aliases Node's close/fd behavior.
@@ -35,6 +53,7 @@ struct ScrFileHandle {
   /* Node's kRefs: the handle itself counts 1, every stream over it one
    * more. close() resolves once the count reaches zero. */
   size_t refs;
+  bool locked; /* readableWebStream opened a stream on it */
   ScrFileHandleHook *hooks; /* 'close' listeners (the streams' close()) */
   ScrPromise *close_wait;   /* close() waiting for the streams, or NULL */
 };
@@ -248,6 +267,28 @@ ScrFileHandle *scr_file_handle_open(ScrStr *path, ScrStr *flags, double mode) {
   return h;
 }
 
+/* A read-only open that cannot park the event loop on a FIFO's writer and
+ * that a child can never inherit. fs.openAsBlob keeps this descriptor for
+ * the Blob's life, so the non-blocking flag needs no clearing: opening a
+ * FIFO without a writer answers at once instead of waiting, as Node's open
+ * does off the event loop. A regular file, a directory and a device open the
+ * same way. */
+ScrFileHandle *scr_file_handle_open_read_only_nonblocking(ScrStr *path) {
+  scr_file_handle_dyn_install();
+  if (!scr_file_handle_path_valid(path)) return NULL;
+  int fd = open(path->data, O_RDONLY | O_NONBLOCK | O_BINARY | SCR_FILE_HANDLE_NOINHERIT);
+  if (fd < 0) {
+    scr_fs_throw(errno, "open", path);
+    return NULL;
+  }
+  ScrFileHandle *h = calloc(1, sizeof(ScrFileHandle));
+  if (!h) scr_trap("scriptc: out of memory\n");
+  h->rc = 1;
+  h->fd = fd;
+  h->refs = 1;
+  return h;
+}
+
 ScrFileHandle *scr_file_handle_retain(ScrFileHandle *h) {
   if (h->rc != SIZE_MAX) h->rc++;
   return h;
@@ -339,6 +380,10 @@ int scr_file_handle_stream_unref(ScrFileHandle *h) {
   if (p) scr_promise_release(p);
   return fd;
 }
+
+
+bool scr_file_handle_is_locked(const ScrFileHandle *h) { return h->locked; }
+void scr_file_handle_lock(ScrFileHandle *h) { h->locked = true; }
 
 ScrFileHandleHook *scr_file_handle_on_close(ScrFileHandle *h, void (*fn)(void *ctx), void *ctx) {
   ScrFileHandleHook *k = malloc(sizeof *k);
@@ -450,6 +495,37 @@ void scr_file_handle_write_file_bytes(ScrFileHandle *h, ScrBytes *data) {
                             data->len * scr_bytes_elem_size(data->elem));
 }
 
+/* FileHandle.writeFile over a checked data argument: a string or any
+ * Buffer/TypedArray/DataView, whose bytes are written as they are. */
+/* A string written with the encoding the record named: utf8 (and the
+ * absent default) copies its bytes, every other name encodes them, so the
+ * checked-dynamic path writes what the statically-string path writes. */
+static void scr_file_handle_write_str_encoded(ScrFileHandle *h, ScrStr *data, ScrStr *encoding) {
+  if (encoding->len == 0 || scr_bytes_encoding_is_utf8(encoding)) {
+    scr_file_handle_write_file(h, data);
+    return;
+  }
+  ScrBytes *bytes = scr_bytes_from_str(data, encoding);
+  if (bytes) {
+    scr_file_handle_write_file_bytes(h, bytes);
+    scr_bytes_release(bytes);
+  }
+}
+
+static void scr_file_handle_write_file_data(ScrFileHandle *h, const ScrDyn *data,
+                                            ScrStr *encoding) {
+  if (data->kind == SCR_DYN_STR) {
+    scr_file_handle_write_str_encoded(h, data->v.str, encoding);
+    return;
+  }
+  if (data->kind == SCR_DYN_BYTES) {
+    scr_file_handle_write_file_bytes(h, data->v.bytes);
+    return;
+  }
+  scr_dyn_arg_type_fail("data", "of type string or an instance of Buffer, TypedArray, or DataView",
+                        data);
+}
+
 ScrStats *scr_file_handle_stat(ScrFileHandle *h) {
   if (!scr_file_handle_require_open(h)) return NULL;
   int err = 0;
@@ -498,6 +574,11 @@ ScrPromise *scr_file_handle_chmod_promise(ScrFileHandle *h, double mode) {
   return scr_promise_settled_void();
 }
 
+ScrPromise *scr_file_handle_chown_promise(ScrFileHandle *h, double uid, double gid) {
+  if (scr_file_handle_require_open(h)) scr_fs_fchown((double)h->fd, uid, gid);
+  return scr_promise_settled_void();
+}
+
 ScrPromise *scr_file_handle_utimes_promise(ScrFileHandle *h, const ScrDyn *atime, const ScrDyn *mtime) {
   if (scr_file_handle_require_open(h)) {
     double access = scr_fs_timestamp_value(atime, "atime");
@@ -521,8 +602,10 @@ double scr_file_handle_writev(ScrFileHandle *h, ScrArr *buffers, double position
 
 ScrPromise *scr_file_handle_read_file_promise(ScrFileHandle *h,
                                               ScrStr *encoding) {
-  (void)encoding;
-  return scr_promise_settled_str(scr_file_handle_read_file(h));
+  /* Node checks the handle before it validates the options, then decodes
+   * the bytes with the encoding the record named (utf8 by default). */
+  if (!scr_file_handle_require_open(h)) return scr_promise_settled_str(NULL);
+  return scr_promise_settled_str(scr_fs_read_fd_encoded((double)h->fd, encoding));
 }
 
 ScrPromise *scr_file_handle_read_file_bytes_promise(ScrFileHandle *h,
@@ -533,19 +616,38 @@ ScrPromise *scr_file_handle_read_file_bytes_promise(ScrFileHandle *h,
                                  &scr_bytes_release_v, NULL);
 }
 
+/* The write family's shared front: Node checks the handle, then validates
+ * the encoding name (getOptions runs assertEncoding whatever the data
+ * kind), and only then writes. The name selects the codec for string data
+ * and has no effect on bytes; utf8 (and the absent default) copies the
+ * string's bytes without an intermediate Buffer. */
+static bool scr_file_handle_write_encoding_ok(ScrFileHandle *h, ScrStr *encoding) {
+  if (!scr_file_handle_require_open(h)) return false;
+  scr_fs_check_read_encoding(encoding);
+  return !scr_exc_pending();
+}
+
 ScrPromise *scr_file_handle_write_file_promise(ScrFileHandle *h,
                                                ScrStr *data,
                                                ScrStr *encoding) {
-  (void)encoding; /* frontend admits utf8 only; evaluation is observable */
-  scr_file_handle_write_file(h, data);
+  if (!scr_file_handle_write_encoding_ok(h, encoding)) return scr_promise_settled_void();
+  scr_file_handle_write_str_encoded(h, data, encoding);
   return scr_promise_settled_void();
 }
 
 ScrPromise *scr_file_handle_write_file_bytes_promise(ScrFileHandle *h,
                                                      ScrBytes *data,
                                                      ScrStr *encoding) {
-  (void)encoding;
+  if (!scr_file_handle_write_encoding_ok(h, encoding)) return scr_promise_settled_void();
   scr_file_handle_write_file_bytes(h, data);
+  return scr_promise_settled_void();
+}
+
+ScrPromise *scr_file_handle_write_file_data_promise(ScrFileHandle *h,
+                                                    const ScrDyn *data,
+                                                    ScrStr *encoding) {
+  if (!scr_file_handle_write_encoding_ok(h, encoding)) return scr_promise_settled_void();
+  scr_file_handle_write_file_data(h, data, encoding);
   return scr_promise_settled_void();
 }
 
@@ -553,6 +655,37 @@ ScrPromise *scr_file_handle_stat_promise(ScrFileHandle *h) {
   ScrStats *st = scr_file_handle_stat(h);
   return scr_promise_settled_ref(st, &scr_stats_retain_v,
                                  &scr_stats_release_v, NULL);
+}
+
+/* FileHandle.stat(options): Node reads bigint before the stat (a throwing
+ * getter rejects), and the call's type names the member table. */
+/* The bigint member read Node's getOptions performs before FileHandle.stat:
+ * a getter runs (its throw rejects), and the value itself is not needed
+ * because the call's own type names the member table. */
+static void scr_fh_read_bigint(const ScrDyn *options) {
+  /* undefined is the absent option; null is Node's TypeError (it reads
+   * bigint off the value, so a null options throws the property-read
+   * TypeError and rejects). */
+  if (options == NULL || options->kind == SCR_DYN_UNDEF) return;
+  ScrStr *name = scr_str_new("bigint", 6);
+  ScrDyn *boxed = scr_dyn_new_str(name);
+  scr_str_release(name);
+  ScrDyn *subject = (ScrDyn *)options;
+  ScrDyn *value = scr_dyn_reflect_get(subject, boxed, subject);
+  scr_dyn_release(boxed);
+  if (value != NULL) scr_dyn_release(value);
+}
+
+ScrPromise *scr_file_handle_stat_opts_promise(ScrFileHandle *h,
+                                              const ScrDyn *options) {
+  /* Node validates the descriptor before the options: a closed handle
+   * rejects EBADF and the bigint member is never read. */
+  if (h->fd < 0) return scr_file_handle_stat_promise(h);
+  scr_fh_read_bigint(options);
+  /* A hostile options value (a primitive, a throwing getter) rejects the
+   * promise; it must not answer a NULL the await would crash on. */
+  if (scr_exc_pending()) return scr_promise_rejected_pending();
+  return scr_file_handle_stat_promise(h);
 }
 
 /* The checked boundary retains the shared descriptor slot. Statically
@@ -577,7 +710,7 @@ static ScrDyn *scr_file_handle_dyn_invoke(
   }
   static const char msg[] =
       "FileHandle method calls through an 'unknown' value are not supported yet — narrow the value to FileHandle first";
-  scr_throw_error_msg(SCR_ERR_ERROR, msg, sizeof msg - 1);
+  scr_throw_error_msg_code(SCR_ERR_ERROR, msg, sizeof msg - 1, "SC2020");
   return NULL;
 }
 

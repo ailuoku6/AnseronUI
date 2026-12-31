@@ -8,7 +8,7 @@ import {
   finishRuntimeCall,
   nullableReference,
   ptr,
-  caBytes,
+  caBytesTagged,
   rawBytes,
   requestHandler,
 } from "./lib-abi.js";
@@ -98,6 +98,10 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
       ]);
     case "tls.createSecureContextDyn":
       return finishRuntimeCall(host, e, "scr_tls_create_secure_context_dyn", a);
+    case "tls.checkServerIdentity":
+      // (hostname, cert) → Error | undefined; may throw the alt-name
+      // format error from its parser.
+      return finishRuntimeCall(host, e, "scr_tls_check_server_identity", [a[0]!, a[1]!]);
     case "tls.pemDyn":
       return finishRuntimeCall(host, e, "scr_tls_pem_from_dyn", [
         a[0]!,
@@ -105,10 +109,20 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
       ]);
     case "tls.sockAuthorized":
       return finishRuntimeCall(host, e, "scr_tls_sock_authorized", a);
+    case "tls.sockIsSessionReused":
+      return finishRuntimeCall(host, e, "scr_tls_sock_is_session_reused", a);
+    case "tls.sockSetSession":
+      return finishRuntimeCall(host, e, "scr_tls_sock_set_session", a);
     case "tls.sockGetProtocol":
       return finishRuntimeCall(host, e, "scr_tls_sock_get_protocol", a);
     case "tls.sockGetCipher":
       return finishRuntimeCall(host, e, "scr_tls_sock_get_cipher", a);
+    case "tls.sockGetTlsTicket":
+      return finishRuntimeCall(host, e, "scr_tls_sock_get_tls_ticket", a);
+    case "tls.sockEphemeralKeyInfo":
+      return finishRuntimeCall(host, e, "scr_tls_sock_ephemeral_key_info", a);
+    case "tls.sockSetMaxFragment":
+      return finishRuntimeCall(host, e, "scr_tls_sock_set_max_fragment", a);
     case "tls.sockAlpnProtocol":
       return finishRuntimeCall(host, e, "scr_tls_sock_alpn_protocol", a);
     case "tls.serverAddContext":
@@ -117,6 +131,10 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
       return finishRuntimeCall(host, e, "scr_tls_server_add_context", [a[0]!, a[1]!, ptr(), a[2]!]);
     case "tls.serverSetSecureContext":
       return finishRuntimeCall(host, e, "scr_tls_server_set_secure_context", a);
+    case "tls.serverGetTicketKeys":
+      return finishRuntimeCall(host, e, "scr_tls_server_get_ticket_keys", a);
+    case "tls.serverSetTicketKeys":
+      return finishRuntimeCall(host, e, "scr_tls_server_set_ticket_keys", a);
     case "tls.serverOnClientError": {
       // (err, tlsSocket) listeners by arity: the adapter retains what the
       // listener takes.
@@ -144,9 +162,30 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
     case "tls.connectCb":
       if (args[3] !== undefined) host.toHeap(args[3]);
       return finishRuntimeCall(host, e, "scr_tls_connect_dyn", [...a.slice(0, 3), a[3] ?? ptr()]);
+    case "tls.connectPath": {
+      // The slot holds the callback, or a dyn undefined for the form
+      // without one (the C side takes a null closure then).
+      const hasCb = args[2] !== undefined && e.args[2]!.type.kind === "func";
+      if (hasCb) host.toHeap(args[2]!);
+      return finishRuntimeCall(host, e, "scr_tls_connect_path", [
+        a[0]!,
+        a[1]!,
+        hasCb ? a[2]! : ptr(),
+      ]);
+    }
     case "tls.sockOnSecureConnect":
       host.toHeap(args[1]!);
       return finishRuntimeCall(host, e, "scr_tls_sock_on_secure_connect", a);
+    case "tls.sockDynMember":
+      return finishRuntimeCall(host, e, "scr_tls_sock_dyn_member", a);
+    case "tls.sockExportKeyingMaterial":
+      return finishRuntimeCall(host, e, "scr_tls_sock_export_keying_material", a);
+    case "tls.serverIs":
+      return finishRuntimeCall(host, e, "scr_net_server_is_tls", a);
+    case "tls.serverIsDyn":
+      return finishRuntimeCall(host, e, "scr_tls_server_is_dyn", a);
+    case "tls.sockDisableRenegotiation":
+      return finishRuntimeCall(host, e, "scr_tls_sock_disable_renegotiation", a);
     case "tls.sockOnSecure":
       host.toHeap(args[1]!);
       return finishRuntimeCall(host, e, "scr_tls_sock_on_secure", a);
@@ -154,6 +193,36 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
       return finishRuntimeCall(host, e, "scr_tls_wrap_socket", [a[0]!, a[1]!, ptr()]);
     case "tls.wrapSocketCtx":
       return finishRuntimeCall(host, e, "scr_tls_wrap_socket", a);
+    case "tls.sockOnKeylog": {
+      const cb = args[1]!,
+        type = callbackType(cb);
+      const adapter =
+        type.params.length === 0
+          ? "scr_net_data_thunk0"
+          : type.params[0]!.kind === "dyn"
+            ? "scr_net_data_thunk_dyn"
+            : "scr_net_data_thunk_bytes";
+      return finishRuntimeCall(host, e, "scr_tls_sock_on_keylog", [
+        a[0]!,
+        ...callbackAdapter(host, cb, adapter, ["ptr", "ptr"]),
+        a[2]!,
+      ]);
+    }
+    case "tls.serverOnKeylog": {
+      const cb = args[1]!,
+        type = callbackType(cb);
+      const adapter =
+        type.params.length === 0
+          ? "scr_net_data_thunk0"
+          : type.params[0]!.kind === "dyn"
+            ? "scr_net_data_thunk_dyn"
+            : "scr_net_data_thunk_bytes";
+      return finishRuntimeCall(host, e, "scr_tls_server_on_keylog", [
+        a[0]!,
+        ...callbackAdapter(host, cb, adapter, ["ptr", "ptr"]),
+        a[2]!,
+      ]);
+    }
     case "tls.sockOnSession": {
       const cb = args[1]!,
         type = callbackType(cb);
@@ -165,7 +234,7 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
             : "scr_net_data_thunk_bytes";
       return finishRuntimeCall(host, e, "scr_tls_sock_on_session", [
         a[0]!,
-        ...callbackAdapter(host, cb, adapter, ["ptr", "ptr", "ptr"]),
+        ...callbackAdapter(host, cb, adapter, ["ptr", "ptr"]),
         a[2]!,
       ]);
     }
@@ -185,7 +254,7 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
             );
       return finishRuntimeCall(host, e, "scr_https_request_agent", [
         ...a.slice(0, 8),
-        ...caBytes(host, args[8]!),
+        ...caBytesTagged(host, args[8]!),
         a[9]!,
         ...handler,
       ]);
@@ -205,7 +274,7 @@ export function emitTlsLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlValu
               ["ptr", "ptr"],
             );
       // Evaluate arguments once before selecting which transport consumes the callback.
-      const pem = caBytes(host, args[9]!);
+      const pem = caBytesTagged(host, args[9]!);
       const B = host.B,
         tls = B.newLabel("request.tls"),
         plain = B.newLabel("request.plain"),

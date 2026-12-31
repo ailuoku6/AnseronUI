@@ -1,0 +1,6 @@
+{
+ "order": [
+  "<repo>/tests/diagnostics/tsconfig-legacy-decorators/main.ts"
+ ],
+ "diags": []
+}

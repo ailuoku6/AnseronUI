@@ -23,10 +23,15 @@ typedef void (*ScrH2SessionErrorFn)(ScrClosure *cb, ScrStr *msg,
 
 typedef void (*ScrH2StreamFn)(ScrClosure *cb, ScrH2Stream *st, ScrArr *pairs, double flags); /* st, pairs +1 */
 typedef void (*ScrH2RespFn)(ScrClosure *cb, ScrArr *pairs, double status, double flags);     /* pairs +1 */
+typedef void (*ScrH2PairsFn)(ScrClosure *cb, ScrArr *pairs, double flags);                  /* pairs +1 */
 typedef void (*ScrH2SessionFn)(ScrClosure *cb, ScrH2Session *sess);                          /* sess +1 */
 typedef void (*ScrH2ConnectFn)(ScrClosure *cb, ScrH2Session *sess, ScrNetSocket *sock);      /* both +1; sock nullable */
-typedef void (*ScrH2GoawayFn)(ScrClosure *cb, double code, double last);
+typedef void (*ScrH2GoawayFn)(ScrClosure *cb, double code, double last,
+                              ScrBytes *opaque /*borrowed, NULL = none*/);
 typedef void (*ScrH2SettingsFn)(ScrClosure *cb, ScrDyn *settings /*+1*/);
+typedef void (*ScrH2AltsvcFn)(ScrClosure *cb, ScrStr *alt /*+1*/, ScrStr *origin /*+1*/,
+                              double stream_id);
+typedef void (*ScrH2OriginFn)(ScrClosure *cb, ScrArr *origins /*+1*/);
 
 ScrH2Session *scr_http2_session_retain(ScrH2Session *s);
 void scr_http2_session_release(ScrH2Session *s);
@@ -42,7 +47,11 @@ void scr_http2_stream_release_v(void *p);
 ScrNetServer *scr_http2_create_server(void); /* +1 */
 /* createServer(handler): the eager (req, res) COMPAT handler — the first
  * 'request' listener (Http2ServerRequest/Response over h2 streams). */
-ScrNetServer *scr_http2_create_server_req(ScrClosure *handler /*moves*/, ScrHttpReqFn fn); /* +1 */
+ScrNetServer *scr_http2_create_server_req(ScrClosure *handler /*moves*/, ScrHttpReqFn fn);
+/* createServer(options[, handler]) with settings.enableConnectProtocol. */
+ScrNetServer *scr_http2_create_server_opts(bool enable_connect_protocol);
+ScrNetServer *scr_http2_create_server_req_opts(ScrClosure *handler /*moves*/,
+                                                ScrHttpReqFn fn, bool enable_connect_protocol); /* +1 */
 /* The REAL h2-over-TLS server (http2.createSecureServer({ cert, key })):
  * the same session machinery behind an mbedTLS handshake whose ALPN
  * advertises h2 alone — protocol-identical after establishment. */
@@ -63,7 +72,19 @@ ScrNetServer *scr_http2_create_secure_server_dyn(const struct ScrDyn *opts /*bor
 bool scr_tls_srv_opts_walk(const struct ScrDyn *opts, const char *api, ScrBytes **cert_out, ScrBytes **key_out);
 void scr_http2_server_on_stream(ScrNetServer *s, ScrClosure *cb /*moves*/, ScrH2StreamFn fn, bool once);
 void scr_http2_server_on_session(ScrNetServer *s, ScrClosure *cb /*moves*/, ScrH2SessionFn fn, bool once);
+/* server.setTimeout(msecs[, callback]) / server.on('timeout'): the value
+ * lives in the net server, the listeners in the h2 server context. */
+void scr_http2_server_on_timeout(ScrNetServer *srv, ScrClosure *cb /*moves*/, ScrH2SessionFn fn,
+                                 bool once);
+void scr_http2_server_set_timeout_cb(ScrNetServer *srv, double ms, ScrClosure *cb /*moves*/,
+                                     ScrH2SessionFn fn);
 
+/* http2.performServerHandshake(socket): a server session over an existing
+ * connected socket (the peer's prior-knowledge preface is expected), +1. */
+ScrH2Session *scr_http2_perform_server_handshake(ScrNetSocket *sock /*borrowed*/); /* may throw */
+/* performServerHandshake(socket, options): the literal evaluated, ignored. */
+ScrH2Session *scr_http2_perform_server_handshake_opts(ScrNetSocket *sock /*borrowed*/,
+                                                       const ScrDyn *opts /*borrowed*/);
 /* client — h2c prior knowledge for http authorities, the TLS transport
  * with ALPN ["h2"] for https ones (ca len 0 = the system anchors;
  * reject_unauthorized false disables the verify gate — the local-CA
@@ -74,15 +95,51 @@ ScrH2Session *scr_http2_connect(ScrStr *url /*borrowed*/, bool reject_unauthoriz
                                  ScrH2ConnectFn fn); /* +1 */
 /* end_stream: -1 = the method's payload-meaningless default, 0/1 explicit */
 ScrH2Stream *scr_http2_session_request(ScrH2Session *s, ScrArr *pairs /*borrowed, nullable*/,
-                                        double end_stream); /* +1; may throw */
+                                        double end_stream, bool wait_trailers); /* +1; may throw */
 
 /* session */
 void scr_http2_session_close(ScrH2Session *s, ScrClosure *cb /*moves, nullable*/);
+/* serverhttp2session.altsvc(alt, originOrStream) and origin(...origins):
+ * the RFC 7838 / RFC 8336 frames. A numeric originOrStream rides that
+ * stream's ALTSVC frame; a string sends it on stream 0. */
+void scr_http2_session_altsvc(ScrH2Session *s, ScrStr *alt /*borrowed*/,
+                               const struct ScrDyn *origin_or_stream /*borrowed*/);
+void scr_http2_session_origin(ScrH2Session *s, ScrArr *origins /*borrowed*/);
+void scr_http2_session_on_altsvc(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrH2AltsvcFn fn,
+                                  bool once);
+void scr_http2_session_on_origin(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrH2OriginFn fn,
+                                  bool once);
+void scr_http2_altsvc_thunk3(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id);
+void scr_http2_altsvc_thunk2(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id);
+void scr_http2_altsvc_thunk1(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id);
+void scr_http2_altsvc_thunk0(ScrClosure *cb, ScrStr *alt, ScrStr *origin, double stream_id);
+void scr_http2_origin_thunk(ScrClosure *cb, ScrArr *origins);
+void scr_http2_origin_thunk0(ScrClosure *cb, ScrArr *origins);
 void scr_http2_session_destroy(ScrH2Session *s);
+/* setLocalWindowSize(windowSize): validated, then a no-op (Node 24). */
+void scr_http2_session_set_local_window_size(ScrH2Session *s, double window_size);
 void scr_http2_session_on_close(ScrH2Session *s, ScrClosure *cb /*moves*/, bool once);
+/* The session's 'timeout' (the socket's idle timer, forwarded), and
+ * setTimeout(msecs[, callback]) — the callback a once listener. */
+void scr_http2_session_on_timeout(ScrH2Session *s, ScrClosure *cb /*moves*/, bool once);
+void scr_http2_session_set_timeout(ScrH2Session *s, double msecs);
+void scr_http2_session_set_timeout_cb(ScrH2Session *s, double msecs, ScrClosure *cb /*moves*/);
+/* session.ref()/unref(): the underlying socket's loop reference. */
+void scr_http2_session_set_ref(ScrH2Session *s, bool ref);
+void scr_http2_session_ref(ScrH2Session *s);
+void scr_http2_session_unref(ScrH2Session *s);
+/* session.goaway([code][, lastStreamID][, opaqueData]): an explicit GOAWAY
+ * frame; a zero or negative lastStreamID is the last processed peer
+ * stream (Node's default), opaqueData appends to the frame. */
+void scr_http2_session_goaway(ScrH2Session *s, double code, double last_stream_id,
+                              ScrBytes *opaque /*borrowed, nullable*/);
 void scr_http2_session_on_error(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrChildErrFn fn, bool once);
 void scr_http2_server_on_session_error(ScrNetServer *s, ScrClosure *cb /*moves*/,
                                        ScrH2SessionErrorFn fn, bool once);
+/* The Expect: 100-continue listeners; the first one also places the
+ * compatibility dispatch among the 'stream' listeners. */
+void scr_http2_server_on_check_continue(ScrNetServer *s, ScrClosure *cb /*moves*/,
+                                         ScrHttpReqFn fn, bool once);
 void scr_http2_session_error_thunk0(ScrClosure *cb, ScrStr *msg, ScrH2Session *session);
 void scr_http2_session_error_thunk1(ScrClosure *cb, ScrStr *msg, ScrH2Session *session);
 void scr_http2_session_error_thunk2(ScrClosure *cb, ScrStr *msg, ScrH2Session *session);
@@ -99,12 +156,20 @@ void scr_http2_session_on_settings(ScrH2Session *s, ScrClosure *cb /*moves*/, Sc
 ScrDyn *scr_http2_session_settings_get(ScrH2Session *s, bool local); /* +1 */
 bool scr_http2_session_pending_settings_ack(ScrH2Session *s);
 ScrDyn *scr_http2_get_default_settings(void); /* +1 */
+ScrBytes *scr_http2_get_packed_settings(const ScrDyn *settings /*borrowed, nullable*/); /* +1; may throw */
+ScrDyn *scr_http2_get_unpacked_settings(ScrBytes *buf /*borrowed*/); /* +1; may throw */
 void scr_http2_settings_thunk(ScrClosure *cb, ScrDyn *settings);
 void scr_http2_settings_thunk0(ScrClosure *cb, ScrDyn *settings);
 void scr_http2_session_settings_dyncb(ScrH2Session *s, const ScrDyn *settings /*borrowed*/,
                                        const ScrDyn *cb /*borrowed*/);
 void scr_http2_session_on_settings_dyn(ScrH2Session *s, const ScrDyn *cb /*borrowed*/,
                                         bool once, bool local);
+/* ping([payload, ]callback) with a dynamic (err, duration, payload)
+ * callback; 'ping' listeners receive the peer's eight bytes. May throw. */
+void scr_http2_session_ping(ScrH2Session *s, ScrBytes *payload /*borrowed, nullable*/,
+                            const ScrDyn *cb /*borrowed*/);
+void scr_http2_session_on_ping(ScrH2Session *s, ScrClosure *cb /*moves*/, ScrNetDataFn fn, bool once);
+bool scr_http2_session_connecting(ScrH2Session *s);
 bool scr_http2_session_closed(ScrH2Session *s);
 bool scr_http2_session_destroyed(ScrH2Session *s);
 bool scr_http2_session_encrypted(ScrH2Session *s);
@@ -114,6 +179,35 @@ ScrNetSocket *scr_http2_session_socket(ScrH2Session *s); /* +1, NULL after teard
 
 /* stream */
 void scr_http2_stream_respond(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/, bool end_stream);
+/* respondWithFile/respondWithFD: the open/fstat/statCheck run on a turn of
+ * their own (Node's fs callbacks), then the file's bytes (offset, length;
+ * -1 = from the start / to EOF) stream as the peer's windows open, with
+ * END_STREAM (deferred for waitForTrailers). A failed open/stat reports
+ * the fs error on the stream; a failed descriptor read resets it with
+ * NGHTTP2_INTERNAL_ERROR, as Node does. `check` moves in (nullable). */
+void scr_http2_stream_respond_with_file(ScrH2Stream *st, ScrStr *path /*borrowed*/,
+                                       ScrArr *pairs /*borrowed, nullable*/, double offset,
+                                       double length, bool wait_trailers,
+                                       ScrDyn *check /*borrowed, nullable*/,
+                                       ScrDyn *on_error /*borrowed, nullable*/);
+void scr_http2_stream_respond_with_fd(ScrH2Stream *st, double fd, ScrArr *pairs /*borrowed, nullable*/,
+                                      double offset, double length, bool wait_trailers,
+                                      ScrDyn *check /*borrowed, nullable*/,
+                                      ScrDyn *on_error /*borrowed, nullable*/);
+/* respond(headers, { endStream, waitForTrailers }): a waiting response's
+ * HEADERS carries no END_STREAM; the trailer block ends the stream after
+ * 'wantTrailers'. */
+void scr_http2_stream_respond_wait(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/,
+                                    bool end_stream, bool wait_trailers);
+/* additionalHeaders(headers): a 1xx informational block (no END_STREAM);
+ * sendTrailers(headers): the trailer block, which ends the stream. Both
+ * throw Node's errors when the stream or the response state forbids them. */
+void scr_http2_stream_additional_headers(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/);
+void scr_http2_stream_send_trailers(ScrH2Stream *st, ScrArr *pairs /*borrowed, nullable*/);
+void scr_http2_stream_on_trailers(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool once);
+void scr_http2_stream_on_want_trailers(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool once);
+void scr_http2_stream_on_headers(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool once);
+void scr_http2_stream_on_continue(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool once);
 void scr_http2_stream_write_str(ScrH2Stream *st, ScrStr *data /*borrowed*/);
 void scr_http2_stream_write_bytes(ScrH2Stream *st, ScrBytes *data /*borrowed*/);
 void scr_http2_stream_end(ScrH2Stream *st);
@@ -128,6 +222,15 @@ void scr_http2_stream_pause(ScrH2Stream *st);
 void scr_http2_stream_on_data(ScrH2Stream *st, ScrClosure *cb /*moves*/, ScrNetDataFn fn, bool once);
 void scr_http2_stream_on_end(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool once);
 void scr_http2_stream_on_close(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool once);
+/* 'ready' (the stream initialized) and the stream's own idle timer. */
+void scr_http2_stream_on_ready(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool once);
+void scr_http2_stream_on_timeout(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool once);
+void scr_http2_stream_set_timeout(ScrH2Stream *st, double msecs);
+void scr_http2_stream_set_timeout_cb(ScrH2Stream *st, double msecs, ScrClosure *cb /*moves*/);
+/* priority(options): deprecated by RFC 9113 — warns DEP0194 once and ignores
+ * the options, as Node does. */
+void scr_http2_stream_priority(ScrH2Stream *st /*borrowed, nullable*/,
+                               const ScrDyn *opts /*borrowed, nullable*/);
 void scr_http2_stream_on_aborted(ScrH2Stream *st, ScrClosure *cb /*moves*/, bool once);
 void scr_http2_stream_on_error(ScrH2Stream *st, ScrClosure *cb /*moves*/, ScrChildErrFn fn, bool once);
 void scr_http2_stream_on_response(ScrH2Stream *st, ScrClosure *cb /*moves*/, ScrH2RespFn fn, bool once);
@@ -137,24 +240,52 @@ bool scr_http2_stream_destroyed(ScrH2Stream *st);
 bool scr_http2_stream_closed(ScrH2Stream *st);
 bool scr_http2_stream_aborted(ScrH2Stream *st);
 bool scr_http2_stream_pending(ScrH2Stream *st);
+/* END_STREAM rode the initial HEADERS block (no body followed). */
+bool scr_http2_stream_end_after_headers(ScrH2Stream *st);
+/* Bytes buffered for the writable side (flow-control withheld). */
+double scr_http2_stream_buffer_size(ScrH2Stream *st);
+/* Http2ServerRequest.authority/scheme pseudo-headers, +1 (NULL = absent). */
+ScrStr *scr_http2_req_authority(ScrHttpReq *r);
+ScrStr *scr_http2_req_scheme(ScrHttpReq *r);
+bool scr_http2_stream_headers_sent(ScrH2Stream *st);
+/* sentHeaders/sentInfoHeaders/sentTrailers as the dyn records the stream
+ * holds (undefined before a block was sent), and the state snapshot. */
+ScrDyn *scr_http2_stream_sent_headers(ScrH2Stream *st);
+ScrDyn *scr_http2_stream_sent_info_headers(ScrH2Stream *st);
+ScrDyn *scr_http2_stream_sent_trailers(ScrH2Stream *st);
+ScrDyn *scr_http2_stream_state(ScrH2Stream *st);
+bool scr_http2_req_complete(ScrHttpReq *r);
+/* Every value `name` has in a received pairs array, in order (the array a
+ * headers object holds for set-cookie). */
+ScrArr *scr_http2_pairs_values(ScrArr *pairs /*borrowed*/, ScrStr *name /*borrowed*/); /* +1 */
 ScrH2Session *scr_http2_stream_session(ScrH2Stream *st); /* +1 */
 
 /* the emitted-adapter thunks (arity + record-building live program-side) */
 void scr_http2_stream_thunk(ScrClosure *cb, ScrH2Stream *st, ScrArr *pairs, double flags);
 void scr_http2_resp_thunk(ScrClosure *cb, ScrArr *pairs, double status, double flags);
+/* The 'error' listener adapter for a stream that closed with a nonzero
+ * RST_STREAM code: Node's ERR_HTTP2_STREAM_ERROR, message unchanged. */
+void scr_http2_stream_err_thunk(ScrClosure *cb, ScrStr *msg);
 void scr_http2_session_thunk(ScrClosure *cb, ScrH2Session *sess);
 void scr_http2_session_thunk0(ScrClosure *cb, ScrH2Session *sess);
 void scr_http2_connect_thunk2(ScrClosure *cb, ScrH2Session *sess, ScrNetSocket *sock);
 void scr_http2_connect_thunk1(ScrClosure *cb, ScrH2Session *sess, ScrNetSocket *sock);
 void scr_http2_connect_thunk0(ScrClosure *cb, ScrH2Session *sess, ScrNetSocket *sock);
-void scr_http2_goaway_thunk2(ScrClosure *cb, double code, double last);
-void scr_http2_goaway_thunk1(ScrClosure *cb, double code, double last);
-void scr_http2_goaway_thunk0(ScrClosure *cb, double code, double last);
+void scr_http2_goaway_thunk3(ScrClosure *cb, double code, double last, ScrBytes *opaque);
+void scr_http2_goaway_thunk2(ScrClosure *cb, double code, double last, ScrBytes *opaque);
+void scr_http2_goaway_thunk1(ScrClosure *cb, double code, double last, ScrBytes *opaque);
+void scr_http2_goaway_thunk0(ScrClosure *cb, double code, double last, ScrBytes *opaque);
 
 void scr_net_sock_set_native_established(ScrNetSocket *s, ScrNetNativeEventFn fn);
 
 /* Registers the h2 session/stream dyn handle ops (the emitted main()
  * calls it when the unit is linked — the scr_net_dyn_install story). */
+/* Http2ServerResponse.statusMessage: always "" and a write warns once
+ * (RFC 7540 has no reason phrase). `value` was already evaluated. */
+void scr_http2_status_message_unsupported(ScrHttpRes *res /*borrowed*/,
+                                           const struct ScrDyn *value /*borrowed, nullable*/);
+void scr_http2_status_message_read(ScrHttpRes *res /*borrowed*/);
+
 void scr_http2_dyn_install(void);
 
 #ifdef SCR_RC_AUDIT
@@ -203,6 +334,10 @@ void scr_tls_fetch_client_wrap(ScrNetSocket *sock, void *ctx);
 void *scr_tls_fetch_tunnel_ctx(ScrStr *proxy_host /*borrowed*/, ScrStr *target_host /*borrowed, nullable*/,
                                const char *request, size_t len);
 void scr_tls_fetch_tunnel_wrap(ScrNetSocket *sock, void *ctx);
+/* Give back a transport context that never reached its socket: the fetch
+ * unit owns it until the wrap hook takes it. */
+void scr_tls_fetch_ctx_release(void *ctx);
+void scr_tls_fetch_tunnel_ctx_release(void *ctx);
 /* The loop-side registration (scr_async.c, always linked): `pending`
  * joins the exhaustion test (a live handle keeps the process alive, like
  * Node's active TCP handles), `dispatch` runs at every turn top like the

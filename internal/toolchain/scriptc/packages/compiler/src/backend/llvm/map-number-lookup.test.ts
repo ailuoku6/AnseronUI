@@ -81,11 +81,11 @@ function emitted(mod: IrModule, bits: 32 | 64): { work: string; module: string }
 test("iteration steps read the entries array inline on both ABIs", () => {
   for (const bits of [32, 64] as const) {
     const { work, module } = emitted(fixture(STRING, F64, "value"), bits);
-    // Field 8 is the entry count and 11 the entries array; a zero hash
+    // Field 5 is the entry count and 8 the entries array; a zero hash
     // (entry field 2) marks a tombstone.
     expect(module).toMatch(/^define internal ptr @sc_map_iter_entry\(ptr %m, double %i\)/m);
+    expect(module).toContain(`getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 5`);
     expect(module).toContain(`getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 8`);
-    expect(module).toContain(`getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 11`);
     expect(module).toContain(`getelementptr inbounds %ScrMapEntry, ptr %e, i32 0, i32 2`);
     expect(module).toContain(`%n = load i32, ptr %np`);
     // The walk's start comes from the runtime, which skips a deleted prefix.
@@ -175,7 +175,7 @@ test("hashed number-key lookups probe inline and call the runtime only for wide 
     expect(helper).toMatch(/br i1 %ix\d+, label %slot, label %slow\n/);
     expect(helper).not.toContain("dense.any");
     const hashed =
-      /^define internal ptr @sc_map_entry_f64_hashed\(ptr %m, double %k\) noinline [^]*?^}/m.exec(
+      /^define internal ptr @sc_map_entry_f64_hashed\(ptr %m, double %k\) align 64 noinline [^]*?^}/m.exec(
         module,
       )![0];
     // The SameValueZero key word (canonical NaN, +0 for -0) from integer
@@ -184,16 +184,16 @@ test("hashed number-key lookups probe inline and call the runtime only for wide 
     expect(hashed).not.toContain("fcmp");
     expect(hashed).toContain("mul i64 %x1, -7046029254386353131");
     // Filter (field 10) before the small-map scan of the entry count (field
-    // 8) only, and compact buckets (fields 13 and 14) tagged with the hash's
+    // 5) only, and compact buckets (fields 7 and 9) tagged with the hash's
     // top byte.
     expect(hashed).toContain("br i1 %linear, label %unbucketed, label %buckets");
     expect(hashed).toMatch(
-      /^unbucketed:\n[^]*i32 0, i32 16\n[^]*br i1 %indexed, label %miss, label %filter\n/m,
+      /^unbucketed:\n[^]*i32 0, i32 12\n[^]*br i1 %indexed, label %miss, label %filter\n/m,
     );
     expect(hashed).toContain("getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 10");
     expect(hashed).toContain(`load i32, ptr %nep`);
     expect(hashed).toContain(`load i32, ptr %nbp`);
-    expect(hashed).toContain("getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 14");
+    expect(hashed).toContain("getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 9");
     expect(hashed).toContain("and i32 %ht32, -16777216");
     expect(hashed).toContain(`icmp ugt ${sz} %nb, 16777216`);
     expect(hashed).toContain(
@@ -223,7 +223,7 @@ test("a key with an integer view tests the direct index on the integer", () => {
     // that double. The probe converts nothing itself (cvtsi2sd would wait
     // for its register's last value).
     const hashed =
-      /^define internal ptr @sc_map_entry_f64_hashed_int\(ptr %m, i64 %ki, double %k\) noinline [^]*?^}/m.exec(
+      /^define internal ptr @sc_map_entry_f64_hashed_int\(ptr %m, i64 %ki, double %k\) align 64 noinline [^]*?^}/m.exec(
         integral.module,
       )![0];
     expect(hashed).toContain("bitcast double %k to i64");
@@ -252,7 +252,7 @@ test("a lookup inside a loop calls the flavor that inlines the hashed probe", ()
     // They only read memory and always return, so a has() and get() of one
     // key merge before they are inlined.
     const helper = new RegExp(
-      `^define internal ptr @${name}\\.loop\\([^)]*\\) alwaysinline memory\\(read\\) nounwind willreturn [^]*?^}`,
+      `^define internal ptr @${name}\\.loop\\([^)]*\\) align 64 alwaysinline memory\\(read\\) nounwind willreturn [^]*?^}`,
       "m",
     ).exec(module)![0];
     const hashed =
@@ -260,7 +260,7 @@ test("a lookup inside a loop calls the flavor that inlines the hashed probe", ()
     expect(helper).toContain(`call ptr @${hashed}.loop(`);
     expect(module).toMatch(
       new RegExp(
-        `^define internal ptr @${hashed}\\.loop\\([^)]*\\) alwaysinline memory\\(read\\) nounwind willreturn `,
+        `^define internal ptr @${hashed}\\.loop\\([^)]*\\) align 64 alwaysinline memory\\(read\\) nounwind willreturn `,
         "m",
       ),
     );
@@ -357,7 +357,22 @@ function sizeFixture(): IrModule {
         returnType: map,
         loc,
         locals,
-        body: [{ kind: "return", value: ref("map", map), loc }],
+        // Two arms read the parameter, so neither is its last use and the
+        // result owns a retained copy (the inline retain path).
+        body: [
+          {
+            kind: "return",
+            value: {
+              kind: "ternary",
+              cond: { kind: "boolLit", value: true, type: BOOL, loc },
+              then: ref("map", map),
+              else_: ref("map", map),
+              type: map,
+              loc,
+            },
+            loc,
+          },
+        ],
       },
     ],
   };
@@ -372,9 +387,9 @@ test("Map.size and Map retains need no runtime call in release builds", () => {
       new RegExp(`^define internal [^\\n]*@sc_(?:b)?f_${name}(?:\\.i32)?\\([^]*?^}`, "m").exec(
         module,
       )![0];
-    // Field 9 is the live entry count (scr_map.h).
+    // Field 6 is the live entry count (scr_map.h).
     expect(module).toMatch(/^define internal double @sc_map_size\(ptr %m\)/m);
-    expect(module).toContain(`getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 9`);
+    expect(module).toContain(`getelementptr inbounds %ScrMapIx, ptr %m, i32 0, i32 6`);
     expect(fn("work")).toContain("call double @sc_map_size(");
     expect(module).not.toContain("call double @scr_map_size(");
     expect(fn("keep")).toContain("@sc_rc_retain_map(");

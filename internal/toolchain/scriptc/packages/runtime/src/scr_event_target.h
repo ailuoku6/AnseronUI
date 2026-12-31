@@ -28,6 +28,13 @@ typedef struct ScrEventTargetCore {
    * The instance holds the core, so this is a cycle the collector reclaims
    * through the scr_event_target_state_* helpers. NULL otherwise. */
   ScrDyn *self;
+  /* The owner's listener-change notification: the type of the listener
+   * that left the core (a MessagePort recomputes its loop reference only for
+   * its 'message' listeners, after any removal — a `{ once: true }` listener
+   * firing or an AbortSignal removing its listener included). NULL = the
+   * owner is not interested. */
+  void (*changed)(void *ctx, const ScrStr *type);
+  void *changed_ctx;
   double max_listeners;    /* 0 = no leak warning (AbortSignal) */
   bool warned;
   const char *cls;         /* the warning's target name ("EventTarget") */
@@ -40,8 +47,16 @@ typedef struct ScrEvent {
   ScrStr *type;
   ScrDyn *target;  /* +1, NULL until dispatched */
   ScrDyn *detail;  /* CustomEvent's detail, MessageEvent's data (+1); NULL for Event */
+  ScrStr *origin;       /* MessageEvent: owned */
+  ScrStr *last_event_id; /* MessageEvent: owned */
+  ScrDyn *ports;        /* MessageEvent: owned array, or NULL */
+  ScrDyn *source;       /* MessageEvent: the init dictionary's MessagePort, owned */
+  ScrStr *reason;       /* CloseEvent: owned */
+  ScrStr *error_message; /* ErrorEvent: owned */
+  ScrDyn *error;         /* ErrorEvent's error value: owned, or NULL */
+  int64_t code;         /* CloseEvent */
   double time_stamp;
-  bool custom, message, bubbles, cancelable, composed, trusted;
+  bool custom, message, close, error_event, was_clean, bubbles, cancelable, composed, trusted;
   bool default_prevented, propagation_stopped, stop, dispatching, in_passive;
   bool tracked;
   struct ScrEvent *tracked_prev, *tracked_next;
@@ -54,6 +69,11 @@ void scr_et_core_drop(ScrEventTargetCore *core);
  * value (borrowed — `this` for listeners and the events' target), args
  * borrowed. +1 result, or NULL with the exception pending. */
 ScrDyn *scr_et_add_listener(ScrEventTargetCore *core, ScrDyn *const *args, size_t argc);
+/* The same, answering the converted type's name (+1) when the listener was
+ * registered, and NULL when nothing was (an aborted signal, a null listener,
+ * a refused argument). */
+ScrDyn *scr_et_add_listener_named(ScrEventTargetCore *core, ScrDyn *const *args, size_t argc,
+                                  ScrStr **type);
 ScrDyn *scr_et_remove_listener(ScrEventTargetCore *core, ScrDyn *const *args, size_t argc);
 ScrDyn *scr_et_dispatch_event(ScrEventTargetCore *core, ScrDyn *self, ScrDyn *const *args, size_t argc);
 /* EventTarget.prototype's method `key` (addEventListener,
@@ -69,13 +89,25 @@ ScrDyn *scr_et_handler_get(ScrEventTargetCore *core, const char *type);
 void scr_et_handler_set(ScrEventTargetCore *core, const char *type, const ScrDyn *value);
 /* A trusted (isTrusted) Event handle of the given type, +1. */
 ScrDyn *scr_event_new_trusted(const char *type);
+/* An ErrorEvent handle (untrusted, as a WebSocket dispatch is) of type
+ * "error", with `message` and `error` (borrowed; may be NULL for
+ * undefined), +1. */
+ScrDyn *scr_event_new_error(const char *message, size_t message_len, ScrDyn *error);
+/* The trusted events a native emitter dispatches: a MessageEvent carrying
+ * `data` (borrowed) and a CloseEvent with its code, reason (borrowed) and
+ * wasClean flag. +1. */
+ScrDyn *scr_message_event_with(ScrDyn *data, bool trusted);
+ScrDyn *scr_close_event_with(int64_t code, ScrStr *reason, bool was_clean, bool trusted);
 /* new EventTarget() / new Event(type, options) / new CustomEvent(type,
  * options): `args` is the argument vector as one dyn array (borrowed).
  * +1 handle, or NULL with the exception pending. */
 ScrDyn *scr_event_target_new(void);
 ScrDyn *scr_event_new(ScrDyn *args);
 ScrDyn *scr_custom_event_new(ScrDyn *args);
-/* `v instanceof Event` (kind 0), `CustomEvent` (1), `EventTarget` (2). */
+ScrDyn *scr_message_event_new(ScrDyn *args);
+ScrDyn *scr_close_event_new(ScrDyn *args);
+/* `v instanceof Event` (kind 0), `CustomEvent` (1), `EventTarget` (2),
+ * `MessageEvent` (3), `CloseEvent` (4). */
 bool scr_event_is(const ScrDyn *v, double kind);
 /* The node:events helpers over EventTarget receivers: Node's
  * getEventListeners(target, type) answers +1, an array of the type's
@@ -110,21 +142,49 @@ extern SCR_TL ScrEventTargetCore *(*scr_et_signal_core_fn)(const ScrDyn *d, bool
  * which reaches the class's compiled methods. Without it a capsule's own
  * view answers. */
 void scr_event_handle_event_reader(ScrDyn *reader);
-/* BroadcastChannel's EventTarget side, which the worker events unit
- * reaches through this table (that unit links without this one): a core
- * of its own, dispatching a 'message' MessageEvent with the data, the
- * EventTarget methods (false: not one of them), and the on<type>
- * attributes. scr_et_broadcast_install sets the table (defined in
- * scr_json.c, which every program links). */
+/* BroadcastChannel's and MessagePort's EventTarget side, which the worker
+ * events unit reaches through this table (that unit links without this
+ * one): a core of its own, dispatching a 'message' MessageEvent with the
+ * data or another event value, the EventTarget methods (false: not one of
+ * them), and the on<type> attributes. scr_et_broadcast_install sets the
+ * table (defined in scr_json.c, which every program links). */
 typedef struct {
   ScrEventTargetCore *(*core_new)(const char *cls);
   void (*core_free)(ScrEventTargetCore *core);
   void (*dispatch_message)(ScrEventTargetCore *core, ScrDyn *self, ScrDyn *data);
+  /* a plain (untrusted) Event of the given type, as Node's MessagePort
+   * sends for 'close' */
+  void (*dispatch_type)(ScrEventTargetCore *core, ScrDyn *self, const char *type);
+  /* the type's listener count on the core (the on<type> attribute counts
+   * as one, as Node's port bookkeeping expects) */
+  double (*listener_count)(ScrEventTargetCore *core, const char *type);
+  /* Install the owner's removals notification (see ScrEventTargetCore.changed). */
+  void (*watch)(ScrEventTargetCore *core, void *ctx,
+                void (*changed)(void *ctx, const ScrStr *type));
   bool (*method)(ScrEventTargetCore *core, ScrDyn *self, const char *method, ScrDyn *const *args,
                  size_t argc, ScrDyn **out);
   ScrDyn *(*method_value)(const char *name, size_t length);
   ScrDyn *(*handler_get)(ScrEventTargetCore *core, const char *type);
   void (*handler_set)(ScrEventTargetCore *core, const char *type, const ScrDyn *value);
+  /* NodeEventTarget's listenerCount/removeAllListeners walk one map for the
+   * EventTarget and EventEmitter spellings, so the owner removes through the
+   * core too: every listener of `type` leaves, the on<type> attribute's
+   * registration with them (its stored value stays, as Node's does); a null
+   * `type` removes every listener of every type. The core's changed hook
+   * runs for each type that lost its last listener. */
+  void (*remove_all)(ScrEventTargetCore *core, const char *type);
+  /* Whether the type still has a map entry. A root outlives its last
+   * listener when that listener was consumed by firing (a `{ once: true }`
+   * listener) or the on<type> attribute was cleared by assignment, so
+   * eventNames() keeps reporting it until an explicit removal deletes the
+   * type, as Node's map does. */
+  bool (*has_type)(ScrEventTargetCore *core, const char *type);
+  /* addEventListener's DOM steps with the registered type's name handed back
+   * (+1 in *type) for the owner's listener order: the options are read first,
+   * an aborted signal returns before the type is touched, and the conversion
+   * happens once. */
+  ScrDyn *(*add_listener)(ScrEventTargetCore *core, ScrDyn *const *args, size_t argc,
+                          ScrStr **type);
 } ScrEtBroadcastOps;
 extern SCR_TL const ScrEtBroadcastOps *scr_et_broadcast_ops;
 void scr_et_broadcast_install(void);
@@ -136,6 +196,49 @@ extern SCR_TL ScrEventTargetCore *(*scr_et_broadcast_core_fn)(const ScrDyn *d);
 ScrDyn *scr_util_aborted(ScrDyn *signal, ScrDyn *resource);
 /* events.addAbortListener(signal, listener): +1 disposable, or NULL. */
 ScrDyn *scr_events_add_abort_listener(ScrDyn *signal, ScrDyn *listener);
+/* events.once(target, name) and events.once(target, name, options) over a
+ * receiver resolved at runtime: an EventTarget, an EventEmitter (a
+ * NodeEventTarget handle, through its own once()) or any other value.
+ * Never throw; +1, and every failure rejects the promise. */
+ScrPromise *scr_events_once_target(ScrDyn *target, ScrStr *name);
+ScrPromise *scr_events_once_target_signal(ScrDyn *target, ScrStr *name, ScrDyn *options);
+/* events.once's options argument: Node's validateObject(options, 'options')
+ * and validateAbortSignal(options.signal, 'options.signal'), in that order,
+ * with the signal property read between them. `options` NULL or undefined
+ * is the default (no options). Answers the signal +1 (undefined for the
+ * plain form), or NULL with the exception pending. */
+ScrDyn *scr_events_once_options(ScrDyn *options);
+/* events.on(emitter, name, options): the async iterator over a receiver's
+ * events, resolved at runtime (`recv`: any value, with `options` undefined
+ * when not passed) or from a receiver compiled as an emitter (`em`, its
+ * registry, with `recv` for the protocol's other members and pause()/
+ * resume()). Both validate Node's options ladder and throw on a bad
+ * option, signal, watermark or receiver; +1.
+ *
+ * `pause_fn`/`resume_fn` are the receiver's own methods as callable values
+ * (NULL when it has none): a compiled emitter's methods are not reachable
+ * through `recv`'s checked-dynamic view, which holds fields only, so the
+ * compiler hands them over and the watermark control calls them with the
+ * receiver as `this`. Without them the runtime reads the members from
+ * `recv` as Node does. */
+ScrDyn *scr_events_on(ScrDyn *recv, ScrDyn *name, ScrDyn *options);
+ScrDyn *scr_events_on_emitter(ScrEmitter *em, ScrDyn *recv, ScrDyn *pause_fn, ScrDyn *resume_fn,
+                              ScrDyn *name, ScrDyn *options);
+/* The same over a receiver compiled as an emitter whose typed emits invoke
+ * adapter closures: `boxer`/`error_boxer` are the compiler's conversions of
+ * the event's tuple and of 'error''s to a checked-dynamic argument array
+ * (+1, consumed), `adapter`/`inv` and `error_adapter`/`error_inv` the
+ * entries built from them (the closure's function pointer and its va_list
+ * shim). The close and abort listeners ignore the event's arguments. */
+ScrDyn *scr_events_on_typed(ScrEmitter *em, ScrDyn *recv, ScrDyn *pause_fn, ScrDyn *resume_fn,
+                            ScrDyn *name, ScrClosure *boxer, ScrClosure *error_boxer,
+                            void *adapter, ScrEeInvoke inv, void *error_adapter,
+                            ScrEeInvoke error_inv, ScrDyn *options);
+/* The fire entries the compiler's adapter declarations reach: the boxed
+ * event arguments (moves in) become the iterator's next value, or reject
+ * it for 'error'. */
+void scr_events_on_fire(ScrClosure *cb, ScrArr *args);
+void scr_events_on_error_fire(ScrClosure *cb, ScrArr *args);
 /* timers/promises setTimeout(delay, value, options) and setImmediate(value,
  * options) with options.signal (an undefined signal takes the plain form):
  * `value` is the already-resolved promise of the resolve value, borrowed.

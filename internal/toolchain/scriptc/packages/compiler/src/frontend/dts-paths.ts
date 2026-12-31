@@ -69,7 +69,14 @@ export function compilerOwnedFileName(file: string): string | null {
   for (const { from, to } of compilerOwnedFileRoots()) {
     if (path.startsWith(from)) return to + path.slice(from.length);
   }
-  for (const declaration of [ambientDtsPath(), overridesDtsPath(), fallbackDtsPath()]) {
+  for (const declaration of [
+    ambientDtsPath(),
+    overridesDtsPath(),
+    fallbackDtsPath(),
+    domExceptionDtsPath(),
+    webStreamsDtsPath(),
+    webSocketDtsPath(),
+  ]) {
     if (path === declaration) return `scriptc:${path.slice(path.lastIndexOf("/") + 1)}`;
   }
   const modules = fallbackModuleRoot() + "/";
@@ -101,6 +108,37 @@ export function overridesDtsPath(): string {
  * would collide). */
 export function fallbackDtsPath(): string {
   return declarationPath("scriptc-node-fallback.d.ts");
+}
+
+/** Path of the shipped declaration of the DOMException global for a program
+ * whose own @types/node declares none: added beside those types when the
+ * program holds one of scriptc's package implementations (program.ts,
+ * nodeTypesSupplementRoots7). The fallback declarations carry the same
+ * declaration themselves. A standard-library file, like them. */
+export function domExceptionDtsPath(): string {
+  return declarationPath("scriptc-dom-exception.d.ts");
+}
+
+/** Path of the shipped declaration of the web stream globals (ReadableStream,
+ * WritableStream, TransformStream and their readers, writers, controllers and
+ * strategies) for a program whose own @types/node declares none: added beside
+ * those types when the program names one of the globals (program.ts,
+ * nodeTypesSupplementRoots7). Node's runtime provides them whatever the
+ * project's @types/node says; @types/node 20.11 and earlier declare none. The
+ * fallback declarations carry the same declarations through a reference. A
+ * standard-library file, like them. */
+export function webStreamsDtsPath(): string {
+  return declarationPath("scriptc-web-streams.d.ts");
+}
+
+/** Path of the shipped declaration of the global WebSocket client for a
+ * program that declares none: added only when no file of the program
+ * declares a WebSocket value binding, so a program's own declaration (a DOM
+ * lib, @types/node 22 and later, or a runtime that re-declares the DOM
+ * classes it implements) never meets a second `var` of a different type
+ * (program.ts, webSocketSupplementRoots7). */
+export function webSocketDtsPath(): string {
+  return declarationPath("scriptc-web-socket.d.ts");
 }
 
 const FALLBACK_MODULE_DIRECTORY = "node-fallback";
@@ -157,6 +195,8 @@ const FALLBACK_MODULE_FILES: Readonly<Record<string, string>> = {
   "node:process": "process.d.ts",
   "node:punycode": "punycode.d.ts",
   "node:querystring": "querystring.d.ts",
+  "node:sea": "sea.d.ts",
+  "node:sqlite": "sqlite.d.ts",
   "node:stream": "stream.d.ts",
   "node:stream/consumers": "stream-consumers.d.ts",
   "node:stream/promises": "stream-promises.d.ts",
@@ -165,6 +205,7 @@ const FALLBACK_MODULE_FILES: Readonly<Record<string, string>> = {
   "node:test": "test.d.ts",
   "node:timers": "timers.d.ts",
   "node:timers/promises": "timers-promises.d.ts",
+  "node:trace_events": "trace_events.d.ts",
   "node:tls": "tls.d.ts",
   "node:url": "url.d.ts",
   "node:util": "util.d.ts",
@@ -178,6 +219,7 @@ const FALLBACK_MODULE_FILES: Readonly<Record<string, string>> = {
   "path/win32": "path-win32.d.ts",
   "process": "process.d.ts",
   "punycode": "punycode.d.ts",
+  "sqlite": "sqlite.d.ts",
   "querystring": "querystring.d.ts",
   "stream": "stream.d.ts",
   "stream/consumers": "stream-consumers.d.ts",
@@ -186,6 +228,7 @@ const FALLBACK_MODULE_FILES: Readonly<Record<string, string>> = {
   "string_decoder": "string_decoder.d.ts",
   "timers": "timers.d.ts",
   "timers/promises": "timers-promises.d.ts",
+  "trace_events": "trace_events.d.ts",
   "tls": "tls.d.ts",
   "url": "url.d.ts",
   "util": "util.d.ts",
@@ -230,10 +273,18 @@ export function isFallbackModuleDtsPath(file: string): boolean {
   return tsgoPath(file).startsWith(fallbackModuleRoot() + "/");
 }
 
-/** True for the fallback declarations: the core file and the module files. */
+/** True for the fallback declarations: the core file, the module files, the
+ * DOMException declaration that stands beside an older @types/node, and the
+ * web stream globals the fallback carries. */
 export function isFallbackDtsPath(file: string): boolean {
   const path = tsgoPath(file);
-  return path === fallbackDtsPath() || path.startsWith(fallbackModuleRoot() + "/");
+  return (
+    path === fallbackDtsPath() ||
+    path === domExceptionDtsPath() ||
+    path === webStreamsDtsPath() ||
+    path === webSocketDtsPath() ||
+    path.startsWith(fallbackModuleRoot() + "/")
+  );
 }
 
 /** True for files belonging to the adopted Node type surface: the

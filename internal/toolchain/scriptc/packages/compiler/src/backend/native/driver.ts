@@ -1,3 +1,7 @@
+/*
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
+ */
 import {
   IPHONEOS_MIN_VERSION,
   ANDROID_MIN_API,
@@ -276,10 +280,13 @@ export function resolveCc(
       argv: ["zig", "cc"],
       target,
       zigTarget,
+      // The embedder links the archive into an app's lib<name>.so, so every
+      // object must be position independent.
       targetArgs: [
         "-target",
         zigTarget,
         "-D_GNU_SOURCE",
+        "-fPIC",
         "-isystem",
         join(sysroot, "usr", "include"),
         "-isystem",

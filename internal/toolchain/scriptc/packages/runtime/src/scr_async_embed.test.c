@@ -1,3 +1,7 @@
+/*
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
+ */
 #undef NDEBUG
 #include "scr_async.c"
 #include <assert.h>

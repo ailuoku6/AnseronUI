@@ -1,5 +1,9 @@
+import { readFileSync, readdirSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { expect, test, vi } from "vitest";
 import {
+  BOOL,
   DYN,
   F64,
   NULL_T,
@@ -367,4 +371,351 @@ test("a union record arm routes into an index-signature arm by overflow capture"
   );
   expect(lowerer.unionRetagHelper(from, to, loc)).toBe(helper);
   expect(lowerer.liftedFns.filter((fn) => fn.name === capture)).toHaveLength(1);
+});
+
+test("a destination declaring required members the source lacks takes the checked widening", () => {
+  const lowerer = context();
+  const source = record(
+    lowerer.shapes.intern([{ name: "role", type: STRING }], false, undefined, ["role"]),
+  );
+  const target = record(
+    lowerer.shapes.intern(
+      [
+        { name: "content", type: STRING },
+        { name: "role", type: STRING },
+        { name: "timestamp", type: F64 },
+      ],
+      false,
+      undefined,
+      ["role", "content", "timestamp"],
+    ),
+  );
+  // The relation the whole lowering asks speculatively keeps its base
+  // answer: no plan, so no existing conversion changes.
+  expect(lowerer.widthLiftPlan(source, target)).toBeNull();
+  expect(lowerer.checkedWidthLift(source, target)).toEqual({ how: "checkedWiden" });
+  // The apply half crosses the value as a live capsule and checks it
+  // against the destination.
+  const value: IrType = source;
+  const applied = lowerer.applyWidthLift(
+    { how: "checkedWiden" },
+    { kind: "varRef", localId: "v.0", type: value, loc },
+    target,
+    loc,
+  );
+  expect(applied).toEqual({
+    kind: "dynCheck",
+    value: {
+      kind: "dynFrom",
+      value: { kind: "varRef", localId: "v.0", type: value, loc },
+      liveRef: true,
+      type: DYN,
+      loc,
+    },
+    type: target,
+    loc,
+  });
+});
+
+test("the checked widening declines a destination field the source declares differently", () => {
+  const lowerer = context();
+  const source = record(lowerer.shapes.intern([{ name: "role", type: STRING }]));
+  const target = record(
+    lowerer.shapes.intern([
+      { name: "content", type: STRING },
+      { name: "role", type: F64 },
+    ]),
+  );
+  expect(lowerer.widthLiftPlan(source, target)).toBeNull();
+  // A destination member the source lacks that is optional stays the
+  // field-copy plan's own absent completion.
+  const completed = lowerer.shapes.intern(
+    [
+      {
+        name: "content",
+        type: { kind: "union", unionId: lowerer.unions.intern([STRING, UNDEFINED_T]) },
+      },
+      { name: "role", type: STRING },
+    ],
+    false,
+    undefined,
+    ["role", "content"],
+  );
+  expect(lowerer.widthLiftPlan(source, record(completed))).toEqual({ how: "width" });
+});
+
+test("the checked widening stays out of the union plan", () => {
+  const lowerer = context();
+  const source = record(lowerer.shapes.intern([{ name: "role", type: STRING }]));
+  const wider = record(
+    lowerer.shapes.intern([
+      { name: "content", type: STRING },
+      { name: "role", type: STRING },
+    ]),
+  );
+  const exact: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([source, UNDEFINED_T]),
+  };
+  const mixed: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([wider, UNDEFINED_T]),
+  };
+  expect(lowerer.widthLiftPlan(source, exact)).toEqual({
+    how: "wrap",
+    tag: lowerer.armTag(exact.unionId, source),
+  });
+  // A destination union whose arms only fit through the checked widening
+  // keeps the base answer: the widening is asked for by name at the
+  // conversion site that refused, never as a speculative plan a union
+  // conversion would build the code of a compiling program around.
+  expect(lowerer.widthLiftPlan(source, mixed)).toBeNull();
+  expect(lowerer.checkedWidthLift(source, wider)).toEqual({ how: "checkedWiden" });
+});
+
+test("a lifted function is found by name through the index, never by scanning the list", () => {
+  // Lowerer.liftedFnNamed answers `liftedFns.find((fn) => fn.name === name)`
+  // from an index. A scan reads every lifted function of the program, tens of
+  // thousands in a large one, at each lookup.
+  const scan =
+    /\bliftedFns\s*\.\s*(?:some|find|findIndex|findLast|findLastIndex)\(\s*\(?\s*(\w+)\s*\)?\s*=>\s*\1\.name\s*===/g;
+  // A site that asks more than "is there a function of this name", with the
+  // reason the index does not answer it.
+  const otherQuestions = new Map([
+    // Whether any function of the name has captures, not only the first.
+    ["frontend/lowering/native-ffi.ts", 1],
+  ]);
+  const sourceRoot = fileURLToPath(new URL("../..", import.meta.url));
+  const found = new Map<string, number>();
+  const visit = (dir: string): void => {
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) visit(path);
+      else if (name.endsWith(".ts") && !name.endsWith(".test.ts")) {
+        const count = readFileSync(path, "utf8").match(scan)?.length ?? 0;
+        if (count > 0) found.set(relative(sourceRoot, path).split("\\").join("/"), count);
+      }
+    }
+  };
+  visit(sourceRoot);
+  expect([...found]).toEqual([...otherQuestions]);
+});
+
+test("the lifted-function index answers what a scan of the list answers", () => {
+  const lowerer = context();
+  const named = (name: string): IrFunction => ({
+    name,
+    params: [],
+    returnType: VOID,
+    locals: [],
+    body: [],
+    loc,
+  });
+  const scanned = (name: string) => lowerer.liftedFns.find((fn) => fn.name === name);
+  const before = lowerer.liftedFns.length;
+  expect(lowerer.liftedFnNamed("%helper.a")).toBeUndefined();
+  const first = named("%helper.a");
+  lowerer.liftedFns.push(first, named("%helper.b"), named("%helper.a"));
+  // The first function of a name, as `find` returns it, and a function pushed
+  // after an earlier lookup.
+  expect(lowerer.liftedFnNamed("%helper.a")).toBe(first);
+  expect(lowerer.liftedFnNamed("%helper.a")).toBe(scanned("%helper.a"));
+  expect(lowerer.liftedFnNamed("%helper.b")).toBe(scanned("%helper.b"));
+  expect(lowerer.liftedFnNamed("%helper.c")).toBeUndefined();
+  expect(lowerer.liftedFnNamed(undefined)).toBeUndefined();
+  const later = named("%helper.c");
+  lowerer.liftedFns.push(later);
+  expect(lowerer.liftedFnNamed("%helper.c")).toBe(later);
+  // record-links.ts removes helpers from the middle of the list
+  // (restoreStringConversions): the functions behind them move down, and one
+  // pushed afterwards lands where the index had already been.
+  lowerer.liftedFns.splice(before + 1, 1);
+  const afterRemoval = named("%helper.d");
+  lowerer.liftedFns.push(afterRemoval);
+  for (const name of ["%helper.a", "%helper.b", "%helper.c", "%helper.d"])
+    expect(lowerer.liftedFnNamed(name)).toBe(scanned(name));
+  expect(lowerer.liftedFnNamed("%helper.b")).toBeUndefined();
+  expect(lowerer.liftedFnNamed("%helper.d")).toBe(afterRemoval);
+  // Removing the first of two functions with one name leaves the second.
+  lowerer.liftedFns.splice(before, 1);
+  expect(lowerer.liftedFnNamed("%helper.a")).toBe(scanned("%helper.a"));
+  expect(lowerer.liftedFnNamed("%helper.a")).not.toBe(first);
+  lowerer.liftedFns.splice(before, 0, first);
+  expect(lowerer.liftedFnNamed("%helper.a")).toBe(first);
+  // The unit journal cuts the list back and tells the index.
+  const table = lowerer.journalTables().find((entry) => entry.name === "liftedFns")!;
+  table.truncate!(before + 1);
+  expect(lowerer.liftedFns).toEqual([...lowerer.liftedFns.slice(0, before), first]);
+  expect(lowerer.liftedFnNamed("%helper.a")).toBe(first);
+  expect(lowerer.liftedFnNamed("%helper.b")).toBeUndefined();
+  expect(lowerer.liftedFnNamed("%helper.c")).toBeUndefined();
+});
+
+test("widthLiftPlan routes a record matching a narrower arm of a recursive discriminated union", () => {
+  const lowerer = context();
+  const exprType = {} as Type;
+  const exprId = lowerer.unions.recursiveRef(exprType, () => "Expr");
+  const expr: IrType = { kind: "union", unionId: exprId };
+  const optExpr: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([expr, UNDEFINED_T]),
+  };
+  const optBool: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([BOOL, UNDEFINED_T]),
+  };
+  const lit = record(
+    lowerer.shapes.intern([
+      { name: "kind", type: STRING },
+      { name: "value", type: F64 },
+    ]),
+  );
+  const selfRef = record(lowerer.shapes.intern([{ name: "kind", type: STRING }]));
+  const callValue = record(
+    lowerer.shapes.intern([
+      { name: "args", type: { kind: "array", elem: expr } },
+      { name: "callee", type: expr },
+      { name: "kind", type: STRING },
+      { name: "receiver", type: optExpr },
+      { name: "untyped", type: optBool },
+    ]),
+  );
+  const newValue = record(
+    lowerer.shapes.intern([
+      { name: "args", type: { kind: "array", elem: expr } },
+      { name: "callee", type: expr },
+      { name: "kind", type: STRING },
+    ]),
+  );
+  lowerer.unions.finalizeRecursive(exprType, [lit, selfRef, callValue, newValue], {
+    field: "kind",
+    cases: [
+      { tag: 0, values: ["lit"] },
+      { tag: 1, values: ["selfRef"] },
+      { tag: 2, values: ["callValue"] },
+      { tag: 3, values: ["newValue"] },
+    ],
+  });
+
+  // Exact match for newValue (tag 3) must still route by kind because callValue
+  // keeps every field of newValue and adds optional receiver/untyped slots.
+  expect(lowerer.widthLiftPlan(newValue, expr)).toEqual({ how: "discriminantRoute" });
+  const routed = lowerer.applyWidthLift(
+    { how: "discriminantRoute" },
+    { kind: "varRef", localId: "v.0", type: newValue, loc },
+    expr,
+    loc,
+  );
+  expect(routed.kind).toBe("call");
+  const routeFn = lowerer.liftedFnNamed((routed as { callee: string }).callee);
+  expect(routeFn).toBeDefined();
+  const routeJson = JSON.stringify(routeFn!.body);
+  expect(routeJson).toContain('"callValue"');
+  expect(routeJson).toContain('"newValue"');
+  // The callValue branch widens into callValue's shape with absent optional fields.
+  const callBranch = routeFn!.body.find(
+    (stmt) => stmt.kind === "if" && JSON.stringify(stmt.cond).includes('"callValue"'),
+  );
+  expect(callBranch?.kind).toBe("if");
+  const widthCallee = /"%rec\.width\.[^"]+"/.exec(JSON.stringify(callBranch))?.[0]?.slice(1, -1);
+  expect(widthCallee).toBeDefined();
+  const widthFn = lowerer.liftedFnNamed(widthCallee!);
+  expect(widthFn?.returnType).toEqual(callValue);
+  expect(JSON.stringify(widthFn?.body)).toContain('"fieldAbsent"');
+
+  // Narrower field types (tag < 0) fit both callValue and newValue and must
+  // route by kind before absentOnly can collapse the selection to newValue.
+  const narrowCall = record(
+    lowerer.shapes.intern([
+      { name: "args", type: { kind: "array", elem: expr } },
+      { name: "callee", type: lit },
+      { name: "kind", type: STRING },
+    ]),
+  );
+  expect(lowerer.widthLiftPlan(narrowCall, expr)).toEqual({ how: "discriminantRoute" });
+
+  // callValue itself also routes because newValue drops only optional fields.
+  expect(lowerer.widthLiftPlan(callValue, expr)).toEqual({ how: "discriminantRoute" });
+
+  // lit keeps a direct wrap: selfRef drops lit's required `value` field.
+  expect(lowerer.widthLiftPlan(lit, expr)).toEqual({ how: "wrap", tag: 0 });
+});
+
+test("widthLiftPlan routes a record whose field type widens in a sibling discriminated arm", () => {
+  const lowerer = context();
+  const numOrStr: IrType = { kind: "union", unionId: lowerer.unions.intern([F64, STRING]) };
+  const armA = record(
+    lowerer.shapes.intern([
+      { name: "kind", type: STRING },
+      { name: "x", type: F64 },
+    ]),
+  );
+  const armB = record(
+    lowerer.shapes.intern([
+      { name: "kind", type: STRING },
+      { name: "x", type: numOrStr },
+    ]),
+  );
+  const union: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([armA, armB], {
+      field: "kind",
+      cases: [
+        { tag: 0, values: ["a"] },
+        { tag: 1, values: ["b"] },
+      ],
+    }),
+  };
+  expect(lowerer.widthLiftPlan(armA, union)).toEqual({ how: "discriminantRoute" });
+});
+
+test("reuses completed width plans within one conversion query", () => {
+  const lowerer = context();
+  // Each layer is a record of two fields of the previous layer; the empty
+  // base makes every layer lift into every shallower one, so both fields of
+  // each pair ask the same nested question. The union's two sibling arms
+  // ask it once more apiece.
+  const layers = 30;
+  let prev: IrType = record(lowerer.shapes.intern([]));
+  const levels: IrType[] = [prev];
+  for (let i = 1; i <= layers; i++) {
+    prev = record(
+      lowerer.shapes.intern([
+        { name: "a", type: prev },
+        { name: "b", type: prev },
+      ]),
+    );
+    levels.push(prev);
+  }
+  const union: IrType = {
+    kind: "union",
+    unionId: lowerer.unions.intern([levels[layers - 2]!, levels[layers - 3]!]),
+  };
+  expect(lowerer.widthLiftPlan(levels[layers]!, union)).toBeNull();
+});
+
+test("an overflow plan made under an in-progress assumption does not survive its failure", () => {
+  const lowerer = context();
+  // A source whose index value cannot enter the destination's: the completed
+  // plan is null, but while the pair is marked in progress the overflow
+  // planner answers optimistically. A plan made from that answer must not be
+  // reused by a sibling query after the assumption fails.
+  const sourceId = lowerer.shapes.intern([], false, STRING);
+  const destId = lowerer.shapes.intern([], false, F64);
+  const source = record(sourceId);
+  const dest = record(destId);
+  lowerer.coercions.widthPlanDepth = 1; // an outer conversion query is open
+  try {
+    const key = `ovfp:${sourceId}:${destId}`;
+    lowerer.coercions.planning.add(key);
+    try {
+      expect(lowerer.widthLiftPlan(source, dest)).toEqual({ how: "ovf" });
+    } finally {
+      lowerer.coercions.planning.delete(key);
+    }
+    expect(lowerer.widthLiftPlan(source, dest)).toBeNull();
+  } finally {
+    lowerer.coercions.widthPlanDepth = 0;
+    lowerer.coercions.widthPlans.clear();
+  }
 });

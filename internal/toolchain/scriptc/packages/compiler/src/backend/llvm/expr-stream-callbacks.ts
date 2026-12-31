@@ -1,5 +1,6 @@
 /* Focused LLVM expression emission extracted from emitter.ts. */
 import { InternalCompilerError } from "../../errors.js";
+import { llvmCommentText } from "./common.js";
 import { type IrType, isRefCounted, STRING, typeKey } from "../../ir/ir.js";
 import { streamTypedRefEligible } from "../../ir/analysis.js";
 import { FN_ATTRS, releaseSym, retainSym, traceArg, vAdapters } from "./shapes.js";
@@ -43,7 +44,7 @@ export function streamDataAdapter(
   // The emit ABI's three slots (scr_stream_emit_data): the bytes chunk,
   // the string chunk, and an object-mode entry's value.
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb, ptr %a0, ptr %a1, ptr %a2) ${FN_ATTRS} { ; stream 'data' adapter ${typeKey(cbT)}`,
+    `define internal void @${sym}(ptr %cb, ptr %a0, ptr %a1, ptr %a2) ${FN_ATTRS} { ; stream 'data' adapter ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
     `  %capsp = getelementptr inbounds %ScrClosure, ptr %cb, i64 1`,
     `  %bx = load ptr, ptr %capsp`,
@@ -202,6 +203,7 @@ export function streamDataAdapter(
         `  %pend = call zeroext i1 @scr_exc_pending()`,
         `  br i1 %pend, label %fail, label %conv`,
         `fail:`,
+        ...host.pendingBailReleaseLines(p, "%tv"),
         `  call void @scr_closure_release(ptr %orig)`,
         `  ret void`,
         `conv:`,
@@ -318,7 +320,7 @@ export function streamDoneFnFor(
     ...(dataT !== undefined ? [`${host.llType(dataT)} %d`] : []),
   ];
   const d: string[] = [
-    `define internal void @${sym}(${params.join(", ")}) ${FN_ATTRS} { ; stream '${kind}' done ${typeKey(doneT)}`,
+    `define internal void @${sym}(${params.join(", ")}) ${FN_ATTRS} { ; stream '${llvmCommentText(kind)}' done ${llvmCommentText(typeKey(doneT))}`,
     `entry:`,
     `  %eslot = alloca ptr`,
     ...(twoSlot ? [`  %bslot = alloca ptr`, `  %sslot = alloca ptr`] : []),
@@ -418,7 +420,7 @@ export function fsRenameThunkFor(host: LlvmEmitterContext, cbT: IrType & { kind:
   host.journal?.allocated(sym, "fsRenameThunkFor", [cbT]);
   const param = cbT.params[0]!;
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb, ptr %err) ${FN_ATTRS} { ; fs.rename callback ${typeKey(cbT)}`,
+    `define internal void @${sym}(ptr %cb, ptr %err) ${FN_ATTRS} { ; fs.rename callback ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
     `  %slot = alloca ptr`,
     `  %has = icmp ne ptr %err, null`,
@@ -506,7 +508,7 @@ export function cryptoIntThunkFor(
   host.resolveThunks.set(key, sym);
   host.journal?.allocated(sym, "cryptoIntThunkFor", [cbT]);
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb, double %value) ${FN_ATTRS} { ; randomInt callback ${typeKey(cbT)}`,
+    `define internal void @${sym}(ptr %cb, double %value) ${FN_ATTRS} { ; randomInt callback ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
   ];
   const passed = ["ptr %cb"];
@@ -568,7 +570,7 @@ export function zlibBytesThunkFor(
   host.resolveThunks.set(key, sym);
   host.journal?.allocated(sym, "zlibBytesThunkFor", [cbT, arrayBuffer, family, valueMode]);
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb, ptr %err, ptr %value) ${FN_ATTRS} { ; zlib bytes callback ${typeKey(cbT)}`,
+    `define internal void @${sym}(ptr %cb, ptr %err, ptr %value) ${FN_ATTRS} { ; zlib bytes callback ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
   ];
   const passed = ["ptr %cb"];
@@ -624,7 +626,24 @@ export function zlibBytesThunkFor(
       host.declare(`declare void @scr_dyn_release(ptr)`);
       d.push(`  call void @scr_dyn_release(ptr %value)`);
     } else if (value.kind === "dyn") {
-      passed.push("ptr %value");
+      /* The result moves in; an error call has none, and Node's callback
+       * reads undefined. */
+      host.declare(`declare ptr @scr_dyn_undefined()`);
+      d.push(
+        `  %rslot = alloca ptr`,
+        `  %hasvalue = icmp ne ptr %value, null`,
+        `  br i1 %hasvalue, label %value_yes, label %value_no`,
+        `value_yes:`,
+        `  store ptr %value, ptr %rslot`,
+        `  br label %value_go`,
+        `value_no:`,
+        `  %du = call ptr @scr_dyn_undefined()`,
+        `  store ptr %du, ptr %rslot`,
+        `  br label %value_go`,
+        `value_go:`,
+        `  %result = load ptr, ptr %rslot`,
+      );
+      passed.push("ptr %result");
     } else {
       throw new InternalCompilerError("llvm emitter bug: dyn-valued callback param");
     }
@@ -722,7 +741,7 @@ export function streamCbThunkFor(
     );
   }
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb, ${runtimeParams.join(", ")}) ${FN_ATTRS} { ; stream '${kind}' option callback ${typeKey(cbT)}`,
+    `define internal void @${sym}(ptr %cb, ${runtimeParams.join(", ")}) ${FN_ATTRS} { ; stream '${llvmCommentText(kind)}' option callback ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
   ];
   const passed: string[] = ["ptr %cb"];
@@ -784,6 +803,7 @@ export function streamCbThunkFor(
           `  %vtbad${i} = call zeroext i1 @scr_exc_pending()`,
           `  br i1 %vtbad${i}, label %vtfail${i}, label %vtok${i}`,
           `vtfail${i}:`,
+          ...host.pendingBailReleaseLines(p, `%vt${i}`),
           ...(hasThis ? [`  call void @scr_stream_release_v(ptr %sr)`] : []),
           `  ret void`,
           `vtok${i}:`,
@@ -909,6 +929,7 @@ export function streamCbThunkFor(
         `  %ctbad${i} = call zeroext i1 @scr_exc_pending()`,
         `  br i1 %ctbad${i}, label %ctfail${i}, label %${desc !== null ? "ctconvok" : "ctok"}${i}`,
         `ctfail${i}:`,
+        ...host.pendingBailReleaseLines(p, `%ct${i}`),
         ...(hasThis ? [`  call void @scr_stream_release_v(ptr %sr)`] : []),
         `  ret void`,
       );
@@ -965,6 +986,7 @@ export function streamCbThunkFor(
         `  %etbad${i} = call zeroext i1 @scr_exc_pending()`,
         `  br i1 %etbad${i}, label %etfail${i}, label %${undefinedIsNull ? "etconvok" : "etok"}${i}`,
         `etfail${i}:`,
+        ...host.pendingBailReleaseLines(p, `%et${i}`),
         ...(hasThis ? [`  call void @scr_stream_release_v(ptr %sr)`] : []),
         `  ret void`,
       );
@@ -1087,7 +1109,7 @@ export function watchNameThunkFor(
   host.declare(`declare ptr @scr_str_new(ptr, ${S})`);
   host.declare(`declare void @scr_str_release(ptr)`);
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb, ptr %event, ptr %name) ${FN_ATTRS} { ; fs.watch listener ${typeKey(cbT)}`,
+    `define internal void @${sym}(ptr %cb, ptr %event, ptr %name) ${FN_ATTRS} { ; fs.watch listener ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
     `  %evlen = call ${S} @strlen(ptr %event)`,
     `  %evstr = call ptr @scr_str_new(ptr %event, ${S} %evlen)`,
@@ -1190,7 +1212,7 @@ export function watchErrorThunkFor(
   host.journal?.allocated(sym, "watchErrorThunkFor", [cbT]);
   const param = cbT.params[0]!;
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb, ptr %err) ${FN_ATTRS} { ; FSWatcher error listener ${typeKey(cbT)}`,
+    `define internal void @${sym}(ptr %cb, ptr %err) ${FN_ATTRS} { ; FSWatcher error listener ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
   ];
   if (param.kind === "dyn") {

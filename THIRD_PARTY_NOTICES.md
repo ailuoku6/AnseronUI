@@ -10,7 +10,7 @@ Flexily 0.8.5 is licensed under MIT, copyright (c) 2026 Beorn. Its source comes 
 
 ## scriptc
 
-scriptc 0.4.8 is licensed under Apache-2.0 and comes from https://github.com/vercel-labs/scriptc at revision `3d1888ae5e82a01434edd49f59bff5fab7c5a9c7`. Its adapted sources are included under `internal/toolchain/scriptc/`, and its full license is preserved in `internal/toolchain/scriptc/LICENSE` and the package-level license files.
+scriptc 0.6.0 is licensed under Apache-2.0 and comes from https://github.com/vercel-labs/scriptc at revision `1d5dca96bc375774e3ef75cbaf3e417380bcdfc3`. Its adapted sources are included under `internal/toolchain/scriptc/`, and its full license is preserved in `internal/toolchain/scriptc/LICENSE` and the package-level license files.
 
 AnseronUI's async embedding adaptations in that directory remain under Apache-2.0. Changed files carry modification notices; `internal/toolchain/async-embedding.patch` records the functional changes, and `internal/toolchain/scriptc.vendor.json` records their upstream provenance and the SDK source inventory. Preserve the Apache license, applicable upstream copyright and attribution notices, and modification notices when redistributing these sources. Apache-2.0 section 4 permits different terms for your own additions while requiring continued compliance for the Apache-licensed work. Its patent grant and termination terms also continue to apply.
 

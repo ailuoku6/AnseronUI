@@ -1,11 +1,12 @@
 import * as ts from "../../ts7/adapter.js";
-import { dynUndefinedExpr, nodeThrowExpr, varRef } from "../../../ir/build.js";
+import { dynUndefinedExpr, nodeThrowExpr, numLit, varRef } from "../../../ir/build.js";
 import { type Lowerer } from "../lowerer.js";
 import { locOf } from "../../program.js";
 import { DYN, type IrExpr, type IrStmt } from "../../../ir/ir.js";
 import { builtinImportOf } from "./module-bindings.js";
 import { v8CalleeText } from "./crypto.js";
 import { CRYPTO_CURVES } from "../crypto-tables.js";
+import { isFallbackDtsPath } from "../../dts-paths.js";
 
 /* node:crypto's ECDH is a native checked-dynamic handle (scr_ecdh.c): the
  * ECDH type maps to dyn, its methods dispatch through the handle, and
@@ -113,15 +114,39 @@ const ECDH_METHODS = new Set([
   "setPublicKey",
 ]);
 
+/** The typed entry, maximum argument count and whether the call's argument
+ * count crosses for each ECDH method. */
+const ECDH_METHOD_ENTRIES: ReadonlyMap<string, { fn: string; arity: number; countArgs: boolean }> =
+  new Map([
+    ["generateKeys", { fn: "crypto.ecdhGenerateKeys", arity: 2, countArgs: true }],
+    ["computeSecret", { fn: "crypto.ecdhComputeSecret", arity: 3, countArgs: false }],
+    ["getPublicKey", { fn: "crypto.ecdhGetPublicKey", arity: 2, countArgs: true }],
+    ["getPrivateKey", { fn: "crypto.ecdhGetPrivateKey", arity: 1, countArgs: true }],
+    ["setPrivateKey", { fn: "crypto.ecdhSetPrivateKey", arity: 2, countArgs: true }],
+    ["setPublicKey", { fn: "crypto.ecdhSetPublicKey", arity: 2, countArgs: true }],
+  ]);
+
+/** Whether the checker resolved the call to a declaration the shipped
+ * fallback owns (rather than @types/node's). The fallback declares Node's
+ * own argument reading, so a call it accepts needs no further guard. */
+function resolvedFromFallback(lowerer: Lowerer, call: ts.CallExpression): boolean {
+  const declaration = lowerer.checker.getResolvedSignature(call)?.declaration;
+  return (
+    declaration !== undefined && isFallbackDtsPath(ts.getSourceFileOfNode(declaration).fileName)
+  );
+}
+
 /** computeSecret(view, encoding): Node reads the second argument as the
  * input encoding, which a view key ignores, so the call answers a Buffer
  * where @types/node declares the string of an output encoding. The
  * form is refused at compile time rather than failing the string check
- * at run time. */
+ * at run time. The fallback declares the Buffer answer, so a call
+ * resolved to it is left alone. */
 function refuseViewKeyWithEncoding(lowerer: Lowerer, call: ts.CallExpression, name: string): void {
   if (name !== "computeSecret") return;
   const args = call.arguments.nodes;
   if (args.length !== 2) return;
+  if (resolvedFromFallback(lowerer, call)) return;
   const encoding = lowerer.typeOf(args[1]!);
   if ((encoding.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !== 0) return;
   if ((lowerer.typeOf(args[0]!).flags & ts.TypeFlags.StringLike) !== 0) return;
@@ -133,11 +158,11 @@ function refuseViewKeyWithEncoding(lowerer: Lowerer, call: ts.CallExpression, na
   );
 }
 
-/** A call whose arguments the checker's chosen @types/node overload does
- * not accept: the checker then types the result by an overload Node may
- * not follow (getPublicKey("HEX") answers a string where the encoding-less
- * overload declares a Buffer), so the call is refused rather than checked
- * against that type at run time. Arguments typed any are accepted. */
+/** A call whose arguments the checker's chosen overload does not accept:
+ * the checker then types the result by an overload Node may not follow
+ * (getPublicKey("HEX") answers a string where the encoding-less overload
+ * declares a Buffer), so the call is refused rather than checked against
+ * that type at run time. Arguments typed any are accepted. */
 export function refuseUnmatchedOverload(
   lowerer: Lowerer,
   call: ts.CallExpression,
@@ -155,7 +180,7 @@ export function refuseUnmatchedOverload(
     lowerer.noLowering(
       `${what} with an argument its declared overloads do not accept`,
       args[i]!,
-      `pass ${lowerer.checker.typeToString(paramType)} here, as @types/node declares`,
+      `pass ${lowerer.checker.typeToString(paramType)} here, as its overload declares`,
     );
   }
 }
@@ -206,15 +231,19 @@ export function lowerEcdhCall(lowerer: Lowerer, call: ts.CallExpression): IrExpr
   refuseViewKeyWithEncoding(lowerer, call, name);
   // setPublicKey has no @types/node declaration.
   if (name !== "setPublicKey") refuseUnmatchedOverload(lowerer, call, `ECDH.${name}`);
-  const invoke: IrExpr = {
-    kind: "dynInvoke",
-    recv: lowerer.lowerExprExpecting(access.expression, DYN),
-    method: name,
-    calleeName: v8CalleeText(access),
-    args: call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN)),
-    type: DYN,
-    loc,
-  };
+  const entry = ECDH_METHOD_ENTRIES.get(name)!;
+  // A surplus argument is legal JavaScript but not in this signature; the
+  // checked-dynamic call keeps Node's evaluation of it.
+  if (call.arguments.nodes.length > entry.arity) return null;
+  const recv = lowerer.lowerExprExpecting(access.expression, DYN);
+  const args = call.arguments.nodes.map((arg) => lowerer.lowerExprExpecting(arg, DYN));
+  while (args.length < entry.arity) args.push(dynUndefinedExpr(loc));
+  const irArgs: IrExpr[] = [
+    recv,
+    ...args,
+    ...(entry.countArgs ? [numLit(call.arguments.nodes.length, loc)] : []),
+  ];
+  const invoke: IrExpr = { kind: "libCall", fn: entry.fn, args: irArgs, type: DYN, loc };
   // The arguments match a declared overload, so a Buffer or string result
   // takes its static representation.
   if (name === "setPrivateKey" || name === "setPublicKey") return invoke;

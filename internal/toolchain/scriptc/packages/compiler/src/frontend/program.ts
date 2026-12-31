@@ -4,11 +4,10 @@
  * on the native TypeScript compiler (one spawned tsgo server behind
  * Ts7Host, through the ts7/ adapter) with scriptc's OWN resolver
  * (resolve.ts) standing in for ts.resolveModuleName /
- * ts.resolveTypeReferenceDirective, which typescript@7.0.2 no longer
- * ships.
+ * ts.resolveTypeReferenceDirective.
  *
  * HISTORY. This began as a deliberately MECHANICAL PORT of the
- * original checkPreflight (the adapter's design: swap the ts
+ * typescript@5.9.3 checkPreflight (the adapter's design: swap the ts
  * import, keep every spelling), shipped alongside it for phases 2-3 with
  * the order-parity suite holding both lanes to identical diagnostics and
  * module order over the whole corpus. The phase-4 flip deleted the 5.9.3
@@ -39,39 +38,64 @@
  *    JSON.parse's wording rather than tsc's, the one message-text delta on
  *    that path (no snapshot pins it). */
 
+import { parsedNodeCaches } from "./parsed-node-caches.js";
 import { isFrontendIsland } from "../node-islands/boundary.js";
 import { builtinModules } from "node:module";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import * as ts from "./ts7/adapter.js";
+import { withoutParenthesesTypeWrappers } from "./outer-expressions.js";
+import { padded } from "./define-branches.js";
+import { InternalCompilerError } from "../errors.js";
+import { moduleKindName, scriptTargetName } from "./ts7/enums.js";
 import { isSourcePhaseImport } from "./ts7/ast-node.js";
 import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import {
   commonJsModuleSyntaxDiag,
+  inlinedImportKeptDiag,
   invalidPackageConfigDiag,
   strictNullChecksFloorDiag,
   tscPassthroughDiag,
+  unfollowedSettingDiag,
   unsupportedDiag,
 } from "../diagnostics/diagnostic.js";
 import {
+  isInstalledPackagePath,
+  isInstalledSourcePackage,
   isNodeModulesPath,
+  isSourcePackagePath,
+  isPathSpecifier,
   nearestInvalidPackageJsonPath,
   nearestPackageType,
   nearestPkgJsonPath,
   packageImportTarget,
+  projectDeclarationSiblingOf,
   projectDtsRuntimeSibling,
   resolveBareModule,
+  resolveNodeRuntimeModule,
   resolveProjectModule,
+  resolveWorkspaceSourceModule,
+  rememberProjectTypes,
+  rememberedProjectTypes,
+  resolveInTypeRoots,
   resolveTypeDirective,
+  resolveTypesAsProject,
+  type ProjectTypeResolution,
   setProjectPathMappings,
   setProjectRealm,
 } from "./resolve.js";
 import { probeNodeImportRefusal, probeNodeRequireRefusal } from "./npm.js";
+import { jsRuntimeExportOf } from "./js-runtime-exports.js";
+import { boundSpecifier, specifierBoundContextOf } from "./specifier-bounds.js";
+import type { SpecifierBoundContext } from "./specifier-bounds.js";
 import {
   isNpmStaticPackage,
   npmStaticActive,
   npmStaticFsShadow,
   programBuiltinAliasSource,
   clearProgramBuiltinAliasCache,
+  definedSource,
+  setProgramDefines,
   npmStaticLexerVisibleNames,
   npmStaticLiveExportTable,
   npmStaticPackageOfPath,
@@ -80,6 +104,7 @@ import {
   setNpmStaticPackages,
   setNpmStaticTypeExports,
 } from "./npm-static.js";
+import type { Defines } from "./defines.js";
 import { isPrunedNpmReexport, planNpmStaticReexports } from "./npm-static-prune.js";
 import { npmStaticTypeExportPlan } from "./npm-static-type-exports-host.js";
 import { isNpmStaticSubclassArgument } from "./npm-static-subtyping.js";
@@ -102,16 +127,25 @@ import {
   isUnloadedPackage,
   npmStaticOmitsPackage,
 } from "./package-shims.js";
-import { provenanceEntryFor, provenancePaths } from "./provenance-registry.js";
+import {
+  isProvenanceSourceFile,
+  provenanceEntryFor,
+  provenanceLibs,
+  provenancePaths,
+} from "./provenance-registry.js";
 import { cjsLexedExportsOfFile, cjsVisibleNames } from "./cjs-syntax.js";
 import {
   ambientDtsPath,
+  domExceptionDtsPath,
   fallbackDtsPath,
   fallbackModulesNamedIn,
   isFallbackDtsPath,
   isNodeTypesPath,
   overridesDtsPath,
+  packageShimRoot,
   tsgoPath,
+  webStreamsDtsPath,
+  webSocketDtsPath,
 } from "./dts-paths.js";
 import {
   builtinDefaultImportModule,
@@ -121,25 +155,40 @@ import {
   unsupportedModuleFeatureOf,
   TEMPORAL_GLOBAL,
 } from "./builtin-modules.js";
+import { builtinModuleHasMember } from "./lowering/builtin-module-members.js";
 import {
   clearWorkspacePackages,
   isRelativeSpecifier,
   isWorkspacePackageName,
+  isWorkspaceSourcePath,
   npmPackageNameOf,
   packageNameOfSpecifier,
   registerWorkspacePackage,
+  registerWorkspaceSourcePackage,
   workspacePackageOfPath,
 } from "./workspace-registry.js";
 import {
   ADOPTED_OPTIONS,
   type AdmittedOpinion,
+  isCheckedJsSourceFile,
   isJsSourceFileName,
   jsOpinion,
   jsTscCodeTriage,
   type Opinion,
+  type OpinionView,
+  voidCalleeDropsItsAnswer,
 } from "./tsc-codes.js";
-import { trackedFileExists, trackedReadFile, trackedRealpath } from "./input-tracker.js";
+import {
+  trackedAccessibleEntries,
+  trackedFileExists,
+  trackedReadFile,
+  trackedReadSource,
+  trackedRealpath,
+} from "./input-tracker.js";
+import { scriptcConditionManifestAt } from "./scriptc-condition.js";
+import { NODE_GLOBAL_NAMES } from "./node-global-names.js";
 import { earlyErrorDiagnostics7 } from "./early-errors.js";
+import { isBundledLibraryFile } from "./default-library.js";
 import { forkTargetPaths } from "./fork-target.js";
 import { workerTargetPaths } from "./worker-target.js";
 import {
@@ -149,11 +198,23 @@ import {
 } from "./type-only-imports.js";
 import { moduleSourceCandidates } from "./module-source-candidates.js";
 import {
+  elideProgramImports,
+  importElisionOptions,
+  type ImportElisionOptions,
+  type ProgramImportElision,
+} from "./import-elision.js";
+import {
   planDeclProjection,
   resetDeclBoundaryOrigins,
   type DeclProjection,
 } from "./decl-projection.js";
+import { importTypeIndexedAccessSources } from "./import-type-indexed-access.js";
 import { configureTypePatches, packageSourceText } from "./type-patches/layer.js";
+import {
+  isVoidInitializerFile,
+  resetVoidInitializerCasts,
+  voidInitializerShadow,
+} from "./js-void-initializers.js";
 import { resetDeclOriginVersions } from "./lowering/decl-origin.js";
 import {
   reportShapes,
@@ -172,7 +233,11 @@ import {
   jsxEmitName,
   jsxEmitPlan,
   jsxPragmas,
+  isIntrinsicJsxName,
+  jsxSlotNeedsContext,
   lowerJsx,
+  type JsxContextTypes,
+  type JsxTypeHelpers,
   type LoweredJsx,
 } from "./jsx-source.js";
 
@@ -210,6 +275,95 @@ const FORCED_OPTIONS: ts.Ts7CompilerOptions = {
   noEmit: true,
 };
 
+/** A tsconfig `lib` entry as the tsconfig spells it (`dom`), whichever
+ * spelling the config parser answers (`lib.dom.d.ts` is tsc's file name). */
+function libraryName(entry: string): string {
+  const lower = entry.toLowerCase();
+  return lower.startsWith("lib.") && lower.endsWith(".d.ts") ? lower.slice(4, -5) : lower;
+}
+
+/** The libraries tsc's default `<target>.full` set adds beyond scriptc's
+ * own: the DOM and host libraries. Their names are the only part of the
+ * project's type world the preflight gate needs; the ES-year part is
+ * already in scriptc's fixed set (projectOnlyLibraries filters it). */
+const DEFAULT_PROJECT_LIBRARIES: readonly string[] = [
+  "lib.dom.d.ts",
+  "lib.webworker.importscripts.d.ts",
+  "lib.scripthost.d.ts",
+  "lib.dom.iterable.d.ts",
+  "lib.dom.asynciterable.d.ts",
+];
+
+/** The libraries FORCED_OPTIONS.lib already holds: ES2025 with every
+ * earlier year and their slices (each year's library includes the one
+ * before it), the decorator declarations ES5 includes, and the three
+ * ESNext slices named there. */
+const OWN_LIBRARY = /^(?:es(?:[5-7]|201[5-9]|202[0-5])(?:\..+)?|decorators(?:\.legacy)?)$/;
+const OWN_ESNEXT_SLICES: ReadonlySet<string> = new Set([
+  "esnext.disposable",
+  "esnext.array",
+  "esnext.error",
+]);
+
+/** The libraries a project's `lib` names that scriptc's own set does not
+ * hold (`dom`, `dom.iterable`, `webworker`, `esnext`, …), as file names.
+ * They never join the program the lowering compiles; they answer which
+ * names the project's own tsc resolves (LoadResult.libraryWorld). */
+export function projectOnlyLibraries(projectLib: readonly string[] | undefined): string[] {
+  const out: string[] = [];
+  for (const entry of projectLib ?? []) {
+    const name = libraryName(entry);
+    if (OWN_LIBRARY.test(name) || OWN_ESNEXT_SLICES.has(name)) continue;
+    const file = `lib.${name}.d.ts`;
+    if (!out.includes(file)) out.push(file);
+  }
+  return out;
+}
+
+/** TypeScript's "cannot find name" family: TS2304, its did-you-mean
+ * spelling TS2552, its spelling for a name another library declares
+ * TS2584, and TS2503 for a namespace. */
+const LIBRARY_NAME_CODES: ReadonlySet<number> = new Set([2304, 2552, 2584, 2503]);
+
+/** The errors of the lowering world that a library of the project's `lib`
+ * can answer (preflightGate7, projectLibraryName), by what the error's span
+ * names: an unresolved name; a property of the global object (TS7017,
+ * "Element implicitly has an 'any' type because type 'typeof globalThis' has
+ * no index signature", under `noImplicitAny`); a parameter, binding element
+ * or rest parameter that is implicitly `any` (TS7006, TS7031, TS7019). Null
+ * for every other code. */
+function libraryErrorFamily(code: number): "name" | "member" | "implicit" | null {
+  if (LIBRARY_NAME_CODES.has(code)) return "name";
+  if (code === 7017) return "member";
+  if (code === 7006 || code === 7031 || code === 7019) return "implicit";
+  return null;
+}
+
+/** Whether the name at `node` is read as a type: the entity name of a type
+ * reference, of a `typeof` type query, or of an `implements` or interface
+ * `extends` clause. A class's `extends` clause evaluates its expression. */
+function namesType(node: ts.Node): boolean {
+  let name = node;
+  while (
+    name.parent !== undefined &&
+    (ts.isQualifiedName(name.parent) || ts.isPropertyAccessExpression(name.parent))
+  )
+    name = name.parent;
+  const user = name.parent;
+  if (user === undefined) return false;
+  if (ts.isExpressionWithTypeArguments(user)) {
+    const clause = user.parent;
+    return !(
+      clause !== undefined &&
+      ts.isHeritageClause(clause) &&
+      clause.token === ts.SyntaxKind.ExtendsKeyword &&
+      clause.parent !== undefined &&
+      (ts.isClassDeclaration(clause.parent) || ts.isClassExpression(clause.parent))
+    );
+  }
+  return ts.isTypeReferenceNode(user) || ts.isTypeQueryNode(user);
+}
+
 /** JSONC syntax validation for a tsconfig text: tsgo's parseConfigFile
  * RECOVERS over syntax errors without reporting them (probed: a hard-broken
  * file answers empty options, no diagnostic), where 5.9.3's readConfigFile
@@ -221,6 +375,18 @@ const FORCED_OPTIONS: ts.Ts7CompilerOptions = {
  * MESSAGE is JSON.parse's, not 5.9.3's ("'}' expected.") — the one
  * remaining wording delta on this path, unpinned by any snapshot. */
 function jsoncSyntaxError(text: string): string | null {
+  const out = jsoncAsJson(text);
+  if (out.trim() === "") return null; // an empty config file is legal
+  try {
+    JSON.parse(out);
+    return null;
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+}
+
+/** A JSONC text with its comments and trailing commas removed. */
+function jsoncAsJson(text: string): string {
   let out = "";
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]!;
@@ -244,13 +410,29 @@ function jsoncSyntaxError(text: string): string | null {
     out += ch;
   }
   // Trailing commas: `,` followed only by whitespace before } or ].
-  out = out.replace(/,(\s*[}\]])/g, "$1");
-  if (out.trim() === "") return null; // an empty config file is legal
+  return out.replace(/,(\s*[}\]])/g, "$1");
+}
+
+/** The two import settings TypeScript 5.5 removed, which tsgo's config
+ * parser no longer reports: read from the tsconfig's own text (a project
+ * that still sets them compiles with an older tsc, whose output keeps the
+ * imports they name). Values an `extends` chain supplies are not seen. */
+function removedImportOptions(configText: string): Record<string, unknown> {
   try {
-    JSON.parse(out);
-    return null;
-  } catch (e) {
-    return e instanceof Error ? e.message : String(e);
+    const config = JSON.parse(jsoncAsJson(configText)) as { compilerOptions?: unknown };
+    const options = config.compilerOptions;
+    if (typeof options !== "object" || options === null) return {};
+    const own = options as Record<string, unknown>;
+    return {
+      ...(own["importsNotUsedAsValues"] === undefined
+        ? {}
+        : { importsNotUsedAsValues: own["importsNotUsedAsValues"] }),
+      ...(own["preserveValueImports"] === undefined
+        ? {}
+        : { preserveValueImports: own["preserveValueImports"] }),
+    };
+  } catch {
+    return {};
   }
 }
 
@@ -292,6 +474,22 @@ function adoptProjectConfig7(
   projectLib?: readonly string[];
   forcedStrictNullChecks?: boolean;
   checkJs?: boolean;
+  /** The project's own sources: the files its `files` and `include` name
+   * outside node_modules, which tsc compiles as the project itself rather
+   * than as a dependency it merely imports. */
+  sources?: readonly string[];
+  /** The project's own declarations: the `.d.ts` files its `files` and
+   * `include` name, and the entry declarations of the packages its `types`
+   * names. They join the program as roots. */
+  declarations?: readonly string[];
+  /** The project's `module` setting, as the tsconfig spells it. */
+  module?: string;
+  /** How the project's tsc finds declarations where scriptc's own
+   * resolution finds none (typesAsProject7): its `typeRoots`, and whether
+   * it compiles under `moduleResolution: node10` (spelled `node` too, and
+   * tsc's choice through 5.9 for `module: commonjs` when the setting is
+   * absent). Absent when the tsconfig sets neither. */
+  typeResolution?: ProjectTypeResolution;
 } {
   const configFile = ts.findConfigFile(dirname(entryPath), ts.sys.fileExists) ?? null;
   if (!configFile) {
@@ -340,15 +538,84 @@ function adoptProjectConfig7(
   const nullChecks = adopted["strictNullChecks"] ?? adopted["strict"] ?? false;
   const forcedStrictNullChecks = nullChecks !== true;
   if (forcedStrictNullChecks) {
-    diags.push(strictNullChecksFloorDiag(configFile));
+    diags.push(
+      strictNullChecksFloorDiag(
+        configFile,
+        adopted["strictNullChecks"] !== undefined || adopted["strict"] !== undefined,
+      ),
+    );
     adopted["strictNullChecks"] = true;
   }
-  // The project's own library selection, kept only to explain errors: the
-  // checker always uses scriptc's fixed library set (FORCED_OPTIONS).
+  // The project's own ambient declarations (global augmentations, module
+  // declarations for assets, members a library version lacks): tsc loads
+  // every file `files` and `include` name, where scriptc's program grows
+  // from the entry's imports and would never meet them.
+  const declarations = parsed.fileNames.filter(
+    (file) => /\.d\.[mc]?ts$/.test(file) && !isNodeModulesPath(file),
+  );
+  // The project's own source files, as its `files`/`include` naming decides
+  // them. A JavaScript file that is not one of them reached the program
+  // through an import: it is a dependency's shipped code, which tsc compiles
+  // as an external library rather than as project source.
+  const sources = parsed.fileNames.filter((file) => !isNodeModulesPath(file));
+  // `types`: the type packages whose globals the project asks for. "node"
+  // is resolved on its own (resolveNodeTypes7); a name that resolves to
+  // nothing is tsc's error to report, not a reason to stop here.
+  const rawTypeRoots = parsed.options["typeRoots"];
+  const typeRoots = Array.isArray(rawTypeRoots)
+    ? rawTypeRoots
+        .filter((root): root is string => typeof root === "string")
+        .map((root) => (isAbsolute(root) ? root : resolve(dirname(configFile), root)))
+    : null;
+  // The checker resolves a `/// <reference types="…" />` directive through
+  // the project's type roots, as the project's tsc does. Which packages
+  // load without being named stays decided here (FORCED_OPTIONS.types).
+  if (typeRoots !== null) adopted["typeRoots"] = typeRoots;
+  const types = parsed.options["types"];
+  const typeNames: string[] = [];
+  if (Array.isArray(types)) {
+    for (const name of types) if (typeof name === "string") typeNames.push(name);
+  } else if (typeRoots !== null) {
+    // Without `types`, tsc (through 5.9) loads every package directory of
+    // every type root. The directories the project keeps itself are its
+    // own declarations, like the files `include` names; a type root under
+    // node_modules holds installed packages, which load when a module or a
+    // directive names them.
+    for (const root of typeRoots) {
+      if (isNodeModulesPath(root)) continue;
+      for (const name of trackedAccessibleEntries(root)?.directories ?? []) {
+        if (name.startsWith(".") || typeNames.includes(name)) continue;
+        // `"typings": null` in the directory's package.json: tsc's mark of
+        // a package that needs no types.
+        const manifest = trackedReadFile(resolve(root, name, "package.json"));
+        if (manifest !== null && typingsDeclaredNull(manifest)) continue;
+        typeNames.push(name);
+      }
+    }
+  }
+  for (const name of typeNames) {
+    if (name === "node") continue;
+    const entry =
+      resolveInTypeRoots(typeRoots ?? [], name) ??
+      (Array.isArray(types) ? resolveTypeDirective(name, configFile) : null);
+    if (entry !== null && !declarations.includes(entry)) declarations.push(entry);
+  }
+  const byPath =
+    parsed.options["moduleResolution"] === ts.ModuleResolutionKind.Node10 ||
+    (parsed.options["moduleResolution"] === undefined &&
+      parsed.options["module"] === ts.ModuleKind.CommonJS);
+  // The project's effective library selection, kept only to explain errors:
+  // the checker always uses scriptc's fixed library set (FORCED_OPTIONS),
+  // while the preflight gate's library world (projectOnlyLibraries) loads
+  // what the project's own tsc would. A tsconfig that names no `lib` gets
+  // tsc's default, whose DOM and host libraries are the ones scriptc's set
+  // lacks; without them every `window`/`document` use was a hard SC0001
+  // instead of the "value throws at run time" opinion Node's behaviour
+  // warrants.
   const rawLib = parsed.options["lib"];
   const projectLib = Array.isArray(rawLib)
     ? rawLib.filter((entry): entry is string => typeof entry === "string")
-    : undefined;
+    : DEFAULT_PROJECT_LIBRARIES;
   return {
     configFile,
     options: { ...BASE_OPTIONS, ...adopted, ...FORCED_OPTIONS },
@@ -356,6 +623,106 @@ function adoptProjectConfig7(
     ...(projectLib === undefined ? {} : { projectLib }),
     forcedStrictNullChecks,
     checkJs: parsed.options["checkJs"] === true,
+    ...(sources.length > 0 ? { sources } : {}),
+    ...(declarations.length > 0 ? { declarations } : {}),
+    ...(parsed.options["module"] === undefined
+      ? {}
+      : { module: moduleSettingName(parsed.options["module"]) }),
+    ...(typeRoots !== null || byPath
+      ? { typeResolution: { typeRoots: typeRoots ?? [], byPath } }
+      : {}),
+  };
+}
+
+/** A tsconfig `module` value as the tsconfig spells it (the parser answers
+ * the name or the enum's number). */
+function moduleSettingName(value: unknown): string {
+  return typeof value === "number"
+    ? (moduleKindName(value) ?? String(value)).toLowerCase()
+    : String(value).toLowerCase();
+}
+
+/** Whether a package.json text sets `typings` to null. */
+function typingsDeclaredNull(manifest: string): boolean {
+  try {
+    const parsed = JSON.parse(manifest) as { typings?: unknown } | null;
+    return parsed !== null && typeof parsed === "object" && parsed.typings === null;
+  } catch {
+    return false;
+  }
+}
+
+/** What the tsconfig that governs a TypeScript file says about how tsc
+ * compiles it, where that changes the program. */
+interface FileDialect {
+  /** tsc's import elision settings (import-elision.ts), or null when the
+   * tsconfig sets `verbatimModuleSyntax`: Node's rule for imports. */
+  elision: ImportElisionOptions | null;
+  /** Class fields are initialized in the constructor, after its parameter
+   * properties: `target` below ES2022, or `useDefineForClassFields: false`.
+   * ES2022 class fields run their initializers first. */
+  parameterPropertiesFirst: boolean;
+  /** `experimentalDecorators`: decorators have the legacy semantics. A
+   * class decorator of one parameter is called the same way under both
+   * semantics, so only the others differ ("members": method, property,
+   * accessor and parameter decorators), unless `emitDecoratorMetadata` makes
+   * every decorated class carry metadata the program can read ("all"). */
+  legacyDecorators: "all" | "members" | null;
+}
+
+/** `target` values below ES2022, as the config parser answers them (the
+ * name, or the enum's number). */
+function targetBelowEs2022(target: unknown): boolean {
+  const name = typeof target === "number" ? scriptTargetName(target) : target;
+  if (typeof name !== "string") return false;
+  const year = /^es(\d+)$/i.exec(name)?.[1];
+  // ES3, ES5 and ES6 are the pre-year spellings.
+  return year !== undefined && (year.length < 4 || Number(year) < 2022);
+}
+
+/** The dialect of the tsconfig that governs each file: the nearest
+ * `tsconfig.json` above it, as for tsc's editors and for single-file
+ * transpilers. A file with no tsconfig above it and a file under
+ * `node_modules` are written for Node's type stripping and have none
+ * (null). Each directory and each tsconfig is read once. */
+function fileDialects7(host: ts.Ts7Host): (fileName: string) => FileDialect | null {
+  const byDirectory = new Map<string, FileDialect | null>();
+  const byConfig = new Map<string, FileDialect | null>();
+  const ofConfig = (configFile: string): FileDialect | null => {
+    let dialect = byConfig.get(configFile);
+    if (dialect === undefined) {
+      dialect = null;
+      // A config that does not parse selects nothing: the entry's own is
+      // reported by adoptProjectConfig7, and a file keeps Node's rule.
+      const text = ts.sys.readFile(configFile) ?? "";
+      if (jsoncSyntaxError(text) === null) {
+        const options = host.parseConfigFile(configFile).options;
+        dialect = {
+          elision: importElisionOptions({ ...options, ...removedImportOptions(text) }),
+          parameterPropertiesFirst:
+            options["useDefineForClassFields"] === false || targetBelowEs2022(options["target"]),
+          legacyDecorators:
+            options["experimentalDecorators"] !== true
+              ? null
+              : options["emitDecoratorMetadata"] === true
+                ? "all"
+                : "members",
+        };
+      }
+      byConfig.set(configFile, dialect);
+    }
+    return dialect;
+  };
+  return (fileName) => {
+    if (isInstalledPackagePath(fileName)) return null;
+    const directory = dirname(fileName);
+    let dialect = byDirectory.get(directory);
+    if (dialect === undefined) {
+      const configFile = ts.findConfigFile(directory, ts.sys.fileExists) ?? null;
+      dialect = configFile === null ? null : ofConfig(configFile);
+      byDirectory.set(directory, dialect);
+    }
+    return dialect;
   };
 }
 
@@ -377,6 +744,19 @@ export interface TypeWorldDifferences {
   /** The project's tsconfig sets `checkJs` (scriptc's own checker always
    * reads JavaScript files; this records whether the project's does). */
   projectCheckJs: boolean;
+  /** The project's own source files, from its tsconfig's `files`/`include`
+   * (normalized paths), or null when the project has no tsconfig. A
+   * JavaScript file outside this set is a dependency's shipped code. */
+  projectSources: ReadonlySet<string> | null;
+  /** Every file whose tsconfig sets `experimentalDecorators`: its classes
+   * and their decorators take the legacy calling convention, evaluation
+   * order and descriptor rules (lowering reads the set through LowerOptions). */
+  legacyDecoratorFiles: ReadonlySet<string>;
+  /** The files whose tsconfig also sets `emitDecoratorMetadata`: their
+   * decorated declarations carry the design-type metadata decorators. */
+  decoratorMetadataFiles: ReadonlySet<string>;
+  /** The project's `module` setting, or null. */
+  projectModule: string | null;
 }
 
 export interface LoadResult {
@@ -415,8 +795,10 @@ export interface LoadResult {
   dynamicImportRejections?: ReadonlyMap<ts.SourceFile, StartupCrash> | undefined;
   /** The JavaScript checker diagnostics preflight admitted under an opinion
    * row (tsc-codes.ts, JS_OPINIONS), each recorded only where no other
-   * filter would have suppressed it. Empty for every program that admits
-   * none — every TypeScript program, and every JavaScript program that
+   * filter would have suppressed it, and the TypeScript diagnostics about
+   * names only the project's libraries declare (libraryWorld). Empty for
+   * every program that admits none — every TypeScript program whose
+   * tsconfig names no such library, and every JavaScript program that
    * compiles without one. Filled by checkPreflight. */
   admittedOpinions?: readonly AdmittedOpinion[];
   /** Node's startup refusal, when the graph carries an import edge Node
@@ -436,6 +818,20 @@ export interface LoadResult {
   /** SC6102 performance notes of the declaration-typed boundary
    * (decl-projection.ts): files whose projection was dropped. */
   declBoundaryNotes?: ScrDiagnostic[];
+  /** SC6008 warnings: imports the build keeps although tsc's output drops
+   * them (import-elision.ts, inlinedOnly). */
+  importWarnings?: ScrDiagnostic[];
+  /** The files the program holds with imports or exports elided
+   * (import-elision.ts), with the text each was rewritten from. The
+   * rewrite keeps every offset, so this text is the build's record of the
+   * source: diagnostics and debug positions point into it, and the frontend
+   * cache compares an edit with it. Absent when there is none. */
+  elidedSources?: ReadonlyMap<string, string>;
+  /** The TypeScript files whose tsconfig compiles class fields in the
+   * constructor (`target` below ES2022, or `useDefineForClassFields: false`):
+   * a class declared there assigns its parameter properties before its
+   * field initializers run. Absent when there is none. */
+  parameterPropertiesFirst?: ReadonlySet<string>;
   /** The files whose JSX the program lowers (jsx-source.ts), by file name.
    * The program holds their rewritten text; positions in diagnostics refer
    * to it. */
@@ -444,16 +840,28 @@ export interface LoadResult {
    * errors are the program's, and its project world when it has errors. */
   tscWorld?: {
     program: ts.Program;
-    /** The program's pre-emit diagnostics, computed once. */
-    diagnostics: readonly ts.Diagnostic[];
+    /** The program's pre-emit diagnostics, computed once. The tsc gate is
+     * their one reader, so a load whose report nobody asks for (a rung of the
+     * npm-static fixpoint) never asks the checker for them. */
+    diagnostics: () => readonly ts.Diagnostic[];
     projectWorld: ts.Program | null;
     /** The declaration-typed boundary rewrote user files: errors fall
      * back to the declaration world (load.projectWorld()), as without it. */
     declWorldFallback?: true;
   };
+  /** With JSX sources: the program the tsc gate reads. It is the original
+   * text, and in a build that compiles packages from their JavaScript it is
+   * the AUTHORED world, where the packages' declarations are visible: the
+   * JSX type surface (`JSX.IntrinsicElements`) exists only in those
+   * declarations, which the lowering world hides. */
+  jsxGateWorld?: () => ts.Program;
   /** How scriptc's type world differs from the project's own tsc setup —
    * used only to label the TypeScript errors those differences cause. */
   typeWorld?: TypeWorldDifferences;
+  /** Whether a file is a dependency's shipped JavaScript (see
+   * dependencyJsPredicate): preflight reports no checker diagnostics for it,
+   * and the lowering compiles it as unchecked JavaScript. */
+  dependencyJs?: (file: string) => boolean;
   /** Coverage-only external host modules: exact bare specifier → local
    * declaration file. These participate in checker resolution but never
    * become runtime module edges. */
@@ -464,20 +872,44 @@ export interface LoadResult {
    * declaration surface. */
   externalTypeSpecifiersByFile: ReadonlyMap<string, readonly string[]>;
   projectWorld: () => ts.Program;
+  /** The program checked with the libraries the project's `lib` names
+   * beside scriptc's own (projectOnlyLibraries): the world in which the
+   * project's own tsc resolves a name such as `HTMLElement`. Preflight asks
+   * it which "cannot find name" errors of the lowering world are names
+   * those libraries declare; nothing is lowered from it. Absent when the
+   * tsconfig names no such library. */
+  libraryWorld?: () => ts.Program;
+}
+
+/** The companion declarations TypeScript pairs with a runtime JavaScript
+ * file (`x.d.mts` with `x.mjs`, `x.d.cts` with `x.cjs`, `x.d.ts` with
+ * `x.js`), in the order its resolver tries them. */
+function declarationCandidatesForRuntimeFile(file: string): string[] {
+  const extension = /\.(mjs|cjs|js)$/.exec(file)?.[1];
+  if (extension === undefined) return [];
+  const stem = file.slice(0, -(extension.length + 1));
+  if (extension === "mjs") return [`${stem}.d.mts`, `${stem}.d.ts`];
+  if (extension === "cjs") return [`${stem}.d.cts`, `${stem}.d.ts`];
+  return [`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`];
+}
+
+/** The companion declaration file of a JavaScript module: the file
+ * TypeScript resolves an import of the module to, so every caller types the
+ * module's exports by it. Null when the module ships no declaration beside
+ * it. The pairing is the one declarationReexportTarget and
+ * declarationHasRuntimeFile use. */
+export function companionDeclarationFile(file: string): string | null {
+  for (const candidate of declarationCandidatesForRuntimeFile(file))
+    if (trackedFileExists(candidate)) return candidate;
+  return null;
 }
 
 function declarationReexportTarget(fromFile: string, specifier: string): string | null {
   const base = resolve(dirname(fromFile), specifier);
   const candidates: string[] = [];
-  const extension = /\.(mjs|cjs|js)$/.exec(base)?.[1];
-  if (extension !== undefined) {
-    const stem = base.slice(0, -(extension.length + 1));
-    if (extension === "mjs") candidates.push(`${stem}.d.mts`, `${stem}.d.ts`);
-    else if (extension === "cjs") candidates.push(`${stem}.d.cts`, `${stem}.d.ts`);
-    else candidates.push(`${stem}.d.ts`, `${stem}.d.mts`, `${stem}.d.cts`);
-  } else {
-    candidates.push(base, `${base}.d.ts`, `${base}.d.mts`, `${base}.d.cts`);
-  }
+  const paired = declarationCandidatesForRuntimeFile(base);
+  if (paired.length > 0) candidates.push(...paired);
+  else candidates.push(base, `${base}.d.ts`, `${base}.d.mts`, `${base}.d.cts`);
   candidates.push(
     resolve(base, "index.d.ts"),
     resolve(base, "index.d.mts"),
@@ -576,6 +1008,14 @@ export interface StartupCrash {
   /** The error's own `url` property: the missing file's URL, for Node's
    * ERR_MODULE_NOT_FOUND of an import() whose target does not exist. */
   url?: string;
+  /** How to change the source so Node accepts it, for the build's warning
+   * (SC6201). The compiled program never reads it. */
+  hint?: string;
+  /** A named export Node's linker proved missing: the module Node loads and
+   * the name it does not export. A reference to that binding never
+   * evaluates — the link error precedes every module — so the lowering
+   * answers such reads as unreachable instead of refusing the program. */
+  missingExport?: { module: string; name: string };
 }
 
 /** True when a coverage mapping names one exact bare host module. TypeScript
@@ -662,6 +1102,22 @@ function externalTypeFileClosure7(
   return new Map([...ownersByFile].map(([file, owners]) => [file, [...owners]] as const));
 }
 
+/** The runtime implementations of the project's own declarations: a
+ * declaration beside the JavaScript Node loads (`lib.d.ts` next to
+ * `lib.js`) describes that module, and the JavaScript is the code that
+ * compiles (resolve.ts's projectDtsRuntimeSibling). The checker resolves
+ * the import to the declaration, so the implementation joins the program
+ * as a root. */
+function declarationTwinRoots7(program: ts.Program): string[] {
+  const roots: string[] = [];
+  for (const sf of program.getSourceFiles()) {
+    if (!sf.isDeclarationFile) continue;
+    const sibling = projectDtsRuntimeSibling(sf.fileName);
+    if (sibling !== null) roots.push(sibling);
+  }
+  return roots;
+}
+
 /** The fallback declaration files of the Node modules the program's files
  * name (fallbackModulesNamedIn) that the program does not hold yet. Each
  * file is read as tsgo reads it; the TypeScript libraries and scriptc's own
@@ -675,12 +1131,176 @@ function fallbackModuleRoots7(program: ts.Program, host: ts.Ts7Host): string[] {
   for (const name of names) {
     const path = tsgoPath(name);
     if (held.has(path) || path === ambient || path === overrides) continue;
-    if (/\/lib\.[^/]*\.d\.ts$/.test(path) && program.getSourceFileMetadata(name)?.isDefaultLibrary)
-      continue;
+    if (isBundledLibraryFile(program, name)) continue;
     for (const file of fallbackModulesNamedIn(host.sourceText(name) ?? ""))
       if (!held.has(file)) roots.add(file);
   }
   return [...roots];
+}
+
+/** The specifiers the project's files name for which only the project's
+ * own resolution settings find declarations (resolveTypesAsProject), with
+ * the file each names, or null when the checker has them all. Read from
+ * each file's import list: the declarations a project writes (the body of
+ * a `declare module` block included) and its TypeScript files alike. */
+function typesAsProject7(
+  program: ts.Program,
+  configFile: string,
+  project: ProjectTypeResolution,
+  mapped: Readonly<Record<string, readonly string[]>> | undefined,
+): Map<string, string> | null {
+  const held = new Set(mapped === undefined ? [] : Object.keys(mapped));
+  const found = new Map<string, string>();
+  const asked = new Set<string>();
+  const ambient = ambientDtsPath();
+  const overrides = overridesDtsPath();
+  for (const name of program.getSourceFileNames()) {
+    if (isInstalledPackagePath(name) || isBundledLibraryFile(program, name)) continue;
+    const path = tsgoPath(name);
+    if (path === ambient || path === overrides || isFallbackDtsPath(name)) continue;
+    const sf = program.getSourceFile(name);
+    if (sf === undefined) continue;
+    const directory = dirname(name);
+    for (const node of sf.imports) {
+      if (!ts.isStringLiteralLike(node)) continue;
+      const specifier = node.text;
+      if (held.has(specifier) || found.has(specifier) || nodeBuiltinNames.has(specifier)) continue;
+      const erased = sf.isDeclarationFile || erasedSpecifier(node);
+      const key = `${directory}\0${erased ? "t" : "v"}\0${specifier}`;
+      if (asked.has(key)) continue;
+      asked.add(key);
+      const file = resolveTypesAsProject(name, specifier, project, erased);
+      if (file === null) continue;
+      found.set(specifier, file);
+      rememberProjectTypes(configFile, specifier, name, erased);
+    }
+  }
+  return found.size === 0 ? null : found;
+}
+
+/** Whether Node erases the import or export that names this specifier
+ * (type-only-imports.ts), or the specifier stands in a type (`import("m")`
+ * in a type position). */
+function erasedSpecifier(specifier: ts.Node): boolean {
+  const parent = specifier.parent;
+  if (parent === undefined) return false;
+  if (ts.isImportDeclaration(parent)) return erasedTypeOnlyImport(parent);
+  if (ts.isExportDeclaration(parent)) return parent.isTypeOnly;
+  return ts.isLiteralTypeNode(parent);
+}
+
+/** A global the runtime provides and scriptc's own package implementations
+ * (packages/compiler/shims) name, which the project's @types/node is too old
+ * to declare: DOMException, absent from @types/node 20.11 and earlier. Such a
+ * project's own code cannot name the global (its tsc rejects it), but
+ * scriptc's implementation of a package it imports does, and would not lower
+ * (an aborted undici fetch rejects with one). The declaration joins the
+ * program exactly then: a program file belongs to a package implementation
+ * and no file of the adopted Node types declares the global. Decided from the
+ * program's files, like the fallback module roots.
+ *
+ * The web stream globals are the other shape: Node's runtime provides them
+ * whatever the project's @types/node says, and a project standing on
+ * @types/node 20.11 and earlier can name them from its own code (its tsc
+ * accepts the names when any dependency's declarations carry them, memfs'
+ * empty interface for one). The declaration joins when a program source
+ * names one of the globals and no declaration file of the program declares
+ * them. */
+function nodeTypesSupplementRoots7(program: ts.Program, host: ts.Ts7Host): string[] {
+  const names = program.getSourceFileNames();
+  const roots: string[] = [];
+  const shims = tsgoPath(packageShimRoot()) + "/";
+  if (names.some((name) => tsgoPath(name).startsWith(shims))) {
+    let declared = false;
+    for (const name of names) {
+      if (isNodeTypesPath(name) && /\bvar\s+DOMException\b/.test(host.sourceText(name) ?? "")) {
+        declared = true;
+        break;
+      }
+    }
+    if (!declared) roots.push(domExceptionDtsPath());
+  }
+  if (programNamesWebStreams7(program) && !programDeclaresWebStreamGlobals7(program, host))
+    roots.push(webStreamsDtsPath());
+  if (programNamesWebSocket7(program, host) && !programDeclaresWebSocket7(program, host))
+    roots.push(webSocketDtsPath());
+  return roots;
+}
+
+/** True when a declaration file of the program already declares the global
+ * (the adopted @types/node of 22 and later, a DOM lib, or any dependency's
+ * own declaration): the supplement would collide, and the global resolves
+ * without it. Only declaration files can declare a global, and only a value
+ * binding matters — an interface alone does not carry the name in a value
+ * position. */
+function programDeclaresWebStreamGlobals7(program: ts.Program, host: ts.Ts7Host): boolean {
+  for (const name of program.getSourceFileNames())
+    if (name.includes(".d.") && /\bvar\s+ReadableStream\b/.test(host.sourceText(name) ?? ""))
+      return true;
+  return false;
+}
+
+/** True when a file of the program declares a WebSocket value binding (a
+ * program's own `declare global { var WebSocket: ... }`, a DOM lib, or
+ * @types/node 22 and later). The bundled supplement then stays out: a second
+ * `var` of a different type is TS2403 in the project's own tsc too, and the
+ * project's declaration is the one the program means. */
+function programDeclaresWebSocket7(program: ts.Program, _host: ts.Ts7Host): boolean {
+  for (const name of program.getSourceFileNames()) {
+    if (isFallbackDtsPath(name)) continue;
+    const sf = program.getSourceFile(name);
+    if (sf !== undefined && sourceDeclaresGlobalWebSocket7(sf)) return true;
+  }
+  return false;
+}
+
+/** Whether a source file declares WebSocket as a global value binding: a
+ * top-level `var` of a script, or a `declare global` block of a module. A
+ * comment that mentions it, a module-scoped top-level `var`, a function-local
+ * `var` and a type-only interface do not. */
+function sourceDeclaresGlobalWebSocket7(sf: ts.SourceFile): boolean {
+  const isWebSocketVariable = (stmt: ts.Statement): boolean => {
+    if (!ts.isVariableStatement(stmt)) return false;
+    return stmt.declarationList.declarations.nodes.some(
+      (decl) => ts.isIdentifier(decl.name) && decl.name.text === "WebSocket",
+    );
+  };
+  const topLevel = sf.statements.nodes;
+  if (!ts.isExternalModule(sf)) {
+    for (const stmt of topLevel) if (isWebSocketVariable(stmt)) return true;
+  }
+  for (const stmt of topLevel) {
+    if (!ts.isModuleDeclaration(stmt) || stmt.name.text !== "global") continue;
+    const body = stmt.body;
+    if (body === undefined || !ts.isModuleBlock(body)) continue;
+    for (const inner of body.statements.nodes) if (isWebSocketVariable(inner)) return true;
+  }
+  return false;
+}
+
+/** True when a file of the program names the WebSocket global at all. */
+function programNamesWebSocket7(program: ts.Program, host: ts.Ts7Host): boolean {
+  for (const name of program.getSourceFileNames()) {
+    if (isFallbackDtsPath(name)) continue;
+    if (/\bWebSocket\b/.test(host.sourceText(name) ?? "")) return true;
+  }
+  return false;
+}
+
+/** The web stream globals' names, each matched as a whole word: an ASCII
+ * letter, digit, `$` or `_`, or any code unit outside ASCII, on neither
+ * side. */
+const WEB_STREAM_GLOBAL_WORD =
+  /(?<![0-9A-Za-z$_\u0080-\uffff])(?:ReadableStream|ReadableStreamDefaultReader|ReadableStreamBYOBReader|ReadableStreamBYOBRequest|ReadableStreamDefaultController|ReadableByteStreamController|WritableStream|WritableStreamDefaultWriter|WritableStreamDefaultController|TransformStream|TransformStreamDefaultController|CompressionStream|DecompressionStream|CountQueuingStrategy|ByteLengthQueuingStrategy|TextEncoderStream|TextDecoderStream)(?![0-9A-Za-z$_\u0080-\uffff])/;
+
+/** True when a program source (user code or compiled npm JavaScript) names a
+ * web stream global. Like programNamesTemporal7, a cheap syntactic scan of
+ * the implementation files root discovery already materialized; a mention in
+ * a comment or string also counts, which only adds the declarations. */
+function programNamesWebStreams7(program: ts.Program): boolean {
+  for (const sf of program.getImplementationSourceFiles())
+    if (ts.sourceTextMatches(sf, WEB_STREAM_GLOBAL_WORD)) return true;
+  return false;
 }
 
 /** Program roots hidden behind canonical createRequire bindings. tsgo
@@ -735,6 +1355,39 @@ function createRequireProgramRoots7(program: ts.Program): string[] {
   return [...roots].sort();
 }
 
+/** Program roots named only by a BOUNDED dynamic import() (SPEC §5.1 of
+ * results/designs/island-dynamic-subgraphs): tsgo includes a literal
+ * import()'s target in the program, but a computed specifier is opaque to it,
+ * so the bound's path values must join the program as roots themselves. A
+ * value resolves to the exact file it names, as Node resolves it at run time:
+ * a `.js` spelling never answers with the `.ts` source beside it. */
+function boundedDynamicImportRoots7(program: ts.Program): string[] {
+  const known = new Set(program.getSourceFileNames().map((name) => tsgoPath(resolve(name))));
+  const roots = new Set<string>();
+  let ctx: SpecifierBoundContext | null = null;
+  for (const sf of program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile || sf.fileName.endsWith(".json")) continue;
+    for (const call of moduleSourceCandidates(program, sf).calls) {
+      if (call.expression.kind !== ts.SyntaxKind.ImportKeyword) continue;
+      const arg = call.arguments.nodes[0];
+      if (arg === undefined || ts.isStringLiteralLike(arg)) continue;
+      ctx ??= specifierBoundContextOf(program);
+      const bound = boundSpecifier(ctx, arg as ts.Expression);
+      if (bound.kind !== "set") continue;
+      for (const value of bound.values) {
+        if (!isPathSpecifier(value)) continue;
+        const path = resolveNodeRuntimeModule(sf.fileName, value);
+        // A declaration file or a non-module artifact (JSON, native addon)
+        // keeps its run-time answer: the load never reaches a compiled module.
+        if (path === null || known.has(path) || !/\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/.test(path))
+          continue;
+        roots.add(path);
+      }
+    }
+  }
+  return [...roots].sort();
+}
+
 /** Whether the tsc gate can keep a file's diagnostics when the program
  * loads: it drops all of an opted-in package's files and of the package
  * shims (keptErrors in preflight also drops unselected package JavaScript,
@@ -762,66 +1415,219 @@ export function entryPackageFilePredicate(entryPath: string): (file: string) => 
   };
 }
 
-/** maxNodeModuleJsDepth can omit relative imports within an admitted
- * package, and opted-in packages deep in the dependency graph. Discover
- * their runtime sources to a fixpoint so the checker and module resolver
- * see the same graph regardless of import traversal order or depth. */
+/** Whether `file` is a dependency's shipped JavaScript: not an explicit
+ * entry package's own source, under node_modules or a workspace package's
+ * shipped files, or outside the project's own sources (the files its
+ * tsconfig's `files`/`include` names). Preflight reports no checker
+ * diagnostics for such a file, and the lowering compiles it as unchecked
+ * JavaScript so the two stances agree. The project's `checkJs` asks tsc to
+ * check the project's own JavaScript, not a package's; `// @ts-check` is the
+ * module author's own request to be checked and still applies. */
+export function dependencyJsPredicate(
+  entryFileName: string,
+  projectSources: ReadonlySet<string> | null,
+): (file: string) => boolean {
+  const entryPackageFile = entryPackageFilePredicate(entryFileName);
+  return (file) => {
+    if (entryPackageFile(file)) return false;
+    if (isNodeModulesPath(file)) return true;
+    if (workspacePackageOfPath(file) !== null && !isWorkspaceSourcePath(file)) return true;
+    return projectSources !== null && !projectSources.has(tsgoPath(resolve(file)));
+  };
+}
+
+/** A module edge of a file: its specifier and the resolution kind preflight
+ * uses for it. */
+export interface ModuleEdge {
+  specifier: string;
+  kind: "import" | "require";
+}
+
+/** The module edges tsgo counts in a JavaScript file: import and export
+ * declarations, `import x = require()`, and every literal `require()` and
+ * `import()` call. Read from the file's syntax alone, for a file no program
+ * holds yet. */
+export function moduleEdgesOfSyntax(sf: ts.SourceFile): ModuleEdge[] {
+  const edges: ModuleEdge[] = [];
+  const literal = (node: ts.Node | undefined): string | null =>
+    node !== undefined && ts.isStringLiteralLike(node) ? node.text : null;
+  const visit = (node: ts.Node): void => {
+    if (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) {
+      const specifier = literal(node.moduleSpecifier);
+      if (specifier !== null) edges.push({ specifier, kind: "import" });
+      return;
+    }
+    if (ts.isImportEqualsDeclaration(node)) {
+      const reference = node.moduleReference;
+      const specifier = ts.isExternalModuleReference(reference)
+        ? literal(reference.expression)
+        : null;
+      if (specifier !== null) edges.push({ specifier, kind: "require" });
+      return;
+    }
+    if (ts.isCallExpression(node)) {
+      const specifier = literal(node.arguments.nodes[0]);
+      if (specifier !== null) {
+        if (node.expression.kind === ts.SyntaxKind.ImportKeyword)
+          edges.push({ specifier, kind: "import" });
+        else if (ts.isIdentifier(node.expression) && node.expression.text === "require")
+          edges.push({ specifier, kind: "require" });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return edges;
+}
+
+/** How a load roots opted-in packages' JavaScript. */
+export interface PackageRoots {
+  /** The module edges of a package file no program holds yet, read from
+   * the text the load's host serves. */
+  edges: (file: string) => readonly ModuleEdge[];
+  /** The project world, which checks authored code against the packages'
+   * published declarations: an edge roots its runtime file only where no
+   * declaration answers the specifier (a package that ships none is typed
+   * from its JavaScript there too). The lowering world roots every edge. */
+  declared: boolean;
+}
+
+/** The runtime JavaScript the program compiles that tsgo's own import walk
+ * does not load. tsgo adds a JavaScript file under node_modules only as a
+ * root (maxNodeModuleJsDepth stays 0, so a package that is not compiled is
+ * typed exactly as it is without any compiled package), so the files of the
+ * packages that DO compile are named here: the entry package's own
+ * JavaScript, an opted-in package's internal edges, and the runtime file of
+ * every bare edge into an opted-in package.
+ *
+ * `packageRoots` is null for a load with no opted-in package. Its `edges`
+ * reads the edges of a file the program does not hold yet, so one call
+ * follows an opted-in package's whole import graph instead of one level of
+ * it per program. The caller's fixpoint over rebuilt programs stays the
+ * authority: an edge the syntax read misses is found in the next program's
+ * own import list. */
 function entryPackageProgramRoots7(
   program: ts.Program,
   entryPath: string,
-  rootNpmStaticEdges: boolean,
+  packageRoots: PackageRoots | null,
+  jsxOptions: ts.Ts7CompilerOptions,
 ): string[] {
   const belongsToEntry = entryPackageFilePredicate(entryPath);
   const roots = new Set<string>();
-  for (const sf of program.getImplementationSourceFiles()) {
+  /** The file an edge adds to the roots, or null: a file the program
+   * already holds, or an edge that names no compiled JavaScript. */
+  const rootOf = (
+    from: string,
+    spec: string,
+    kind: "import" | "require",
+    /** True for an `export … from` edge: Node evaluates the module, so a
+     * declaration file cannot stand in for its runtime JavaScript, even in
+     * the project world that types authored code from declarations. */
+    evaluates = false,
+  ): string | null => {
+    // The project edge, from any program file: a relative import, or a
+    // tsconfig path, that lands on the entry package's JavaScript, on an
+    // opted-in package's, or on a source package's (tsgo's own walk loads
+    // no JavaScript under node_modules).
+    const target = resolveProjectModule(from, spec);
     if (
-      sf.isDeclarationFile ||
-      (!belongsToEntry(sf.fileName) && npmStaticPackageOfPath(sf.fileName) === null)
+      target !== null &&
+      (belongsToEntry(target) ||
+        npmStaticPackageOfPath(target) !== null ||
+        isSourcePackagePath(target)) &&
+      isJsSourceFileName(target)
     )
-      continue;
+      return program.getSourceFile(target) === undefined ? target : null;
+    // A bare edge into an opted-in package, from any program file (a
+    // program module, a workspace source package, another opted-in
+    // package): root the runtime file the edge lowers to (preflight's own
+    // resolution and miss rule), however deep in the dependency graph the
+    // importer sits. A project answer that is the package's declaration
+    // file (a tsconfig path mapped onto an installed package) is the same
+    // edge. The project world asks for the declaration first and roots
+    // the JavaScript only where there is none.
+    // (resolveBareModule directly: resolveNpmImport7's workspace
+    // registration stays with preflight's own walk.)
+    if (packageRoots === null || isRelativeSpecifier(spec)) return null;
+    if (target !== null && !(isNodeModulesPath(target) && !isJsSourceFileName(target))) return null;
+    if (spec.startsWith("#") || canonicalBuiltinModule(spec) !== null) return null;
+    if (
+      !evaluates &&
+      packageRoots.declared &&
+      resolveBareModule(from, spec, "types-only", kind) !== null
+    )
+      return null;
+    const npm = resolveBareModule(from, spec, undefined, kind);
+    if (npm === null || !isNpmStaticPackage(npm.packageName)) return null;
+    // A package whose declarations sit beside its runtime file (index.d.ts
+    // beside index.mjs, with an "exports" map that names no types
+    // condition) answers the types-first query with the declaration; the
+    // program compiles the runtime file the js-only pass resolves, which is
+    // the edge's JavaScript.
+    let runtimeFile = npm.typesFile;
+    if (!isJsSourceFileName(runtimeFile)) {
+      const js = resolveBareModule(from, spec, "js-only", kind);
+      if (js === null) return null;
+      runtimeFile = js.typesFile;
+    }
+    return (isNodeModulesPath(runtimeFile) || npm.workspaceDir !== undefined) &&
+      isJsSourceFileName(runtimeFile) &&
+      npmStaticProgramFile(program, runtimeFile) === null
+      ? tsgoPath(resolve(runtimeFile))
+      : null;
+  };
+  for (const sf of program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
     for (const specifier of sf.imports) {
       if (!ts.isStringLiteralLike(specifier)) continue;
-      const target = resolveProjectModule(sf.fileName, specifier.text);
-      if (
-        target !== null &&
-        (belongsToEntry(target) || npmStaticPackageOfPath(target) !== null) &&
-        isJsSourceFileName(target) &&
-        program.getSourceFile(target) === undefined
-      )
-        roots.add(target);
-      // An opted-in package's bare edge counts against the same depth
-      // budget: tsgo charges every node_modules JS hop, so express's
-      // body-parser → qs → side-channel → get-intrinsic chain runs out of
-      // depth before its leaves load. Root the runtime file this edge
-      // lowers to (preflight's own resolution and miss rule) so the leaf
-      // joins like a shallow one; complete programs add nothing. Only
-      // the shadowed lowering world does this (the authored world checks
-      // user code against declarations), and only from package files: a
-      // program file's own edges are never deeper than one hop.
-      // (resolveBareModule directly: resolveNpmImport7's workspace
-      // registration stays with preflight's own walk.)
-      if (
-        target === null &&
-        rootNpmStaticEdges &&
-        npmStaticPackageOfPath(sf.fileName) !== null &&
-        !isRelativeSpecifier(specifier.text)
-      ) {
-        const spec = specifier.text;
-        if (spec.startsWith("#") || canonicalBuiltinModule(spec) !== null) continue;
-        const npm = resolveBareModule(
-          sf.fileName,
-          spec,
-          undefined,
-          moduleSpecifierKind7(specifier),
-        );
-        if (
-          npm !== null &&
-          isNpmStaticPackage(npm.packageName) &&
-          (isNodeModulesPath(npm.typesFile) || npm.workspaceDir !== undefined) &&
-          isJsSourceFileName(npm.typesFile) &&
-          npmStaticProgramFile(program, npm.typesFile) === null
-        )
-          roots.add(tsgoPath(resolve(npm.typesFile)));
+      const root = rootOf(sf.fileName, specifier.text, moduleSpecifierKind7(specifier));
+      if (root !== null) roots.add(root);
+    }
+    // `export … from "./pkg"` names a load edge too (Node evaluates the
+    // module), but TypeScript's import list holds only import declarations.
+    // Without this a star or named re-export from an opted-in package never
+    // roots the package's runtime JavaScript, so its implementation never
+    // joins the program and every name it supplies becomes an island.
+    for (const stmt of sf.statements.nodes) {
+      if (stmt.isTypeOnly || !ts.isExportDeclaration(stmt)) continue;
+      const specifier = stmt.moduleSpecifier;
+      if (specifier === undefined || !ts.isStringLiteralLike(specifier)) continue;
+      const root = rootOf(sf.fileName, specifier.text, "import", true);
+      if (root !== null) roots.add(root);
+    }
+  }
+  // JSX with the automatic runtime imports `react/jsx-runtime` (or the
+  // project's jsxImportSource), an edge the file's own import list does not
+  // name: the rewrite that adds it runs after this discovery. Rooting the
+  // runtime module here is what lets the package compile statically instead
+  // of becoming a Node island.
+  const jsxMode = jsxEmitName(jsxOptions.jsx as string | number | undefined);
+  if (jsxMode !== undefined) {
+    for (const sf of program.getImplementationSourceFiles()) {
+      if (sf.isDeclarationFile || /\.[mc]?ts$/i.test(sf.fileName) || !containsJsx(sf)) continue;
+      const plan = jsxEmitPlan(
+        {
+          jsx: jsxMode,
+          jsxFactory: jsxOptions.jsxFactory as string | undefined,
+          jsxFragmentFactory: jsxOptions.jsxFragmentFactory as string | undefined,
+          jsxImportSource: jsxOptions.jsxImportSource as string | undefined,
+          reactNamespace: jsxOptions.reactNamespace as string | undefined,
+        },
+        jsxPragmas(sf.text),
+      );
+      if (plan.runtime !== "automatic") continue;
+      const spec = `${plan.importSource}/${plan.development ? "jsx-dev-runtime" : "jsx-runtime"}`;
+      const root = rootOf(sf.fileName, spec, "import");
+      if (root !== null) roots.add(root);
+    }
+  }
+  if (packageRoots !== null) {
+    // Insertion order: the set grows while it is walked.
+    for (const file of roots) {
+      if (npmStaticPackageOfPath(file) === null) continue;
+      for (const edge of packageRoots.edges(file)) {
+        const root = rootOf(file, edge.specifier, edge.kind);
+        if (root !== null) roots.add(root);
       }
     }
   }
@@ -838,31 +1644,16 @@ const TEMPORAL_LIB = "lib.esnext.temporal.d.ts";
  * mention in a comment or string also counts, which only adds the lib
  * slice. */
 function programNamesTemporal7(program: ts.Program): boolean {
-  for (const sf of program.getImplementationSourceFiles()) {
-    const text = sf.text;
-    for (
-      let at = text.indexOf(TEMPORAL_GLOBAL);
-      at >= 0;
-      at = text.indexOf(TEMPORAL_GLOBAL, at + 8)
-    ) {
-      if (!isIdentifierCharAt(text, at - 1) && !isIdentifierCharAt(text, at + 8)) return true;
-    }
-  }
+  for (const sf of program.getImplementationSourceFiles())
+    if (ts.sourceTextMatches(sf, TEMPORAL_WORD)) return true;
   return false;
 }
 
-function isIdentifierCharAt(text: string, index: number): boolean {
-  if (index < 0 || index >= text.length) return false;
-  const c = text.charCodeAt(index);
-  return (
-    (c >= 48 && c <= 57) ||
-    (c >= 65 && c <= 90) ||
-    (c >= 97 && c <= 122) ||
-    c === 36 ||
-    c === 95 ||
-    c > 127
-  );
-}
+/** The temporal global's name with no identifier character on either side:
+ * an ASCII letter, digit, `$` or `_`, or any code unit outside ASCII. */
+const TEMPORAL_WORD = new RegExp(
+  `(?<![0-9A-Za-z$_\\u0080-\\uffff])${TEMPORAL_GLOBAL}(?![0-9A-Za-z$_\\u0080-\\uffff])`,
+);
 
 /** "require" for a CommonJS edge (`require("x")`, `import x = require("x")`),
  * "import" for every ESM form — the resolution kind preflight uses. */
@@ -887,6 +1678,7 @@ function lowerProgramJsx7(
   const sources = new Map<string, LoweredJsx>();
   const mode = jsxEmitName(options.jsx as string | number | undefined);
   if (mode === undefined) return { sources, refusal: null };
+  const contextTypes = jsxContextTypes7(program);
   for (const sf of program.getImplementationSourceFiles()) {
     if (sf.isDeclarationFile || /\.[mc]?ts$/.test(sf.fileName) || !containsJsx(sf)) continue;
     const at = firstJsx(sf)!;
@@ -912,17 +1704,325 @@ function lowerProgramJsx7(
       },
       jsxPragmas(sf.text),
     );
-    sources.set(sf.fileName, lowerJsx(sf, plan));
+    sources.set(sf.fileName, lowerJsx(sf, plan, contextTypes));
   }
   return { sources, refusal: null };
+}
+
+/** The constraint the rewrite places on a JSX slot expression that needs
+ * one, or undefined. A TypeScript file's implicit-any report stops the
+ * build; a JavaScript file admits it (the JS_OPINIONS rows), so it keeps the
+ * lowering it had. A component's slot is read through the component's own
+ * props type, which names a module-private prop type the site cannot spell;
+ * elsewhere the slot's contextual type is printed with fully qualified names
+ * (`import("react").MouseEventHandler<HTMLButtonElement>`) so the text reads
+ * the same from the rewritten file. A spread is constrained to the partial
+ * props type, since the element's other attributes supply the rest. The
+ * checker is asked only for the sites whose functions need it, and is built
+ * on the first such site. */
+function jsxContextTypes7(program: ts.Program): JsxContextTypes {
+  let checker: ReturnType<ts.Program["getTypeChecker"]> | null = null;
+  const cached = new Map<ts.Expression, string | undefined>();
+  return (expression, helpers) => {
+    if (!/\.[mc]?tsx$/i.test(expression.getSourceFile().fileName)) return undefined;
+    if (cached.has(expression)) return cached.get(expression);
+    let text: string | undefined;
+    if (jsxSlotNeedsContext(expression)) {
+      try {
+        checker ??= program.getTypeChecker();
+        const slot = jsxSlot7(expression);
+        text = slot === null ? undefined : jsxElementSlotText7(checker, slot, helpers);
+        if (text === undefined) {
+          const contextual = jsxContextTypeText7(checker, expression);
+          // A spread supplies only the props its object has: the element's
+          // other attributes supply the rest.
+          text =
+            contextual === undefined
+              ? undefined
+              : slot !== null && slot.name === null
+                ? `${helpers.partial()}<${contextual}>`
+                : contextual;
+        }
+      } catch {
+        text = undefined;
+      }
+    }
+    cached.set(expression, text);
+    return text;
+  };
+}
+
+type JsxChecker = ReturnType<ts.Program["getTypeChecker"]>;
+
+/** The slot's constraint read from the element: the props member the
+ * expression fills, or the partial props type for a spread. Reading it
+ * through the tag keeps a type whose name the site cannot see (a component's
+ * module-private prop type) usable, because the indexed access resolves where
+ * the component is declared. A union props type is narrowed to the arm the
+ * element's discriminant selects, since indexing the union itself would lose
+ * it. Undefined for an intrinsic tag, a tag that is not an entity name, a
+ * `key` or `ref` (which JSX types itself), a union no single discriminant
+ * selects, and a generic component (whose instantiated props the printed
+ * contextual type names). */
+function jsxElementSlotText7(
+  checker: JsxChecker,
+  slot: JsxSlot7,
+  helpers: JsxTypeHelpers,
+): string | undefined {
+  const element = jsxElementPropsTag7(checker, slot.opening);
+  if (element === undefined) return undefined;
+  const props = `${helpers.known()}<${helpers.props()}<typeof ${element.tagText}>>`;
+  // A spread provides only some props; the element's other attributes supply
+  // the rest, and which union arm they select is the printed contextual type.
+  if (slot.name === null)
+    return element.arm === undefined
+      ? `${helpers.partial()}<${props} & { ref?: any; key?: any }>`
+      : undefined;
+  const target =
+    element.arm === undefined ? props : `${helpers.arm()}<${props}, ${element.arm.text}>`;
+  if (slot.name === "children" && slot.index !== undefined) {
+    // One child of several is typed by one member of the children prop, and
+    // the element passes them as an array or a tuple in source order.
+    const children = jsxPropertyType7(
+      checker,
+      element.arm?.type ?? element.props,
+      "children",
+      slot.opening,
+    );
+    if (children === undefined || !(checker.isArrayType(children) || checker.isTupleType(children)))
+      return undefined;
+    return `${target}["children"][${slot.index}]`;
+  }
+  return `${target}[${JSON.stringify(slot.name)}]`;
+}
+
+/** A named property's type on `type`, or undefined. */
+function jsxPropertyType7(
+  checker: JsxChecker,
+  type: ts.Type,
+  name: string,
+  location: ts.Node,
+): ts.Type | undefined {
+  const symbol = checker.getPropertyOfType(type, name);
+  return symbol === undefined ? undefined : checker.getTypeOfSymbolAtLocation(symbol, location);
+}
+
+/** The tag of a value-based element whose props type the tag names exactly:
+ * a function component checked against one non-generic call signature, or a
+ * class component. A union props type carries the discriminant the element
+ * provides, so the selected arm names the callback the site checked. */
+function jsxElementPropsTag7(
+  checker: JsxChecker,
+  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
+): { tagText: string; props: ts.Type; arm?: { type: ts.Type; text: string } } | undefined {
+  const tagText = jsxValueTagText(opening.tagName);
+  if (tagText === undefined) return undefined;
+  const tagType = checker.getTypeAtLocation(opening.tagName);
+  const construct = checker.getConstructSignatures(tagType);
+  const call = checker.getCallSignatures(tagType);
+  const classLike = construct.length > 0;
+  const signatures = classLike ? construct : call;
+  // JSX checks a function component against one call signature; an overload
+  // set would name a different one.
+  if (!classLike && call.length !== 1) return undefined;
+  // A generic component instantiates its props at the JSX site; naming the
+  // component's own type would name another instantiation.
+  if (signatures.some((signature) => signature.getTypeParameters().length > 0)) return undefined;
+  const signature = signatures[0];
+  if (signature === undefined) return undefined;
+  const props = jsxSignaturePropsType7(checker, signature, opening, classLike);
+  if (props === undefined) return undefined;
+  if (!props.isUnionType()) return { tagText, props };
+  // Indexing the union would lose the arm the element's discriminant selects.
+  const arm = jsxDiscriminant7(checker, props, opening);
+  return arm === undefined ? undefined : { tagText, props, arm };
+}
+
+/** The type literal an element's literal attribute uses to select one arm of
+ * a union props type, or undefined when no single arm is selected. */
+function jsxDiscriminant7(
+  checker: JsxChecker,
+  props: ts.Type,
+  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
+): { type: ts.Type; text: string } | undefined {
+  for (const property of opening.attributes.properties.nodes) {
+    if (!ts.isJsxAttribute(property) || !ts.isIdentifier(property.name)) continue;
+    const attribute = property.name.text;
+    if (attribute === undefined) continue;
+    const literal = jsxAttributeLiteral7(property.initializer);
+    if (literal === undefined) continue;
+    const name = /^[A-Za-z_$][\w$]*$/.test(attribute) ? attribute : JSON.stringify(attribute);
+    const matches = props.getTypes().filter((arm) => {
+      const member = checker.getPropertyOfType(arm, attribute);
+      if (member === undefined) return false;
+      const type = checker.getTypeOfSymbolAtLocation(member, opening);
+      return checker
+        .typeToString(type)
+        .split(" | ")
+        .some((part) => part === literal);
+    });
+    if (matches.length === 1) return { type: matches[0]!, text: `{ ${name}: ${literal} }` };
+  }
+  return undefined;
+}
+
+/** A JSX attribute value that is a literal type, as type text. */
+function jsxAttributeLiteral7(value: ts.JsxAttributeValue | undefined): string | undefined {
+  if (value === undefined) return "true";
+  if (ts.isStringLiteral(value)) return JSON.stringify(value.text);
+  if (!ts.isJsxExpression(value) || value.expression === undefined) return undefined;
+  const expression = value.expression;
+  if (ts.isStringLiteral(expression)) return JSON.stringify(expression.text);
+  if (ts.isNumericLiteral(expression)) return expression.text;
+  if (expression.kind === ts.SyntaxKind.TrueKeyword) return "true";
+  if (expression.kind === ts.SyntaxKind.FalseKeyword) return "false";
+  return undefined;
+}
+
+/** The props type a component signature declares: a class instance's `props`
+ * member, or a function component's first parameter. */
+function jsxSignaturePropsType7(
+  checker: JsxChecker,
+  signature: ReturnType<JsxChecker["getSignaturesOfType"]>[number],
+  location: ts.Node,
+  classLike: boolean,
+): ts.Type | undefined {
+  if (classLike) {
+    const instance = checker.getReturnTypeOfSignature(signature);
+    const props = checker.getPropertyOfType(instance, "props");
+    return props === undefined ? undefined : checker.getTypeOfSymbolAtLocation(props, location);
+  }
+  const parameter = signature.getParameters()[0];
+  return parameter === undefined
+    ? undefined
+    : checker.getTypeOfSymbolAtLocation(parameter, location);
+}
+
+/** The contextual type the as-written program gives the expression. */
+function jsxContextTypeText7(checker: JsxChecker, expression: ts.Expression): string | undefined {
+  const type = checker.getContextualType(expression);
+  if (type === undefined) return undefined;
+  const text = checker.typeToString(
+    type,
+    expression,
+    ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseFullyQualifiedType,
+  );
+  // A type without a call signature gives the functions no parameter type,
+  // and printer comments (`/*unresolved*/`) do not parse.
+  if (
+    text === "" ||
+    text === "any" ||
+    text === "unknown" ||
+    text === "never" ||
+    text === "error" ||
+    text.includes("/*")
+  )
+    return undefined;
+  return text;
+}
+
+/** The JSX slot an expression fills, and the element whose attributes type
+ * gives it its type, or null when the expression is not in a slot a
+ * component's props type answers (an intrinsic tag's attribute is answered
+ * by JSX.IntrinsicElements; a fragment has no tag; a ref, a key and one of
+ * several children keep the contextual type the checker reported). */
+interface JsxSlot7 {
+  opening: ts.JsxOpeningElement | ts.JsxSelfClosingElement;
+  /** The props member the expression fills; null for a spread of props. */
+  name: string | null;
+  /** For one child of several: its position among the element's children. */
+  index?: number;
+}
+
+function jsxSlot7(expression: ts.Expression): JsxSlot7 | null {
+  const holder = expression.parent;
+  if (holder === undefined) return null;
+  if (ts.isJsxSpreadAttribute(holder)) return jsxSlotOfAttributes(holder.parent, null);
+  if (!ts.isJsxExpression(holder) || holder.parent === undefined) return null;
+  const parent = holder.parent;
+  if (ts.isJsxAttribute(parent)) {
+    const name = jsxAttributeNameText(parent.name);
+    // JSX types a key and a ref through its own attributes as well as props.
+    if (name === undefined || name === "key" || name === "ref") return null;
+    return jsxSlotOfAttributes(parent.parent, name);
+  }
+  if (ts.isJsxElement(parent)) {
+    // A spread child shifts the positions the rest fill, and an element with
+    // one child passes that child itself rather than an array or a tuple.
+    const position = jsxChildPosition7(parent, holder);
+    if (position === undefined) return null;
+    return {
+      opening: parent.openingElement,
+      name: "children",
+      ...(position.count > 1 ? { index: position.index } : {}),
+    };
+  }
+  return null;
+}
+
+/** The child's zero-based position among the element's value-emitting
+ * children, and how many there are; undefined when a spread child makes the
+ * positions the type does not fix. */
+function jsxChildPosition7(
+  node: ts.JsxElement,
+  child: ts.JsxChild,
+): { index: number; count: number } | undefined {
+  let count = 0;
+  let position: number | undefined;
+  for (const candidate of node.children.nodes) {
+    if (ts.isJsxExpression(candidate) && candidate.dotDotDotToken !== undefined) return undefined;
+    if (!jsxChildEmits7(candidate)) continue;
+    if (candidate === child) position = count;
+    count++;
+  }
+  return position === undefined ? undefined : { index: position, count };
+}
+
+function jsxChildEmits7(child: ts.JsxChild): boolean {
+  if (ts.isJsxText(child)) return !child.containsOnlyTriviaWhiteSpaces;
+  if (ts.isJsxExpression(child)) return child.expression !== undefined;
+  return true;
+}
+
+function jsxSlotOfAttributes(node: ts.Node | undefined, name: string | null): JsxSlot7 | null {
+  const parent = node?.parent;
+  if (parent === undefined) return null;
+  if (ts.isJsxOpeningElement(parent) || ts.isJsxSelfClosingElement(parent))
+    return { opening: parent, name };
+  return null;
+}
+
+function jsxAttributeNameText(name: ts.JsxAttributeName): string | undefined {
+  if (ts.isIdentifier(name)) return name.text;
+  if (ts.isJsxNamespacedName(name)) return `${name.namespace.text}:${name.name.text}`;
+  return undefined;
+}
+
+/** The tag's text when it names a value a type query can read
+ * (`Tag`, `UI.Tag`), or undefined for an intrinsic tag, a namespaced one, and
+ * an expression such as `this.Tag`. */
+function jsxValueTagText(tag: ts.JsxTagNameExpression): string | undefined {
+  if (ts.isIdentifier(tag)) return isIntrinsicJsxName(tag.text) ? undefined : tag.text;
+  if (ts.isPropertyAccessExpression(tag)) return jsxEntityText(tag);
+  return undefined;
+}
+
+function jsxEntityText(node: ts.Expression): string | undefined {
+  if (ts.isIdentifier(node)) return node.text;
+  if (ts.isPropertyAccessExpression(node)) {
+    const left = jsxEntityText(node.expression);
+    return left === undefined ? undefined : `${left}.${node.name.text}`;
+  }
+  return undefined;
 }
 
 function loadProgram7(
   host: ts.Ts7Host,
   entryPath: string,
   externalTypes: ReadonlyMap<string, string> = new Map(),
-  /** The --npm-static lowering world: root opted-in packages' deep edges. */
-  rootNpmStaticEdges = false,
+  /** How this load roots opted-in packages' JavaScript
+   * (entryPackageProgramRoots7); null with no opted-in package. */
+  packageRoots: PackageRoots | null = null,
   /** The declaration-typed boundary's projection (decl-projection.ts):
    * answers rewritten user files for the lowering world, or null. */
   projector?: (program: ts.Program) => DeclProjection | null,
@@ -938,26 +2038,46 @@ function loadProgram7(
       : null,
   );
   const nodeTypes = config.configFile ? resolveNodeTypes7(entryPath) : null;
-  // skipLibCheck is FORCED with @types/node in the program: checking a
-  // third-party lib's internals against OUR lib choice (es2025, no dyn) is
-  // not scriptc's fence and drowns real diagnostics in hundreds of
-  // .d.ts-internal errors. Fence discipline never depended on it: the
-  // lowerer checks provenance and forms at every use site.
-  let options: ts.Ts7CompilerOptions = nodeTypes
-    ? { ...config.options, skipLibCheck: true }
-    : { ...config.options };
-  // --npm-static: opted-in packages' shipped JS must be TYPE-INCLUDED (not
-  // just resolved) — without maxNodeModuleJsDepth, node_modules JS types as
-  // an implicit-any module (TS7016) and nothing infers. Only flagged
-  // compiles pay this; flagless builds keep the exact historical options.
-  // Eight levels retain package-internal re-export chains such as Effect's;
-  // the former four-level cap left valid bindings outside the checker graph.
-  if (npmStaticActive()) options.maxNodeModuleJsDepth = 8;
+  /** Whether the program type-checks against the bundled Node fallback
+   * declarations. A config-less project plans them, but a dependency can
+   * still pull the project's installed `@types/node` in (a
+   * `/// <reference types="node" />` directive resolves from the referring
+   * file regardless of the program roots), and the fallback then stands
+   * down. */
+  let nodeFallback = nodeTypes === null;
+  // skipLibCheck is FORCED for every program: checking a third-party lib's
+  // internals against OUR lib choice (es2025, no dyn, and the bundled Node
+  // declarations when the project has no @types/node) is not scriptc's
+  // fence and drowns real diagnostics in hundreds of .d.ts-internal
+  // errors. An error inside an INSTALLED package's declarations (glob's
+  // `NodeJS.Platform`, say) must not fail that package's island build —
+  // its own tsconfig checks it, and our reduced ambient cannot declare
+  // every type name a published .d.ts spells. Uses of those types in
+  // program code stay checked, as under tsc. Fence discipline never
+  // depended on it: the lowerer checks provenance and forms at every use
+  // site.
+  let options: ts.Ts7CompilerOptions = { ...config.options, skipLibCheck: true };
+  // Opted-in packages' shipped JavaScript must be TYPE-INCLUDED (not just
+  // resolved): otherwise it types as an implicit-any module (TS7016) and
+  // nothing infers. It joins as program roots (entryPackageProgramRoots7),
+  // never through maxNodeModuleJsDepth: that option is program-wide, and
+  // would type every other package's JavaScript too, so compiling one
+  // package would change how the rest of the program checks.
   // --provenance-sources: the registered entries become tsconfig "paths"
   // so tsgo's OWN resolution of the bare specifiers lands on the same
   // source files the preflight resolver answers — the checker types the
   // driver against the package's real TypeScript, not its shipped .d.ts.
   const provenance = provenancePaths();
+  if (provenance !== null) {
+    // A mapped package's source is checked with the "lib" entries its own
+    // tsconfig names: the fetched tree is not the project the entry's
+    // tsconfig describes.
+    const libs = provenanceLibs();
+    if (libs.length > 0) {
+      const lib = (options.lib as string[] | undefined) ?? [];
+      options = { ...options, lib: [...new Set([...lib, ...libs])] };
+    }
+  }
   if (provenance !== null || externalTypes.size > 0) {
     const paths: Record<string, string[]> = {
       ...(configuredPaths as Record<string, string[]> | undefined),
@@ -970,6 +2090,20 @@ function loadProgram7(
     }
     options = { ...options, paths };
   }
+  // The declarations only the project's own resolution settings find
+  // (typesAsProject7), as far as an earlier load of this compile learned
+  // them: this load's first program then has them, and the root discovery
+  // below adds what is new.
+  if (config.typeResolution !== undefined && config.configFile !== null) {
+    const remembered = rememberedProjectTypes(config.configFile, config.typeResolution);
+    if (remembered.size > 0) {
+      // The project's own mappings and the entries above keep their keys.
+      const paths: Record<string, string[]> = { ...options.paths };
+      for (const [specifier, file] of remembered)
+        if (paths[specifier] === undefined) paths[specifier] = [file];
+      options = { ...options, paths };
+    }
+  }
   // Without @types/node the fallback declarations stand in: the core file,
   // and a Node module's file once a program file names the module
   // (fallbackModuleRoots7). The modules the entry names join the first
@@ -977,29 +2111,120 @@ function loadProgram7(
   const coreRoots = [
     entryPath,
     ambientDtsPath(),
+    // Without @types/node the fallback stands in; the web stream globals it
+    // carried through a reference path join as their own root (a declaration
+    // file cannot reference a sibling without a triple-slash directive).
     ...(nodeTypes === null
-      ? [fallbackDtsPath(), ...fallbackModulesNamedIn(host.sourceText(entryPath) ?? "")]
+      ? [
+          fallbackDtsPath(),
+          webStreamsDtsPath(),
+          webSocketDtsPath(),
+          ...fallbackModulesNamedIn(host.sourceText(entryPath) ?? ""),
+        ]
       : [nodeTypes]),
+    ...(config.declarations ?? []),
   ];
   const programRoots = [...coreRoots];
-  let program = host.createProgram([...programRoots, overridesDtsPath()], options);
+  // One project lineage for the whole load: the root-discovery passes and
+  // every rewrite update the same synthesized project, so the session
+  // carries every unchanged file's syntax tree into the next program.
+  const lineage: ts.Ts7ProjectLineage = {};
+  let program: ts.Program;
+  try {
+    program = host.createProgram([...programRoots, overridesDtsPath()], options, false, lineage);
+  } catch (error) {
+    host.releaseLineage(lineage);
+    throw error;
+  }
   try {
     for (let pass = 0; pass < 32; pass++) {
+      // The WebSocket supplement stands down when the program declares a
+      // WebSocket value binding itself: the project's declaration is the one
+      // its own tsc checks, and both would collide (TS2403).
+      if (programRoots.includes(webSocketDtsPath()) && programDeclaresWebSocket7(program, host)) {
+        programRoots.splice(programRoots.indexOf(webSocketDtsPath()), 1);
+        const previous = program;
+        program = host.createProgram(
+          [...programRoots, overridesDtsPath()],
+          options,
+          false,
+          lineage,
+        );
+        previous.dispose();
+        continue;
+      }
       const candidates = [
-        ...(nodeTypes === null ? fallbackModuleRoots7(program, host) : []),
-        ...entryPackageProgramRoots7(program, entryPath, rootNpmStaticEdges),
+        ...(nodeTypes === null
+          ? fallbackModuleRoots7(program, host)
+          : nodeTypesSupplementRoots7(program, host)),
+        ...declarationTwinRoots7(program),
+        ...entryPackageProgramRoots7(program, entryPath, packageRoots, options),
         ...createRequireProgramRoots7(program),
+        ...boundedDynamicImportRoots7(program),
         ...forkTargetPaths(program, program.getImplementationSourceFiles()),
         ...workerTargetPaths(program, program.getImplementationSourceFiles()),
       ];
       const extraRoots = candidates.filter(
         (root, index) => !programRoots.includes(root) && candidates.indexOf(root) === index,
       );
-      if (extraRoots.length === 0) break;
-      program.dispose();
+      // The declarations only the project's own resolution settings find
+      // reach the checker as `paths` entries: it resolves as a bundler does,
+      // has no node10 mode, and finds a package's JavaScript before a type
+      // root. The project's own mappings and the entries above keep their
+      // keys.
+      const asProject =
+        config.typeResolution === undefined || config.configFile === null
+          ? null
+          : typesAsProject7(program, config.configFile, config.typeResolution, options.paths);
+      if (extraRoots.length === 0 && asProject === null) break;
       for (const root of extraRoots) programRoots.push(root);
-      program = host.createProgram([...programRoots, overridesDtsPath()], options);
+      if (asProject !== null) {
+        const paths: Record<string, string[]> = { ...options.paths };
+        for (const [specifier, file] of asProject) paths[specifier] = [file];
+        options = { ...options, paths };
+      }
+      // Create before disposing: the session retains the unchanged files
+      // from the snapshot the new program replaces, and the server's
+      // change-tracking baseline for the shared project stays alive.
+      const previous = program;
+      program = host.createProgram([...programRoots, overridesDtsPath()], options, false, lineage);
+      previous.dispose();
       if (pass === 31) throw new Error("static program-root discovery did not converge");
+    }
+    // The fallback stands down when the constructed program already holds
+    // the project's installed @types/node: a dependency's `/// <reference
+    // types="node" />` resolves it from the referring file, so both
+    // declaration sets would load and every global they share would be
+    // redeclared. `undici-types` alone is not Node's declarations (a
+    // dependency can reference it without installing @types/node), and the
+    // fallback stays for that program. Rebuild on the pulled types, and keep
+    // the bundled declarations only for a project that pulls nothing in.
+    const pulledNodeTypes = program
+      .getSourceFileNames()
+      .some((name) => npmPackageNameOf(name) === "@types/node");
+    if (nodeFallback && pulledNodeTypes) {
+      nodeFallback = false;
+      for (let index = programRoots.length - 1; index >= 0; index--)
+        if (isFallbackDtsPath(programRoots[index]!)) programRoots.splice(index, 1);
+      const previous = program;
+      program = host.createProgram([...programRoots, overridesDtsPath()], options, false, lineage);
+      previous.dispose();
+      // The adopted path adds the declarations an older @types/node lacks
+      // (DOMException for an imported package implementation's undici
+      // fetch); the fallback file carried them itself, so the stand-down
+      // must add them too.
+      const supplements = nodeTypesSupplementRoots7(program, host);
+      if (supplements.length > 0) {
+        for (const root of supplements) if (!programRoots.includes(root)) programRoots.push(root);
+        const withSupplements = program;
+        program = host.createProgram(
+          [...programRoots, overridesDtsPath()],
+          options,
+          false,
+          lineage,
+        );
+        withSupplements.dispose();
+      }
     }
     // Node 24 ships no temporal global, but TS 7 types it in an ESNext
     // lib slice. Programs that name it (feature probes such as smol-toml's
@@ -1008,12 +2233,43 @@ function loadProgram7(
     // program keeps the identical lib set: the slice would add globals to
     // the checker's world for everyone.
     if (programNamesTemporal7(program)) {
-      program.dispose();
       options = {
         ...options,
         lib: [...((options.lib as string[] | undefined) ?? []), TEMPORAL_LIB],
       };
-      program = host.createProgram([...programRoots, overridesDtsPath()], options);
+      const previous = program;
+      program = host.createProgram([...programRoots, overridesDtsPath()], options, false, lineage);
+      previous.dispose();
+    }
+    // A type-position `import('spec')['name']` (import-type-indexed-access.ts)
+    // names the type of the member's value, the type `typeof import('spec')['name']`
+    // names. The checker refuses the form as written (TS1340) and types it
+    // `any`, so every world below, the tsc gate included, reads the file with
+    // `typeof ` before the import type: a diagnostic the refused type would
+    // have caused (`const g: F = (x) => x + 1`, F typed `any`) is the one tsc
+    // reports for the spelled-out form, and a program without a site is
+    // served its files untouched.
+    const importTypeSources = importTypeIndexedAccessSources(program);
+    if (importTypeSources.size > 0) {
+      const previous = program;
+      for (const [file, text] of importTypeSources) host.addVirtualFile(file, text);
+      program = host.createProgram([...programRoots, overridesDtsPath()], options, false, lineage);
+      previous.dispose();
+    }
+    // `export * from` a CommonJS module: Node forwards the module's lexer
+    // facade, which TypeScript does not model as a star source (an
+    // `export =` target is refused outright with TS2498). The rewrite gives
+    // the checker the names Node serves (cjsStarReexportSources). Rewriting
+    // before the JSX world below keeps both worlds on one text, and the
+    // rewrite keeps every existing offset in place.
+    for (let pass = 0; ; pass++) {
+      const starSources = cjsStarReexportSources(program);
+      if (starSources.size === 0) break;
+      if (pass === 8) throw new Error("CommonJS star re-export rewriting did not converge");
+      const previous = program;
+      for (const [file, text] of starSources) host.addVirtualFile(file, text);
+      program = host.createProgram([...programRoots, overridesDtsPath()], options, false, lineage);
+      previous.dispose();
     }
     // JSX: the program above checks the files as written; the program the
     // lowering compiles holds them with their JSX lowered.
@@ -1030,11 +2286,11 @@ function loadProgram7(
       const errors = diagnostics.some((d) => d.category === ts.DiagnosticCategory.Error);
       tscWorld = {
         program: original,
-        diagnostics,
-        projectWorld: errors ? host.createProgram(programRoots, options) : null,
+        diagnostics: () => diagnostics,
+        projectWorld: errors ? host.createProgram(programRoots, options, false, lineage) : null,
       };
       for (const [file, lowered] of jsx.sources) host.addVirtualFile(file, lowered.text);
-      program = host.createProgram([...programRoots, overridesDtsPath()], options);
+      program = host.createProgram([...programRoots, overridesDtsPath()], options, false, lineage);
     } else if (projector !== undefined) {
       // The declaration-typed boundary: user files typed from package
       // declarations (decl-projection.ts). The tsc gate reads the original
@@ -1050,7 +2306,12 @@ function loadProgram7(
         for (const [file, text] of projection.files) host.addVirtualFile(file, text);
         host.addVirtualFile(projection.declFile, projection.declText);
         programRoots.push(projection.declFile);
-        program = host.createProgram([...programRoots, overridesDtsPath()], options);
+        program = host.createProgram(
+          [...programRoots, overridesDtsPath()],
+          options,
+          false,
+          lineage,
+        );
         // A rewrite the lowering world disagrees with (new errors) is
         // dropped for that file: the file lowers as it would without it.
         const dropped: string[] = [];
@@ -1063,8 +2324,15 @@ function loadProgram7(
           }
         }
         if (dropped.length > 0) {
-          program.dispose();
-          program = host.createProgram([...programRoots, overridesDtsPath()], options);
+          // Create before disposing (see the root-discovery loop).
+          const replacement = program;
+          program = host.createProgram(
+            [...programRoots, overridesDtsPath()],
+            options,
+            false,
+            lineage,
+          );
+          replacement.dispose();
           for (const file of dropped) declBoundaryNotes.push(declBoundaryDroppedDiag(file));
         }
         if (dropped.length === projection.files.size) {
@@ -1072,9 +2340,11 @@ function loadProgram7(
           programRoots.pop();
           program = original;
         } else {
+          let diagnostics: readonly ts.Diagnostic[] | null = null;
           tscWorld = {
             program: original,
-            diagnostics: ts.getPreEmitDiagnostics(original, tscGateFileKept),
+            diagnostics: () =>
+              (diagnostics ??= ts.getPreEmitDiagnostics(original, tscGateFileKept)),
             projectWorld: null,
             declWorldFallback: true,
           };
@@ -1103,18 +2373,29 @@ function loadProgram7(
         // taken before the overlay's files replace them on the host, and
         // its project world (load.projectWorld()) is built over the files
         // as written.
-        if (tscWorld === undefined)
+        if (tscWorld === undefined) {
+          const diagnostics = ts.getPreEmitDiagnostics(before);
           tscWorld = {
             program: before,
-            diagnostics: ts.getPreEmitDiagnostics(before),
+            diagnostics: () => diagnostics,
             projectWorld: null,
             declWorldFallback: true,
           };
+        } else {
+          // The gate's diagnostics are taken before the overlay's files
+          // replace the files as written on the host.
+          tscWorld.diagnostics();
+        }
         for (const file of overlay.keys())
           if (!overlayOriginals.has(file))
             overlayOriginals.set(file, before.getSourceFile(file)?.text ?? null);
         for (const [file, text] of overlay) host.addVirtualFile(file, text);
-        program = host.createProgram([...programRoots, overridesDtsPath()], options);
+        program = host.createProgram(
+          [...programRoots, overridesDtsPath()],
+          options,
+          false,
+          lineage,
+        );
         if (tscWorld.program !== before) before.dispose();
         if (timeShapes)
           process.stderr.write(
@@ -1123,43 +2404,162 @@ function loadProgram7(
         if (shapeOverlayDone()) break;
       }
     }
+    // tsc's import elision (import-elision.ts): a TypeScript file of a
+    // project that does not set `verbatimModuleSyntax` is compiled with the
+    // imports and exports tsc keeps. The tsc gate reads the files as
+    // written; the rewrite keeps their offsets.
+    //
+    // The authored world (PackageRoots.declared) is never compiled: it types
+    // the files as written for the declaration projection, which pairs each
+    // of its files with the lowering world's file of the same text and
+    // skips a file whose texts differ, and for the gate's project world,
+    // which is built over the files as written. It holds no elided file,
+    // so it asks the checker nothing about the program's imports.
+    const dialectOf = fileDialects7(host);
+    const elision: ProgramImportElision =
+      packageRoots?.declared === true
+        ? { texts: new Map(), inlinedOnly: [] }
+        : elideProgramImports(program, (file) => dialectOf(file)?.elision ?? null);
+    const elisions = elision.texts;
+    const importWarnings = elision.inlinedOnly.map((kept) =>
+      inlinedImportKeptDiag(kept.specifier, { file: kept.file, start: kept.start, end: kept.end }),
+    );
+    const elidedSources = new Map<string, string>();
+    if (elisions.size > 0) {
+      const before = program;
+      // The gate's diagnostics are taken before the rewritten files replace
+      // the files as written on the host.
+      let gateWorld = tscWorld;
+      if (gateWorld === undefined) {
+        const diagnostics = ts.getPreEmitDiagnostics(before, tscGateFileKept);
+        gateWorld = {
+          program: before,
+          diagnostics: () => diagnostics,
+          projectWorld: null,
+          declWorldFallback: true,
+        };
+        tscWorld = gateWorld;
+      } else {
+        gateWorld.diagnostics();
+      }
+      // A type-only import the program itself uses as a value is the
+      // program's own error (TS1361, TS1362 in the file as written; the gate
+      // reports it): the check after the rewrite must not take it for a
+      // binding the elision dropped. The gate's diagnostics are the files as
+      // written and are already computed: nothing is checked a second time.
+      const writtenTypeOnlyValueUses = new Set<string>();
+      for (const d of gateWorld.diagnostics()) {
+        if ((d.code === 1361 || d.code === 1362) && d.fileName !== undefined)
+          writtenTypeOnlyValueUses.add(`${d.fileName}:${d.pos}`);
+      }
+      for (const [file, text] of elisions) {
+        // The text is carried, not inspected: what the elision took from it
+        // is the rewrite it reported.
+        const written = before.getSourceFile(file);
+        const original = written === undefined ? null : ts.carriedSourceText(written);
+        if (original !== null) elidedSources.set(file, original);
+        if (!overlayOriginals.has(file)) overlayOriginals.set(file, original);
+        host.addVirtualFile(file, text);
+      }
+      program = host.createProgram([...programRoots, overridesDtsPath()], options, false, lineage);
+      if (gateWorld.program !== before) before.dispose();
+      assertElisionKeptValues7(program, elisions.keys(), writtenTypeOnlyValueUses);
+    }
+    // The other two things a file's tsconfig decides: the order of class
+    // field initializers and parameter properties, which the lowering
+    // follows, and legacy decorators, which the lowering lowers with the
+    // legacy calling convention and evaluation order. `emitDecoratorMetadata`
+    // is still refused by name: the design-type metadata serializer lands
+    // with its own support.
+    const parameterPropertiesFirst = new Set<string>();
+    const legacyDecoratorFiles = new Set<string>();
+    const decoratorMetadataFiles = new Set<string>();
+    for (const sf of program.getImplementationSourceFiles()) {
+      if (sf.isDeclarationFile || !/\.(?:[mc]?ts|tsx)$/.test(sf.fileName)) continue;
+      const dialect = dialectOf(sf.fileName);
+      if (dialect === null) continue;
+      if (dialect.parameterPropertiesFirst) parameterPropertiesFirst.add(sf.fileName);
+      if (dialect.legacyDecorators === null) continue;
+      // Every file compiled under the setting is marked, decorators or not:
+      // the lowering's class-statement order and calling convention follow
+      // the file's dialect, and only files with the setting have one.
+      legacyDecoratorFiles.add(sf.fileName);
+      if (dialect.legacyDecorators === "all") decoratorMetadataFiles.add(sf.fileName);
+    }
     const entry = program.getSourceFile(entryPath);
     if (!entry) throw new Error(`could not load ${entryPath}`);
     const externalTypeSpecifiersByFile = externalTypeFileClosure7(program, externalTypes);
+    const projectSources =
+      config.sources === undefined
+        ? null
+        : new Set(config.sources.map((file) => tsgoPath(resolve(file))));
     let projectWorld: ts.Program | null = null;
+    const projectLibraries = projectOnlyLibraries(config.projectLib);
+    let libraryWorld: ts.Program | null = null;
     return {
       program,
       entry,
+      ...(projectLibraries.length === 0
+        ? {}
+        : {
+            libraryWorld: () =>
+              (libraryWorld ??= host.createProgram(
+                [...programRoots, overridesDtsPath()],
+                {
+                  ...options,
+                  lib: [...((options.lib as string[] | undefined) ?? []), ...projectLibraries],
+                },
+                false,
+                lineage,
+              )),
+          }),
       shapeOverlayState: captureShapeOverlayState(),
       moduleOrder: [],
       configDiags: config.diags,
       ...(declBoundaryNotes.length > 0 ? { declBoundaryNotes } : {}),
+      ...(importWarnings.length > 0 ? { importWarnings } : {}),
+      ...(elidedSources.size > 0 ? { elidedSources } : {}),
+      ...(parameterPropertiesFirst.size > 0 ? { parameterPropertiesFirst } : {}),
+      dependencyJs: dependencyJsPredicate(entry.fileName, projectSources),
       typeWorld: {
-        nodeFallback: nodeTypes === null,
+        nodeFallback,
         projectLib: config.projectLib ?? null,
         forcedStrictNullChecks: config.forcedStrictNullChecks ?? false,
         projectCheckJs: config.checkJs ?? false,
+        projectSources,
+        legacyDecoratorFiles,
+        decoratorMetadataFiles,
+        projectModule: config.module ?? null,
       },
       externalTypes,
       externalTypeSpecifiersByFile,
       ...(tscWorld === undefined ? {} : { jsxSources: jsx.sources }),
       ...(tscWorld === undefined ? {} : { tscWorld }),
+      ...(tscWorld === undefined || jsx.sources.size === 0
+        ? {}
+        : { jsxGateWorld: () => tscWorld.program }),
       projectWorld: () =>
         (projectWorld ??= withFilesAsWritten(host, overlayOriginals, () =>
-          host.createProgram(programRoots, options),
+          host.createProgram(programRoots, options, false, lineage),
         )),
       disposeAll: () => {
         try {
+          libraryWorld?.dispose();
           projectWorld?.dispose();
           tscWorld?.projectWorld?.dispose();
           tscWorld?.program.dispose();
         } finally {
-          program.dispose();
+          try {
+            program.dispose();
+          } finally {
+            host.releaseLineage(lineage);
+          }
         }
       },
     };
   } catch (error) {
     program.dispose();
+    host.releaseLineage(lineage);
     throw error;
   }
 }
@@ -1173,6 +2573,35 @@ export interface ProgramLoadOptions {
   npmStatic?: readonly string[];
   /** Exact host module specifiers paired with their declaration paths. */
   externalTypes?: readonly (readonly [string, string])[];
+  /** `--define` values: JavaScript files' `if` statements they decide
+   * resolve to their taken branches. */
+  define?: Defines | undefined;
+}
+
+/** A binding the elision dropped is declared type-only, so a value use of
+ * it that the analysis missed is a TypeScript error in the rewritten file
+ * (TS1361, TS1362) where the file as written has none. That is a compiler
+ * bug to report, never a program to lower with the import missing. A use
+ * the file as written already reports (`written`, by file and offset: the
+ * rewrite keeps every offset; taken from the gate's diagnostics) is the
+ * program's own type-only import used as a value, which the gate reports
+ * as the program's error. */
+function assertElisionKeptValues7(
+  program: ts.Program,
+  files: Iterable<string>,
+  written: ReadonlySet<string>,
+): void {
+  for (const file of files) {
+    const sf = program.getSourceFile(file);
+    if (sf === undefined) continue;
+    for (const d of program.getSemanticDiagnostics(sf)) {
+      if (d.code !== 1361 && d.code !== 1362) continue;
+      if (written.has(`${d.fileName ?? file}:${d.pos}`)) continue;
+      throw new InternalCompilerError(
+        `import elision dropped a binding that ${file} uses as a value: ${ts.flattenDiagnosticMessageText(d, "\n")}`,
+      );
+    }
+  }
 }
 
 /** Runs `build` with the overlay's files served as written (their original
@@ -1233,8 +2662,10 @@ export function loadProgram(
   // The project's type patches (type-patches/layer.ts), read by every host
   // this load creates; nothing at all without `scriptc.typePatches`.
   configureTypePatches(entryPath, (path, text, kind) => services.parse(path, text, kind));
+  // A source package compiles from its TypeScript (isSourcePackagePath), never
+  // from published JavaScript, even when named.
   const npmStaticPackages = [...new Set(opts?.npmStatic ?? [])].filter(
-    (name) => !npmStaticOmitsPackage(entryPath, name),
+    (name) => !npmStaticOmitsPackage(entryPath, name) && !isInstalledSourcePackage(entryPath, name),
   );
   // Resolve authored declaration entries before enabling the JS-only
   // package resolver. Safe overload metadata binds through the runtime
@@ -1351,30 +2782,87 @@ export function loadProgram(
     if (probe?.workspaceDir !== undefined)
       registerWorkspacePackage(probe.packageName, probe.workspaceDir);
   }
-  // Declaration-twin hiding is scoped to the entry's own package realm
-  // (see projectDtsRuntimeSibling) — set before the host exists so the
-  // program never sees an out-of-realm twin hidden.
+  // The project package realm (see projectDtsRuntimeSibling) is set before
+  // the host exists, so the twin roots below answer for this program's
+  // entry realm.
   setProjectRealm(entryPath);
-  // Two fs shadows compose: --npm-static's per-package hiding, and the
-  // always-on project declaration-TWIN hiding (a .d.ts beside runtime JS
-  // outside node_modules — the classic typed-JS-library entry — must not exist for
-  // the checker, so its resolution lands on the JS Node actually loads;
-  // resolve.ts answers the same sibling for scriptc's own edges).
+  // --npm-static's per-package hiding: an opted-in package's declaration
+  // entry points must not exist for the checker, so its resolution lands on
+  // the JavaScript Node actually loads. A PROJECT declaration twin (.d.ts
+  // beside runtime JS outside node_modules) is not hidden: TypeScript
+  // resolves the import to the declaration, and the JavaScript joins the
+  // program as the module's implementation (declarationTwinRoots7).
   const npmShadow = npmStaticFsShadow(services);
   clearProgramBuiltinAliasCache();
+  setProgramDefines(opts?.define);
+  resetVoidInitializerCasts();
+  // The casts of `void <literal>` initializers (js-void-initializers.ts) are
+  // written into whatever text a world serves for a JavaScript file: the
+  // other shadows' text in the lowering world, the file's own in the
+  // project world, so both type such a binding the same way.
+  const castVoid = (source: string, path: string) => services.voidInitializerCasts(source, path);
+  const voidCasts = (path: string, shadowed: string | undefined): string | undefined => {
+    if (!isVoidInitializerFile(path)) return shadowed;
+    const source = shadowed ?? packageSourceText(path);
+    if (source === null) return shadowed;
+    return voidInitializerShadow(path, source, castVoid) ?? shadowed;
+  };
+  // A manifest whose condition objects name scriptc's own condition serves
+  // with that branch first (scriptc-condition.ts) in both worlds, so the
+  // checker types the file scriptc compiles for the import.
+  const scriptcManifest = (path: string): string | undefined => {
+    if (!path.endsWith("package.json")) return undefined;
+    const source = trackedReadSource(path);
+    return source === null ? undefined : (scriptcConditionManifestAt(path, source) ?? undefined);
+  };
   const fsShadow = {
     readFile: (path: string) =>
-      npmShadow?.readFile(path) ?? programBuiltinAliasSource(services, path),
-    hideFile: (path: string) =>
-      (npmShadow?.hideFile(path) ?? false) || projectDtsRuntimeSibling(path) !== null,
+      voidCasts(
+        path,
+        npmShadow?.readFile(path) ??
+          scriptcManifest(path) ??
+          programBuiltinAliasSource(services, path) ??
+          definedSource(services, path) ??
+          undefined,
+      ),
+    hideFile: (path: string) => npmShadow?.hideFile(path) ?? false,
+  };
+  const authoredShadow = {
+    readFile: (path: string) => voidCasts(path, scriptcManifest(path)),
+    hideFile: () => false,
   };
   const host = services.createProgramHost({ cwd: dirname(entryPath), fsShadow });
+  // The edges of a package file as a host serves it (the lowering world's
+  // rewritten text, the project world's text as written), read once per
+  // load and host.
+  const edgesOfUnloaded = (from: ts.Ts7Host): ((file: string) => readonly ModuleEdge[]) => {
+    const known = new Map<string, readonly ModuleEdge[]>();
+    return (file) => {
+      let edges = known.get(file);
+      if (edges === undefined) {
+        const text = from.sourceText(file);
+        edges = text === null ? [] : moduleEdgesOfSyntax(services.parse(file, text, "js"));
+        known.set(file, edges);
+      }
+      return edges;
+    };
+  };
   let authoredHost: ts.Ts7Host | null = null;
   let authoredLoad: ReturnType<typeof loadProgram7> | null = null;
   const authored = (): ReturnType<typeof loadProgram7> => {
     if (!authoredLoad) {
-      authoredHost = services.createProgramHost({ cwd: dirname(entryPath) });
-      authoredLoad = loadProgram7(authoredHost, entryPath, externalTypes);
+      authoredHost = services.createProgramHost({
+        cwd: dirname(entryPath),
+        fsShadow: authoredShadow,
+      });
+      authoredLoad = loadProgram7(
+        authoredHost,
+        entryPath,
+        externalTypes,
+        npmStaticPackages.length > 0
+          ? { edges: edgesOfUnloaded(authoredHost), declared: true }
+          : null,
+      );
     }
     return authoredLoad;
   };
@@ -1419,7 +2907,7 @@ export function loadProgram(
       host,
       entryPath,
       externalTypes,
-      npmStaticPackages.length > 0,
+      npmStaticPackages.length > 0 ? { edges: edgesOfUnloaded(host), declared: false } : null,
       projector,
       (npmStaticPackages.length > 0 && shapeOverlayEnabled()) ||
         (jsInferenceEnabled() && process.env["SCRIPTC_SHAPE_OVERLAY"] !== "0")
@@ -1441,6 +2929,20 @@ export function loadProgram(
               // Runtime bodies still lower from JavaScript in the original world;
               // inference there must not manufacture errors in valid user code.
               authored().projectWorld(),
+      // A JSX file's types come from the packages' declarations, which the
+      // lowering world hides: the gate reads the authored world's copy of
+      // the file as written.
+      ...(load.jsxGateWorld === undefined
+        ? {}
+        : {
+            jsxGateWorld:
+              npmStaticPackages.length === 0
+                ? load.jsxGateWorld
+                : () => {
+                    const world = authored();
+                    return world.tscWorld?.program ?? world.program;
+                  },
+          }),
       dispose: () => {
         try {
           (authoredLoad as ReturnType<typeof loadProgram7> | null)?.disposeAll();
@@ -1468,16 +2970,15 @@ function declBoundaryUserFiles(program: ts.Program, packages: readonly string[])
   const out: string[] = [];
   for (const sf of program.getImplementationSourceFiles()) {
     const name = sf.fileName.split("\\").join("/");
-    if (name.includes("/node_modules/") || !/\.[mc]?tsx?$/.test(name)) continue;
+    if (isInstalledPackagePath(name) || !/\.[mc]?tsx?$/.test(name)) continue;
     if (name.endsWith(".tsx")) continue; // JSX files: not projected yet
-    const text = sf.text;
     if (
       packages.some(
         (pkg) =>
-          text.includes(`"${pkg}"`) ||
-          text.includes(`'${pkg}'`) ||
-          text.includes(`"${pkg}/`) ||
-          text.includes(`'${pkg}/`),
+          ts.sourceTextIncludes(sf, `"${pkg}"`) ||
+          ts.sourceTextIncludes(sf, `'${pkg}'`) ||
+          ts.sourceTextIncludes(sf, `"${pkg}/`) ||
+          ts.sourceTextIncludes(sf, `'${pkg}/`),
       )
     )
       out.push(sf.fileName);
@@ -1586,9 +3087,19 @@ function jsOpinionOf7(
   projectCheckJs: boolean,
   syntacticOf: (sf: ts.SourceFile) => readonly ts.Diagnostic[],
 ): Opinion | null {
-  if (d.fileName === undefined || !isJsSourceFileName(d.fileName)) return null;
+  if (d.fileName === undefined) return null;
+  // A fetched package's TypeScript source (--provenance-sources) is checked
+  // in the app's world: scriptc's deliberate checker differences apply to it
+  // as they do to a dependency's JavaScript, so the "checker" opinions do.
+  const provenanceSource = !isJsSourceFileName(d.fileName) && isProvenanceSourceFile(d.fileName);
+  if (!isJsSourceFileName(d.fileName) && !provenanceSource) return null;
   const opinion = jsOpinion(d.code);
   if (opinion === null) return null;
+  // Only the "checker" rows that change nothing at run time (an unused
+  // suppression): a row whose construct the lowering does differently for
+  // typed code (TS2366's ending-return fallthrough compiles into the
+  // unreachable trap) must keep its diagnostic.
+  if (provenanceSource && !(opinion.view === "checker" && d.code === 2578)) return null;
   const sf = p.getSourceFile(d.fileName);
   if (
     sf !== undefined &&
@@ -1608,7 +3119,7 @@ function jsOpinionOf7(
   if (syntacticOf(sf).some((s) => s.code === d.code && s.pos === pos && s.end === end)) return null;
   if (nodeFree) return opinion;
   const node = diagnosticNode7(sf, pos, end);
-  if (opinion.site !== undefined && !opinion.site(node, d)) return null;
+  if (opinion.site !== undefined && !opinion.site(node, d, p, projectCheckJs)) return null;
   if (opinion.view === "island" && isStrictCode(node)) return null;
   return opinion;
 }
@@ -1624,6 +3135,7 @@ function requireSpecOf7(node: ts.Node): string | null {
     ts.isParenthesizedExpression(value) ||
     ts.isAsExpression(value) ||
     ts.isTypeAssertion(value) ||
+    ts.isSatisfiesExpression(value) ||
     ts.isNonNullExpression(value)
   ) {
     value = value.expression;
@@ -1701,7 +3213,7 @@ function splitRequireBindings7(
   if (cached !== undefined) return cached;
   const out = new Map<ts.VariableDeclaration, ts.CallExpression>();
   memo.set(sf, out);
-  if (sf.isDeclarationFile || !isCjsJsFile7(sf, program) || !sf.text.includes("require"))
+  if (sf.isDeclarationFile || !isCjsJsFile7(sf, program) || !ts.sourceTextIncludes(sf, "require"))
     return out;
   const checker = program.getTypeChecker();
   const stmts = sf.statements.nodes;
@@ -1911,7 +3423,7 @@ function pureCjsExport7(program: ts.Program, stmt: ts.Statement): boolean {
     if (!ts.isPropertyAccessExpression(left) || left.questionDotToken) return false;
     // A replacement export can have setters or non-writable function
     // properties. Only the wrapper's original object gets this exception.
-    if (sf.statements.nodes.some((s) => cjsExportAssignmentOf(s)?.kind === "table")) return false;
+    if (cjsExportTableFactsOf(sf).replacesExports) return false;
     if (left.name.text === "__proto__" || left.name.text === "__esModule") return false;
     let receiver = left.expression;
     if (isModuleExportsAccess(receiver)) {
@@ -2282,7 +3794,7 @@ export function requireBindingEarlyUse7(
     isWrapperName(e, "exports") ||
     isModuleThis(e) ||
     (isModuleExportsAccess(e) && isWrapperName(e.expression, "module"));
-  const replacesExports = stmts.some((st) => cjsExportAssignmentOf(st)?.kind === "table");
+  const replacesExports = cjsExportTableFactsOf(sf).replacesExports;
   // Published values: by export name ("*" for a whole replacement), and by
   // the stored callable whose properties hold them.
   const exportLinks = new Map<string, ts.Node[]>();
@@ -2424,7 +3936,9 @@ export function requireBindingEarlyUse7(
     if (ts.isIdentifier(value)) {
       const sym = symbolOf(value);
       if (sym !== undefined && bindings.has(sym)) {
-        hit = value;
+        // A published use the caller proved exact (a partial cycle's live
+        // exports object, say) runs nothing and keeps its object.
+        if (exactEarlyRead?.(value) !== true) hit = value;
         return;
       }
       if (sym !== undefined) {
@@ -2660,14 +4174,22 @@ function inlineRequiresOf7(sf: ts.SourceFile): ts.CallExpression[] {
       (ts.isParenthesizedExpression(outer.parent) ||
         ts.isAsExpression(outer.parent) ||
         ts.isTypeAssertion(outer.parent) ||
+        ts.isSatisfiesExpression(outer.parent) ||
         ts.isNonNullExpression(outer.parent))
     ) {
       outer = outer.parent;
     }
     const parent = outer.parent;
     if (parent !== undefined && ts.isExpressionStatement(parent)) return;
-    if (parent !== undefined && ts.isVariableDeclaration(parent) && parent.initializer === outer)
-      return;
+    // A TOP-LEVEL declaration initializing from require() has its own
+    // statement edge (requiresOf7 above). A nested one evaluates the
+    // module where the declaration sits — lazy when it is in a deferred
+    // position — so it is an inline edge here.
+    if (parent !== undefined && ts.isVariableDeclaration(parent) && parent.initializer === outer) {
+      const list = parent.parent;
+      const stmt = list?.parent;
+      if (stmt !== undefined && ts.isSourceFile(stmt.parent)) return;
+    }
     out.push(n);
   });
   return out;
@@ -2676,19 +4198,6 @@ function inlineRequiresOf7(sf: ts.SourceFile): ts.CallExpression[] {
 /** What a call spelled `require(...)` runs: Node's ambient loader, a
  * createRequire binding, or a binding the file declares itself. */
 export type RequireCallBindingKind7 = "ambient" | "createRequire" | "source";
-
-function stripRequireCasts7(expr: ts.Expression): ts.Expression {
-  let cur = expr;
-  while (
-    ts.isParenthesizedExpression(cur) ||
-    ts.isAsExpression(cur) ||
-    ts.isTypeAssertion(cur) ||
-    ts.isNonNullExpression(cur)
-  ) {
-    cur = cur.expression;
-  }
-  return cur;
-}
 
 /** The supported-builtin provenance of an imported identifier, narrowed to
  * the one member this preflight distinction needs. Mirrors the lowering's
@@ -2762,14 +4271,20 @@ export function isCreateRequireBinding7(program: ts.Program, callee: ts.Identifi
  *   fence, and the resolve.paths value is a function that throws one when
  *   called (module-resolution.ts), so the statement's catch clause handles
  *   them (packages that look for optional native addons).
- * - "computed": the "runtime" uses in TypeScript source, and the
- *   "deferred" shapes outside a try block.
- * - "escaping": the loader itself as a value, writes, optional calls, and
- *   other members. */
+ * - "value": the loader itself as a value (stored, passed, returned), in
+ *   JavaScript and TypeScript source alike. It lowers to a run-time require
+ *   function over the runtime resolver: the calls it will receive are not
+ *   in sight where the value is read, so they are answered when they run.
+ *   A package compiled statically cannot prove those call sites, so
+ *   npm-static refuses it (the "escaping" class there).
+ * - "computed": the "runtime" uses in TypeScript source (a call the
+ *   compiler can see cannot load anything, so it is refused where it is
+ *   written), and the "deferred" shapes outside a try block.
+ * - "escaping": writes, optional calls, and other members. */
 const COMPUTED_CREATE_REQUIRE_REASON =
   "its createRequire result is used with a computed specifier in TypeScript, or with spread arguments or resolve.paths outside a try block (static requires need literal specifiers)";
 
-type CreateRequireUse7 = "static" | "runtime" | "deferred" | "computed" | "escaping";
+type CreateRequireUse7 = "static" | "runtime" | "deferred" | "computed" | "escaping" | "value";
 
 function createRequireUse7(expr: ts.Expression): CreateRequireUse7 {
   const use = createRequireUseShape7(expr);
@@ -2810,12 +4325,37 @@ function createRequireUseShape7(expr: ts.Expression): CreateRequireUse7 {
       !(member && (args.length === 0 || args.length > 2))
     )
       return "runtime";
-  } else if (!member || isAssignmentTarget7(use)) {
+  } else if (isJsWriteTarget7(use) || isAssignmentTarget7(use)) {
+    // A write through any pattern container (destructuring assignment,
+    // for-in/of head, ++/--): the binding's value changes under the
+    // erased declaration, so the loader has no stable value to lower.
     return "escaping";
+  } else if (!member) {
+    // A member read other than resolve (including any optional chain and
+    // element access) is not the loader itself: the run-time value form
+    // is a function, not a lowered member surface.
+    if (
+      (ts.isPropertyAccessExpression(call) || ts.isElementAccessExpression(call)) &&
+      call.expression === use
+    )
+      return "escaping";
+    // The loader itself as a value (stored, passed, returned): a run-time
+    // require function over the runtime resolver.
+    return "value";
   } else if (!paths) {
     return "runtime";
   }
   return insideTryBlock7(use) ? "deferred" : "computed";
+}
+
+/** True for the operand of a `typeof` expression (parentheses included).
+ * A type probe reads no value out of the loader: npm-static admits it even
+ * though the loader itself would otherwise be a value use. */
+function isTypeofOperand7(node: ts.Node): boolean {
+  let current = node;
+  while (ts.isParenthesizedExpression(current.parent)) current = current.parent;
+  const parent = current.parent;
+  return ts.isTypeOfExpression(parent) && parent.expression === current;
 }
 
 function isAssignmentTarget7(node: ts.Node): boolean {
@@ -2833,6 +4373,18 @@ function isAssignmentTarget7(node: ts.Node): boolean {
  * for-in/for-of head, or an element of a destructuring pattern — through
  * parentheses and pattern containers, exactly the shapes a sloppy-mode
  * implicit global can be introduced by. */
+/** The assignment operators a write target can sit under: plain and
+ * compound assignments, plus the three logical assignments, whose SyntaxKind
+ * values do not all fall inside FirstAssignment..LastAssignment. */
+export function isAssignmentOperatorKind7(kind: ts.SyntaxKind): boolean {
+  return (
+    (kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment) ||
+    kind === ts.SyntaxKind.AmpersandAmpersandEqualsToken ||
+    kind === ts.SyntaxKind.BarBarEqualsToken ||
+    kind === ts.SyntaxKind.QuestionQuestionEqualsToken
+  );
+}
+
 export function isJsWriteTarget7(node: ts.Node): boolean {
   let cur: ts.Node = node;
   for (;;) {
@@ -2843,11 +4395,7 @@ export function isJsWriteTarget7(node: ts.Node): boolean {
       continue;
     }
     if (ts.isBinaryExpression(parent))
-      return (
-        parent.left === cur &&
-        parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
-        parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-      );
+      return parent.left === cur && isAssignmentOperatorKind7(parent.operatorToken.kind);
     if (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent))
       return (
         parent.operand === cur &&
@@ -2893,6 +4441,258 @@ function undeclaredJsName7(
  * it throws Node's own catchable `ReferenceError` at the access
  * (lowering/expressions/identifiers.ts). TypeScript input never reaches
  * either path — an undeclared name is a compile error there. */
+/** The read of a void-typed call's result in a value position, refused by
+ * name. TypeScript's `void` says the result is not meant to be used, not
+ * that it is undefined: a callee the program writes whose body returns a
+ * value answers it in Node, and the compiled call carries no value, so the
+ * read would see a wrong one silently (a denylist predicate typed
+ * `(req) => void` would let every request through). Truthiness positions are
+ * TS1345's rule (admitted or refused there), and statement positions,
+ * `void e`, a comma operand the comma drops, a conditional whose own value
+ * is dropped, and a void-typed function body drop the value in Node too. */
+function voidCallResultReadDiags7(
+  program: ts.Program,
+  files: readonly ts.SourceFile[],
+): ScrDiagnostic[] {
+  const checker = program.getTypeChecker();
+  const diags: ScrDiagnostic[] = [];
+  // A read coerced to a boolean (an argument to `Boolean(...)`) reads the
+  // answer where a void-typed member value is unproven (voidCalleeDropsItsAnswer).
+  const booleanConsumer = (node: ts.Node): boolean => {
+    let consumed: ts.Node = node;
+    while (consumed.parent !== undefined && ts.isParenthesizedExpression(consumed.parent))
+      consumed = consumed.parent;
+    const parent = consumed.parent;
+    return (
+      parent !== undefined &&
+      ts.isCallExpression(parent) &&
+      ts.isIdentifier(parent.expression) &&
+      parent.expression.text === "Boolean" &&
+      parent.arguments.nodes.includes(consumed as ts.Expression)
+    );
+  };
+  // A function declaration no source references cannot run: a refusal
+  // inside its body would refuse a program that never reaches the read (a
+  // polyfill installed only when a host API is missing, a dead helper). This
+  // narrows only where the refusal fires; lowering is unchanged.
+  // EVERY identifier that spells a name counts as a reference: a shorthand
+  // property (`{ f }`), an export specifier, `typeof f`, a computed key, a
+  // class field initializer, a destructured default — any binding use. A
+  // function is dead only when its name appears nowhere else, so no use can
+  // be missed (a spelling that names an unrelated value only keeps the
+  // refusal, which is the safe direction).
+  let referencedNames: Set<string> | undefined;
+  const references = (): Set<string> => {
+    if (referencedNames !== undefined) return referencedNames;
+    const seen = new Set<string>();
+    for (const sf of program.getSourceFiles()) {
+      if (sf.isDeclarationFile) continue;
+      const stack: ts.Node[] = [sf];
+      while (stack.length > 0) {
+        const node = stack.pop()!;
+        if (ts.isIdentifier(node)) {
+          const ownName = ts.isFunctionDeclaration(node.parent) && node.parent.name === node;
+          if (!ownName) seen.add(node.text);
+        }
+        ts.forEachChild(node, (child) => {
+          stack.push(child);
+          return undefined;
+        });
+      }
+    }
+    referencedNames = seen;
+    return seen;
+  };
+  const unreachableFunctionBody = (node: ts.Node): boolean => {
+    for (
+      let current: ts.Node | undefined = node.parent;
+      current !== undefined;
+      current = current.parent
+    ) {
+      if (!ts.isFunctionDeclaration(current)) continue;
+      if (
+        current.modifiers?.nodes.some(
+          (modifier) =>
+            modifier.kind === ts.SyntaxKind.ExportKeyword ||
+            modifier.kind === ts.SyntaxKind.DefaultKeyword,
+        )
+      )
+        continue;
+      const name = current.name;
+      if (name === undefined) continue;
+      if (!references().has(name.text)) return true;
+    }
+    return false;
+  };
+  // A void return, or a union of void and undefined (an optional call
+  // through a void-typed callee, `cb?.(req)`).
+  const voidType = (type: ts.Type | undefined): boolean => {
+    if (type === undefined) return false;
+    if ((type.flags & ts.TypeFlags.Void) !== 0) return true;
+    return (
+      type.isUnionType() &&
+      ts
+        .constituentTypes(type)
+        .every((part) => (part.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined)) !== 0)
+    );
+  };
+  const voidResult = (node: ts.Node): boolean => voidType(checker.getTypeAtLocation(node));
+  const truthinessPosition = (node: ts.Node): boolean => {
+    const parent = node.parent;
+    if (parent === undefined) return false;
+    if (
+      ts.isIfStatement(parent) ||
+      ts.isWhileStatement(parent) ||
+      ts.isDoStatement(parent) ||
+      ts.isForStatement(parent)
+    )
+      return parent.expression === node;
+    if (ts.isConditionalExpression(parent)) return parent.condition === node;
+    if (ts.isPrefixUnaryExpression(parent))
+      return parent.operator === ts.SyntaxKind.ExclamationToken;
+    if (ts.isBinaryExpression(parent)) {
+      const kind = parent.operatorToken.kind;
+      return kind === ts.SyntaxKind.AmpersandAmpersandToken || kind === ts.SyntaxKind.BarBarToken;
+    }
+    return false;
+  };
+  // Whether `node`'s value is dropped outright: an expression statement, a
+  // `void` operand, a `for` head, a comma operand the comma itself drops,
+  // an arm of a conditional whose own value is dropped, or the body of a
+  // void-typed function literal (Node drops the return at the void
+  // boundary). A conditional's arms are exempt only here: its value is read
+  // in every other position, so `if (cond ? f() : false)` takes the arm's
+  // answer.
+  const valueDropped = (node: ts.Node): boolean => {
+    const parent = node.parent;
+    if (parent === undefined) return false;
+    if (ts.isParenthesizedExpression(parent)) return valueDropped(parent);
+    if (ts.isForStatement(parent) && (parent.initializer === node || parent.incrementor === node))
+      return true;
+    if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true;
+    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.CommaToken)
+      return parent.left === node || valueDropped(parent);
+    // `a && b`, `a || b` and `a ?? b` answer their right operand's value when
+    // they evaluate it, so a right operand whose whole expression is dropped
+    // is dropped too. The left operand's value is read as the condition.
+    if (ts.isBinaryExpression(parent)) {
+      const kind = parent.operatorToken.kind;
+      if (
+        parent.right === node &&
+        (kind === ts.SyntaxKind.AmpersandAmpersandToken ||
+          kind === ts.SyntaxKind.BarBarToken ||
+          kind === ts.SyntaxKind.QuestionQuestionToken)
+      )
+        return valueDropped(parent);
+    }
+    if (
+      ts.isConditionalExpression(parent) &&
+      (parent.whenTrue === node || parent.whenFalse === node)
+    )
+      return valueDropped(parent);
+    // A chain of `!` over a discarded expression answers a boolean nothing
+    // reads: `!!f();` evaluates f once and drops the boolean.
+    if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken)
+      return valueDropped(parent);
+    // A `return` from a non-async function typed `void` hands the value to
+    // a boundary that drops it, like a void-typed concise arrow body.
+    if (ts.isReturnStatement(parent)) {
+      let fn: ts.Node | undefined = parent.parent;
+      while (fn !== undefined && !ts.isFunctionLike(fn)) fn = fn.parent;
+      if (fn === undefined || !ts.isFunctionLikeDeclaration(fn)) return false;
+      const signature = checker.getSignatureFromDeclaration(fn);
+      const returns =
+        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
+      return voidType(returns);
+    }
+    if ((ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) && parent.body === node) {
+      const signature = checker.getSignatureFromDeclaration(parent);
+      const returns =
+        signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
+      return voidType(returns);
+    }
+    return false;
+  };
+  const discarded = (node: ts.Node): boolean => {
+    if (valueDropped(node)) return true;
+    const parent = node.parent;
+    if (parent === undefined) return false;
+    // A binding or assignment slot the checker itself types void is the
+    // held-call shape the truthiness rule already judges
+    // (voidTruthinessHeldCall): the lowering keeps the stored value
+    // checked-dynamic. A slot typed `any` or `unknown` erases it, so it
+    // keeps the refusal.
+    if (ts.isVariableDeclaration(parent) && parent.initializer === node)
+      return voidType(checker.getTypeAtLocation(parent.name));
+    if (
+      ts.isBinaryExpression(parent) &&
+      parent.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      parent.right === node
+    )
+      return voidType(checker.getTypeAtLocation(parent.left));
+    return truthinessPosition(node);
+  };
+  for (const sf of files) {
+    if (sf.isDeclarationFile) continue;
+    const stack: ts.Node[] = [sf];
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (
+        ts.isCallExpression(node) &&
+        voidResult(node) &&
+        // `super(...)` is not a value-producing call; its own lowering
+        // judges the construct.
+        node.expression.kind !== ts.SyntaxKind.SuperKeyword &&
+        // The callee's lowered return ABI decides: a void slot drops a
+        // literal's answer, a callback parameter and a mutable binding or
+        // alias are unproven, while a function declaration keeps the value
+        // its body answers and a host function answers undefined by its
+        // contract.
+        voidCalleeDropsItsAnswer(node, program, booleanConsumer(node)) &&
+        !unreachableFunctionBody(node)
+      ) {
+        // An awaited result is read where the await is: walk out of it, then
+        // judge that node's position.
+        let consumed: ts.Node = node;
+        while (consumed.parent !== undefined && ts.isAwaitExpression(consumed.parent))
+          consumed = consumed.parent;
+        if (!discarded(consumed))
+          diags.push(
+            unsupportedDiag(
+              "SC1090",
+              { file: sf.fileName, start: node.getStart(sf), end: node.end },
+              "the result of a void-typed call is read as a value (TypeScript types the call void; a callee that returns a value still answers it in Node, and a void-typed call carries no value here — return the value from the callee)",
+            ),
+          );
+      }
+      ts.forEachChild(node, (child) => {
+        stack.push(child);
+        return undefined;
+      });
+    }
+  }
+  return diags;
+}
+
+/** The identifier is the left side of an assignment expression (through
+ * parentheses): the one strict write shape the lowering implements. */
+function isAssignmentExpressionTarget7(node: ts.Node): boolean {
+  let cur: ts.Node = node;
+  for (;;) {
+    const parent: ts.Node | undefined = cur.parent;
+    if (parent === undefined) return false;
+    if (ts.isParenthesizedExpression(parent)) {
+      cur = parent;
+      continue;
+    }
+    return (
+      ts.isBinaryExpression(parent) &&
+      parent.left === cur &&
+      isAssignmentOperatorKind7(parent.operatorToken.kind)
+    );
+  }
+}
+
 function jsUndeclaredWriteDiags(
   program: ts.Program,
   files: readonly ts.SourceFile[],
@@ -2913,18 +4713,19 @@ function jsUndeclaredWriteDiags(
         isJsWriteTarget7(node) &&
         undeclaredJsName7(checker, node)
       ) {
-        const sloppyWrite = !isStrictCode(node);
+        // A strict-mode write throws the catchable ReferenceError at the
+        // assignment, which the lowering emits for an assignment expression
+        // target (strictUndeclaredWriteExpr, expressions/binary.ts, and the
+        // statement form in lower-stmts.ts), so it reports no diagnostic.
+        // Other strict write shapes (`++`, a for-in/of initializer, a
+        // destructuring target) keep the refusal.
+        if (isStrictCode(node) && isAssignmentExpressionTarget7(node)) continue;
         const diag = unsupportedDiag(
           "SC1091",
           { file: sf.fileName, start: node.getStart(sf), end: node.end },
           `writing the undeclared name '${node.text}' in a JavaScript source`,
         );
-        // A sloppy-mode write creates the global at run time, a sloppy-only
-        // semantic the native tier does not implement: the reason lets an
-        // automatic island policy put this module in a Node island instead
-        // of refusing the build. A strict-mode write throws ReferenceError,
-        // which is an ordinary lowering gap and stays a plain refusal.
-        if (sloppyWrite) diag.reason = "implicit-global-write";
+        diag.reason = "implicit-global-write";
         diags.push(diag);
       }
       ts.forEachChild(node, (child) => {
@@ -2977,6 +4778,7 @@ function stableCreateRequireBindingReason7(
     const sf = ts.getSourceFileOfNode(decl);
     const refs = identifierOccurrences7(sf, decl.name.text);
     checker.prefetchSymbolNodesExact(refs);
+    let exported = false;
     for (const ref of refs) {
       if (ref === decl.name || inTypePosition7(ref)) continue;
       let target = ts.isShorthandPropertyAssignment(ref.parent)
@@ -2985,9 +4787,17 @@ function stableCreateRequireBindingReason7(
       if (target && (target.flags & ts.SymbolFlags.Alias) !== 0)
         target = checker.getAliasedSymbol(target);
       if (target !== symbol) continue;
+      if (isExportSpecifierReference7(ref)) {
+        exported = true;
+        continue;
+      }
       const use = createRequireUse7(ref);
       if (use === "computed") return COMPUTED_CREATE_REQUIRE_REASON;
       if (use === "escaping") return "its createRequire binding is reassigned or escapes";
+    }
+    if (exported) {
+      const reason = exportedCreateRequireUseReason7(program, symbol);
+      if (reason !== null) return reason;
     }
     const preceding = stmt.declarationList.declarations.nodes.slice(
       0,
@@ -3005,8 +4815,69 @@ function stableCreateRequireBindingReason7(
   return reason;
 }
 
+/** True for the identifier in an export list that names a local binding
+ * (`export { x }` or `export { x as y }`). The name is exported, not
+ * read: an importing module resolves the same symbol. */
+function isExportSpecifierReference7(ref: ts.Identifier): boolean {
+  const parent = ref.parent;
+  if (!ts.isExportSpecifier(parent)) return false;
+  return parent.propertyName === ref || (parent.propertyName === undefined && parent.name === ref);
+}
+
+/** An exported createRequire loader is alias plumbing when every module
+ * that imports the name uses it the way the loader itself may be used (a
+ * supported call or member read). The loader then still names no runtime
+ * value; the call sites resolve against its declaring file. A module that
+ * re-exports the name onward would need the same proof transitively, so
+ * that stays refused. */
+function exportedCreateRequireUseReason7(program: ts.Program, symbol: ts.Symbol): string | null {
+  const checker = program.getTypeChecker();
+  for (const sf of program.getSourceFiles()) {
+    if (sf.isDeclarationFile) continue;
+    const locals: ts.Symbol[] = [];
+    ts.walkPreorder(sf, (node) => {
+      if (!ts.isImportSpecifier(node)) return;
+      const local = checker.getSymbolAtLocation(node.name);
+      if (local === undefined || (local.flags & ts.SymbolFlags.Alias) === 0) return;
+      if (checker.getAliasedSymbol(local) === symbol) locals.push(local);
+    });
+    if (locals.length === 0) continue;
+    let reason: string | null = null;
+    ts.walkPreorder(sf, (node) => {
+      if (reason !== null || !ts.isIdentifier(node)) return;
+      if (ts.isImportSpecifier(node.parent) && node.parent.name === node) return;
+      if (inTypePosition7(node)) return;
+      const local = checker.getSymbolAtLocation(node);
+      if (local === undefined || !locals.includes(local)) return;
+      if (isExportSpecifierReference7(node)) {
+        reason = "its createRequire binding is re-exported through another module";
+        return;
+      }
+      const use = createRequireUse7(node);
+      if (use === "computed") reason = COMPUTED_CREATE_REQUIRE_REASON;
+      else if (use === "escaping") reason = "its createRequire binding is reassigned or escapes";
+    });
+    if (reason !== null) return reason;
+  }
+  return null;
+}
+
 function isCreateRequireBaseCall7(program: ts.Program, expr: ts.Expression): boolean {
-  const init = stripRequireCasts7(expr);
+  const init = withoutParenthesesTypeWrappers(expr);
+  // `createRequire ? createRequire(import.meta.url) : undefined`: the
+  // import binding is always a function, so the true arm is the value.
+  // Only that polarity folds: with the arms swapped the binding is
+  // undefined at run time.
+  if (ts.isConditionalExpression(init)) {
+    const cond = withoutParenthesesTypeWrappers(init.condition);
+    const other = withoutParenthesesTypeWrappers(init.whenFalse);
+    return (
+      ts.isIdentifier(cond) &&
+      isCreateRequireImport7(program, cond) &&
+      isUndefinedValue7(other) &&
+      isCreateRequireBaseCall7(program, init.whenTrue)
+    );
+  }
   if (
     !ts.isCallExpression(init) ||
     init.questionDotToken !== undefined ||
@@ -3016,7 +4887,7 @@ function isCreateRequireBaseCall7(program: ts.Program, expr: ts.Expression): boo
   ) {
     return false;
   }
-  const base = stripRequireCasts7(init.arguments.nodes[0]!);
+  const base = withoutParenthesesTypeWrappers(init.arguments.nodes[0]!);
   if (ts.isIdentifier(base) && base.text === "__filename") return !sourceBinding7(program, base);
   return (
     ts.isPropertyAccessExpression(base) &&
@@ -3025,6 +4896,12 @@ function isCreateRequireBaseCall7(program: ts.Program, expr: ts.Expression): boo
     base.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
     (base.name.text === "url" || base.name.text === "filename")
   );
+}
+
+/** `undefined` in either spelling: the identifier, or `void <expr>`. */
+function isUndefinedValue7(expr: ts.Expression): boolean {
+  if (ts.isIdentifier(expr)) return expr.text === "undefined";
+  return ts.isVoidExpression(expr);
 }
 
 /** Refuse require indirection the lowering cannot erase, while
@@ -3051,8 +4928,15 @@ function npmStaticModuleImportReason7(
     let reason: string | null = null;
     const checkUse = (expr: ts.Expression): void => {
       const use = createRequireUse7(expr);
+      // A `typeof` probe observes the loader's type, never its call
+      // sites: the erased binding stands in as a function value, which is
+      // what the probe reads under Node too.
       if (use === "computed") reason = COMPUTED_CREATE_REQUIRE_REASON;
       else if (use === "escaping")
+        reason = "its createRequire result escapes (static requires need literal specifiers)";
+      else if (use === "value" && !isTypeofOperand7(expr))
+        // The loader value form lowers to a run-time require: its call
+        // sites are not the static edges this package compilation needs.
         reason = "its createRequire result escapes (static requires need literal specifiers)";
     };
     ts.walkPreorder(sf, (node) => {
@@ -3065,19 +4949,49 @@ function npmStaticModuleImportReason7(
       )
         return;
       const call = node.parent;
-      if (
-        !ts.isCallExpression(call) ||
-        call.expression !== node ||
-        !isCreateRequireBaseCall7(program, call)
-      ) {
+      if (!ts.isCallExpression(call) || call.expression !== node) {
+        // A truthiness test of the import binding (`createRequire ? …
+        // : undefined`) reads a value whose only possible truth is "the
+        // import is a function", which the erased binding keeps: the
+        // conditional's true arm owns the value.
+        if (ts.isConditionalExpression(call) && call.condition === node) {
+          // As a declaration's initializer the conditional must be the
+          // supported fold; the erased binding has no value otherwise
+          // (the reversed polarity reads `undefined` at run time).
+          const parent = call.parent;
+          if (
+            ts.isVariableDeclaration(parent) &&
+            parent.initializer === call &&
+            !isCreateRequireBaseCall7(program, call)
+          ) {
+            reason =
+              "its createRequire conditional initializer is not a supported fold (the supported form is `createRequire ? createRequire(import.meta.url) : undefined`)";
+          }
+          return;
+        }
         reason =
           "its createRequire import is used outside a supported call based on the current file";
         return;
       }
-      const decl = call.parent;
+      if (!isCreateRequireBaseCall7(program, call)) {
+        // A runtime base (`createRequire(from)`) anchors no build-time
+        // resolution: the static package graph cannot resolve the
+        // loader's call sites.
+        reason =
+          "its createRequire import is used outside a supported call based on the current file";
+        return;
+      }
+      // The supported conditional fold (`createRequire ? createRequire(...)
+      // : undefined`) gives its value to the variable's declaration through
+      // the conditional, not through the call directly.
+      const handle =
+        ts.isConditionalExpression(call.parent) && call.parent.whenTrue === call
+          ? call.parent
+          : call;
+      const decl = handle.parent;
       if (
         ts.isVariableDeclaration(decl) &&
-        decl.initializer === call &&
+        decl.initializer === handle &&
         ts.isIdentifier(decl.name)
       ) {
         if ((ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Export) !== 0) {
@@ -3092,16 +5006,19 @@ function npmStaticModuleImportReason7(
         const name = decl.name.text;
         checker.prefetchSymbolNodesExact(identifierOccurrences7(sf, name));
         ts.walkPreorder(sf, (ref) => {
-          if (
-            ts.isIdentifier(ref) &&
-            ref.text === name &&
-            ref !== decl.name &&
-            checker.getSymbolAtLocation(ref) === sym
-          )
-            checkUse(ref);
+          if (!ts.isIdentifier(ref) || ref.text !== name || ref === decl.name) return;
+          if (isExportSpecifierReference7(ref)) return;
+          // A shorthand `{ load }` reads the variable through its property
+          // alias (the same resolution the stability proof uses).
+          let target = ts.isShorthandPropertyAssignment(ref.parent)
+            ? checker.getShorthandAssignmentValueSymbol(ref.parent)
+            : checker.getSymbolAtLocation(ref);
+          if (target !== undefined && (target.flags & ts.SymbolFlags.Alias) !== 0)
+            target = checker.getAliasedSymbol(target);
+          if (target === sym) checkUse(ref);
         });
       } else {
-        checkUse(call);
+        checkUse(handle);
       }
     });
     if (reason) return reason;
@@ -3116,7 +5033,7 @@ function npmStaticModuleImportReason7(
  * can mistake them for module syntax. */
 function requireCallBindingKind7(program: ts.Program, node: ts.Node): RequireCallBindingKind7 {
   const raw = ts.isVariableDeclaration(node) ? node.initializer : node;
-  const call = raw && ts.isExpression(raw) ? stripRequireCasts7(raw) : raw;
+  const call = raw && ts.isExpression(raw) ? withoutParenthesesTypeWrappers(raw) : raw;
   if (!call || !ts.isCallExpression(call) || !ts.isIdentifier(call.expression)) return "ambient";
   const checker = program.getTypeChecker();
   const symbol = checker.getSymbolAtLocation(call.expression);
@@ -3378,6 +5295,14 @@ function selfImportTdzFences7(
   }
 }
 
+/** A namespace-import binding's use that neither materializes the
+ * namespace object nor reads it: a bare expression statement's expression,
+ * or a use whose only question is whether the object exists. */
+function nsUseIsBare7(node: ts.Identifier): boolean {
+  const parent = node.parent;
+  return parent !== undefined && ts.isExpressionStatement(parent) && parent.expression === node;
+}
+
 /** True when every reference to the namespace-import binding `nsName`
  * (outside its own declaration) is exactly a bare expression statement's
  * expression — the shape whose lowering is Node's no-op. A self-import's
@@ -3399,23 +5324,57 @@ function nsBindingUsesAreBareStatements7(
       ts.isIdentifier(node) &&
       node !== nsName &&
       node.text === nsName.text &&
+      checker.getSymbolAtLocation(node) === bindingSym &&
+      !nsUseIsBare7(node)
+    ) {
+      bareOnly = false;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return bareOnly;
+}
+
+/** True when every reference to the namespace-import binding `nsName`
+ * (outside its own declaration) is a static member read `ns.name` or a
+ * bare use. The lowering answers a member read from the exporter's own
+ * live binding (nsMemberIdentOf), so the namespace object itself is never
+ * materialized; a cycle's initialization checks cover the member exactly
+ * as they cover a named import. */
+function nsBindingUsesAreMemberReads7(
+  program: ts.Program,
+  sf: ts.SourceFile,
+  nsName: ts.Identifier,
+): boolean {
+  const checker = program.getTypeChecker();
+  const bindingSym = checker.getSymbolAtLocation(nsName);
+  if (bindingSym === undefined) return false;
+  checker.prefetchSymbolNodesExact(identifierOccurrences7(sf, nsName.text));
+  let memberReads = true;
+  const visit = (node: ts.Node): void => {
+    if (!memberReads) return;
+    if (
+      ts.isIdentifier(node) &&
+      node !== nsName &&
+      node.text === nsName.text &&
       checker.getSymbolAtLocation(node) === bindingSym
     ) {
-      if (
-        !(
-          node.parent !== undefined &&
-          ts.isExpressionStatement(node.parent) &&
-          node.parent.expression === node
-        )
-      ) {
-        bareOnly = false;
+      const parent = node.parent;
+      const memberRead =
+        parent !== undefined &&
+        ts.isPropertyAccessExpression(parent) &&
+        parent.expression === node &&
+        ts.isIdentifier(parent.name);
+      if (!memberRead && !nsUseIsBare7(node)) {
+        memberReads = false;
         return;
       }
     }
     ts.forEachChild(node, visit);
   };
   visit(sf);
-  return bareOnly;
+  return memberReads;
 }
 
 /* ── benign-cycle admission ──────────────────────────────────────────────
@@ -3591,7 +5550,10 @@ function topLevelInertness7(program: ts.Program): (stmt: ts.Statement) => ts.Nod
     if (hasDecorator(c)) return c;
     for (const h of c.heritageClauses?.nodes ?? []) {
       if (h.token !== ts.SyntaxKind.ExtendsKeyword) continue;
-      for (const t of h.types.nodes) if (!inert(t.expression)) return t.expression;
+      for (const t of h.types.nodes) {
+        if (!ts.isExpressionWithTypeArguments(t)) continue;
+        if (!inert(t.expression)) return t.expression;
+      }
     }
     for (const m of c.members.nodes) {
       if (ts.isClassStaticBlockDeclaration(m)) return m;
@@ -3870,7 +5832,7 @@ export function makeCycleAdmission(
     bindingUses.set(sf, uses);
     return uses;
   };
-  // The CommonJS cluster verdict, same keying (cjsCycleRefusal7).
+  // The CommonJS cluster verdict, same keying (cjsCycleAdmission7).
   const cjsVerdict = new Map<ts.SourceFile[], string | null>();
   return (importer: ts.SourceFile, e: CycleEdge): string | null => {
     if (e.stmt === undefined) {
@@ -3879,7 +5841,23 @@ export function makeCycleAdmission(
       if (comp === undefined || comp.length < 2 || !comp.includes(importer)) {
         return "the cycle closes through a require() edge";
       }
-      if (!cjsVerdict.has(comp)) cjsVerdict.set(comp, cjsCycleRefusal7(program, comp, lineOf));
+      // A cluster with an ES module: a require() of the ES module itself is
+      // Node 24's require(esm), and reaching one mid-evaluation throws
+      // ERR_REQUIRE_CYCLE_MODULE at the call (the require site tests the
+      // target's %evaluating flag). Node never evaluates that module to
+      // completion on this path, so nothing observes a partial export
+      // object: admit the cycle.
+      if (comp.some((m) => isNodeEsmFile7(m, program))) {
+        if (isNodeEsmFile7(e.dep, program)) return null;
+        return "the cycle closes through a require() edge: the cluster mixes ES modules and CommonJS";
+      }
+      if (!cjsVerdict.has(comp))
+        cjsVerdict.set(
+          comp,
+          cjsCycleAdmission7(program, comp, lineOf, (m) =>
+            program.analysis.partialCjsCycleMembers.add(m),
+          ),
+        );
       const reason = cjsVerdict.get(comp) ?? null;
       return reason === null ? null : `the cycle closes through a require() edge: ${reason}`;
     }
@@ -3946,12 +5924,21 @@ export function makeCycleAdmission(
  *    outside the cycle, and its own require bindings keep the acyclic
  *    analysis (requireEarlyReference).
  * Other cycles keep the SC1016 fence. */
-function cjsCycleRefusal7(
+function cjsCycleAdmission7(
   program: ts.Program,
   comp: readonly ts.SourceFile[],
   lineOf: (node: ts.Node) => string,
+  markPartial: (sf: ts.SourceFile) => void,
 ): string | null {
   const members = new Set(comp);
+  // Set once a member assigns an export after the module entered the cycle:
+  // the cluster is a PARTIAL-exports cycle, and its live exports object
+  // models what a member reads mid-cycle.
+  let partial = false;
+  let earlyUseReason: string | null = null;
+  const mark = (): void => {
+    partial = true;
+  };
   const builtinRoot = (e: ts.Expression): boolean => {
     while (ts.isPropertyAccessExpression(e)) e = e.expression;
     return ts.isIdentifier(e) && !sourceBinding7(program, e);
@@ -3999,7 +5986,12 @@ function cjsCycleRefusal7(
     return false;
   };
   const inertPart = (part: ts.Node): boolean => {
-    if (ts.isHeritageClause(part)) return part.types.nodes.every((t) => inertExpr(t.expression));
+    // An implements element or an interface's base names a type, which
+    // evaluates nothing at run time.
+    if (ts.isHeritageClause(part))
+      return part.types.nodes.every(
+        (t) => !ts.isExpressionWithTypeArguments(t) || inertExpr(t.expression),
+      );
     if (ts.isComputedPropertyName(part)) return inertExpr(part.expression);
     return ts.isExpression(part) && inertExpr(part);
   };
@@ -4111,6 +6103,7 @@ function cjsCycleRefusal7(
       }
       if (use === null) return undefined;
       const parent = use.parent;
+      if (parent === undefined) return undefined;
       const read =
         ts.isPropertyAccessExpression(parent) &&
         parent.expression === use &&
@@ -4122,23 +6115,85 @@ function cjsCycleRefusal7(
         ) &&
         !(ts.isCallExpression(parent.parent) && parent.parent.expression === parent) &&
         !ts.isDeleteExpression(parent.parent);
-      if (!read) stray = use;
+      const assignment = (expr: ts.Node | undefined): boolean =>
+        expr !== undefined &&
+        ts.isBinaryExpression(expr) &&
+        expr.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+        expr.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+      // A WRITE through the export object (`exports.x = v`,
+      // `module.exports.x = v`, `this.x = v`, `module.exports = v`) after
+      // the module entered the cycle is the shape Node answers with partial
+      // exports: the module's exports object is a live checked-dynamic
+      // object, and members still missing at a read are undefined (with
+      // Node's circular-dependency warning). Admit it.
+      const grand = parent.parent;
+      const write =
+        (ts.isPropertyAccessExpression(parent) &&
+          parent.expression === use &&
+          assignment(grand) &&
+          (grand as ts.BinaryExpression).left === parent) ||
+        (assignment(parent) && (parent as ts.BinaryExpression).left === use);
+      if (write) {
+        mark();
+        return undefined;
+      }
+      if (!read) {
+        // The module observes its exports object as a VALUE (passing it to
+        // Object.*, comparing it, storing it): the live checked-dynamic
+        // object is exactly Node's, so the cluster keeps it. markPartial
+        // mirrors every export write into it and routes a member read
+        // through it, which is what a reflection callback (zod's
+        // seal-exports pass over its own exports) needs.
+        mark();
+        return undefined;
+      }
       return undefined;
     });
     if (stray !== null) {
       return `${m.fileName} uses its exports at ${lineOf(stray)} outside the export statements that precede its first require, so a module of the cycle can observe them before they settle`;
     }
-    // Bindings of other members must stay unreachable from top-level code.
-    for (const st of stmts) {
-      for (const req of requiresOf7(st, program)) {
-        if (req.decl === null) continue;
-        const dep = resolveImport7(program, m, req.spec, "require");
-        if (dep === null || !members.has(dep)) continue;
-        const reached = requireBindingEarlyUse7(program, m, stmts.length, req.decl, [], (id) =>
-          functionExportRead7(id, dep),
-        );
-        if (reached !== null) {
-          return `the top-level code of ${m.fileName} can use its binding '${reached.text}' of a module of the cycle (${lineOf(reached)}) while the cycle initializes`;
+    // Top-level code that can reach another member's binding must do so in
+    // a way the lowering answers exactly: an observable read (a value Node
+    // shows as it stands, the live exports object's member) passes, while a
+    // call or an escape keeps the fence.
+    {
+      for (const st of stmts) {
+        for (const req of requiresOf7(st, program)) {
+          if (req.decl === null) continue;
+          const dep = resolveImport7(program, m, req.spec, "require");
+          if (dep === null || !members.has(dep)) continue;
+          const reached = requireBindingEarlyUse7(
+            program,
+            m,
+            stmts.length,
+            req.decl,
+            [],
+            (id) =>
+              partialBindingValueRead7(id) ||
+              partialMemberCallRead7(program, id) ||
+              functionExportRead7(id, dep) ||
+              observableExportRead7(program, id),
+          );
+          if (reached !== null && earlyUseReason === null) {
+            earlyUseReason = `the top-level code of ${m.fileName} can use its binding '${reached.text}' of a module of the cycle (${lineOf(reached)}) while the cycle initializes`;
+          }
+        }
+      }
+    }
+  }
+  if (earlyUseReason !== null) return earlyUseReason;
+  if (partial) {
+    // Every member can be observed mid-evaluation, so every member keeps
+    // the live exports object.
+    for (const m of comp) markPartial(m);
+    // A partial cycle's exports object stays the CommonJS object Node
+    // hands out; replacing it with one value would need that value's own
+    // identity per require, which the live table does not model.
+    for (const m of comp) {
+      for (const stmt of m.statements.nodes) {
+        const cjs = cjsExportAssignmentOf(stmt);
+        if (cjs?.kind === "table" && cjs.obj === null) {
+          return `${m.fileName} replaces module.exports with a single value at ${lineOf(stmt)} inside a require cycle whose exports are observable before they settle`;
         }
       }
     }
@@ -4198,6 +6253,466 @@ function publishedAlias7(use: ts.Node, decl: ts.Node | undefined): boolean {
     return undefined;
   });
   return !kept;
+}
+
+/** A use of a module binding as a VALUE: the bindings that hold the exports
+ * object their require answered, so a capture, an argument or an initializer
+ * reads the object as it stands, Node's per-requirer identity included. */
+function partialBindingValueRead7(id: ts.Identifier): boolean {
+  const parent = id.parent;
+  if (parent === undefined) return false;
+  if (
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
+    parent.expression === id
+  )
+    return false;
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.left === id &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+  )
+    return false;
+  return true;
+}
+
+/** A use of a module binding that calls one of its members
+ * (`binding.fn(...)`, `(0, binding.fn)(...)`). In a partial require() cycle
+ * the call reads the live exports object (cjs-exports-object.ts), which
+ * answers the member as it stands: calling it early behaves as Node's call
+ * of the partial object does. */
+function partialMemberCallRead7(program: ts.Program, id: ts.Identifier): boolean {
+  const access = id.parent;
+  if (!ts.isPropertyAccessExpression(access) || access.expression !== id) return false;
+  // The call is exact only when the callee is a function whose body the
+  // checker resolves and which reads no top-level lexical binding of its own
+  // module. `peek() { return LIMIT }` called while the module initializes
+  // reads LIMIT in its temporal dead zone and Node throws, and a callee the
+  // analysis cannot see may do the same: both keep SC1016.
+  if (!exportedMemberCallIsExact7(program, id, access)) return false;
+  let use: ts.Node = access;
+  for (;;) {
+    const p = use.parent;
+    if (ts.isParenthesizedExpression(p)) use = p;
+    else if (
+      ts.isBinaryExpression(p) &&
+      p.operatorToken.kind === ts.SyntaxKind.CommaToken &&
+      p.right === use
+    )
+      use = p;
+    else break;
+  }
+  return ts.isCallExpression(use.parent) && use.parent.expression === use;
+}
+
+/** The candidate resolved paths of a relative specifier from `dirName`, in
+ * the order the loader tries them. */
+function specPaths7(dirName: string, spec: string): string[] {
+  return [spec, `${spec}.js`, `${spec}.cjs`, `${spec}.mjs`, `${spec}/index.js`].map((s) =>
+    `${dirName}/${s}`
+      .replace(/\/\//g, "/")
+      .split("/")
+      .reduce<string[]>((acc, part) => {
+        if (part === "." || part === "") return acc;
+        if (part === "..") return acc.slice(0, -1);
+        return [...acc, part];
+      }, [])
+      .join("/"),
+  );
+}
+
+/** The start of the first top-level `require("<spec>")` of `sf` whose
+ * specifier resolves to `caller`, or undefined. */
+function topLevelRequireOfCaller7(sf: ts.SourceFile, caller: ts.SourceFile): number | undefined {
+  const dirName = sf.fileName.includes("/")
+    ? sf.fileName.slice(0, sf.fileName.lastIndexOf("/"))
+    : "";
+  const requireArg = (e: ts.Expression | undefined): ts.StringLiteralLike | undefined =>
+    e !== undefined &&
+    ts.isCallExpression(e) &&
+    ts.isIdentifier(e.expression) &&
+    e.expression.text === "require" &&
+    e.arguments.nodes.length === 1 &&
+    ts.isStringLiteralLike(e.arguments.nodes[0]!)
+      ? e.arguments.nodes[0]!
+      : undefined;
+  for (const stmt of sf.statements.nodes) {
+    let arg: ts.StringLiteralLike | undefined;
+    if (ts.isExpressionStatement(stmt)) arg = requireArg(stmt.expression);
+    else if (ts.isVariableStatement(stmt)) {
+      for (const d of stmt.declarationList.declarations.nodes) {
+        arg = requireArg(d.initializer);
+        if (arg !== undefined) break;
+      }
+    }
+    if (arg === undefined) continue;
+    const spec = arg.text;
+    const hit = spec.startsWith(".")
+      ? specPaths7(dirName, spec).some((c) => caller.fileName.endsWith(c))
+      : caller.fileName.includes(`node_modules/${spec}/`);
+    if (hit) return stmt.getStart(sf);
+  }
+  return undefined;
+}
+
+/** The start of the first top-level statement that assigns the CommonJS
+ * member `name` on the exports object, or undefined. */
+function memberAssignmentPos7(sf: ts.SourceFile, name: string): number | undefined {
+  const exportsRef = (e: ts.Expression): boolean => {
+    const v = ts.isPropertyAccessExpression(e) ? e : null;
+    if (ts.isIdentifier(e)) return e.text === "exports";
+    return (
+      v !== null &&
+      ts.isIdentifier(v.name) &&
+      v.name.text === "exports" &&
+      ts.isIdentifier(v.expression) &&
+      v.expression.text === "module"
+    );
+  };
+  const tableHas = (e: ts.Expression): boolean => {
+    if (!ts.isObjectLiteralExpression(e)) return false;
+    return e.properties.nodes.some((prop) => {
+      const n =
+        prop.name !== undefined && (ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name))
+          ? prop.name.text
+          : undefined;
+      return n === name;
+    });
+  };
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExpressionStatement(stmt)) continue;
+    const e = stmt.expression;
+    if (ts.isBinaryExpression(e) && e.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const left = e.left;
+      if (
+        ts.isPropertyAccessExpression(left) &&
+        !left.questionDotToken &&
+        exportsRef(left.expression)
+      ) {
+        if (ts.isIdentifier(left.name) && left.name.text === name) return stmt.getStart(sf);
+        if (ts.isObjectLiteralExpression(e.right) && tableHas(e.right)) return stmt.getStart(sf);
+      }
+      if (ts.isIdentifier(left) && left.text === "exports" && tableHas(e.right))
+        return stmt.getStart(sf);
+    }
+    if (
+      ts.isCallExpression(e) &&
+      ts.isPropertyAccessExpression(e.expression) &&
+      ts.isIdentifier(e.expression.expression) &&
+      e.expression.expression.text === "Object" &&
+      ts.isIdentifier(e.expression.name) &&
+      e.expression.name.text === "defineProperty" &&
+      e.arguments.nodes.length >= 2 &&
+      exportsRef(e.arguments.nodes[0]!) &&
+      ts.isStringLiteralLike(e.arguments.nodes[1]!) &&
+      e.arguments.nodes[1]!.text === name
+    )
+      return stmt.getStart(sf);
+  }
+  return undefined;
+}
+
+/** The body of a function expression an export statement assigns to
+ * `name` (`exports.name = <fn>`, `module.exports.name = <fn>`, or the same
+ * entry in a replaced table), or undefined. */
+function exportedFunctionExpressionBody7(sf: ts.SourceFile, name: string): ts.Node | undefined {
+  const fnBody = (e: ts.Expression | undefined): ts.Node | undefined => {
+    const v = e === undefined ? undefined : ts.isParenthesizedExpression(e) ? e.expression : e;
+    if (v === undefined) return undefined;
+    if (ts.isFunctionExpression(v) || ts.isArrowFunction(v)) return v.body;
+    return undefined;
+  };
+  const propOf = (e: ts.Expression, key: string): ts.Expression | undefined => {
+    if (!ts.isObjectLiteralExpression(e)) return undefined;
+    for (const prop of e.properties.nodes) {
+      const n =
+        prop.name !== undefined && (ts.isIdentifier(prop.name) || ts.isStringLiteralLike(prop.name))
+          ? prop.name.text
+          : undefined;
+      if (n !== key) continue;
+      if (ts.isPropertyAssignment(prop)) return prop.initializer;
+      if (ts.isShorthandPropertyAssignment(prop)) return prop.name as unknown as ts.Expression;
+    }
+    return undefined;
+  };
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExpressionStatement(stmt)) continue;
+    const e = stmt.expression;
+    if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken) continue;
+    const left = e.left;
+    if (ts.isPropertyAccessExpression(left) && !left.questionDotToken) {
+      const recv = left.expression;
+      const exportsRef =
+        (ts.isIdentifier(recv) && recv.text === "exports") ||
+        (ts.isPropertyAccessExpression(recv) &&
+          ts.isIdentifier(recv.name) &&
+          recv.name.text === "exports" &&
+          ts.isIdentifier(recv.expression) &&
+          recv.expression.text === "module");
+      if (exportsRef && ts.isIdentifier(left.name) && left.name.text === name) {
+        const body = fnBody(e.right);
+        if (body !== undefined) return body;
+      }
+      if (exportsRef) {
+        const body = fnBody(propOf(e.right, name));
+        if (body !== undefined) return body;
+      }
+      continue;
+    }
+    const whole =
+      (ts.isIdentifier(left) && left.text === "exports") ||
+      (ts.isPropertyAccessExpression(left) &&
+        ts.isIdentifier(left.name) &&
+        left.name.text === "exports" &&
+        ts.isIdentifier(left.expression) &&
+        left.expression.text === "module");
+    if (whole) {
+      const body = fnBody(propOf(e.right, name));
+      if (body !== undefined) return body;
+    }
+  }
+  return undefined;
+}
+
+/** The body behind a member whose exported value is an IDENTIFIER of the
+ * same file (`exports.ready = later; function later() { … }`, or a binding
+ * that holds a function expression). The callee is the same function, so its
+ * reads decide exactness the same way a written-out function expression's
+ * would. */
+function exportedFunctionBodyByIdentifier7(
+  program: ts.Program,
+  sf: ts.SourceFile,
+  name: string,
+): ts.Node | undefined {
+  const checker = program.getTypeChecker();
+  const bodyOf = (id: ts.Identifier): ts.Node | undefined => {
+    const sym = checker.getSymbolAtLocation(id);
+    const d = sym?.valueDeclaration ?? sym?.declarations?.[0];
+    if (d === undefined || ts.getSourceFileOfNode(d) !== sf) return undefined;
+    if (ts.isFunctionDeclaration(d)) return d.body;
+    if (ts.isVariableDeclaration(d)) {
+      const init = d.initializer;
+      if (init !== undefined && (ts.isFunctionExpression(init) || ts.isArrowFunction(init)))
+        return init.body;
+    }
+    return undefined;
+  };
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExpressionStatement(stmt)) continue;
+    const e = stmt.expression;
+    if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken) continue;
+    const left = e.left;
+    if (
+      !ts.isPropertyAccessExpression(left) ||
+      left.questionDotToken ||
+      !ts.isIdentifier(left.name) ||
+      left.name.text !== name ||
+      !ts.isIdentifier(e.right)
+    )
+      continue;
+    const recv = left.expression;
+    const exportsRef =
+      (ts.isIdentifier(recv) && recv.text === "exports") ||
+      (ts.isPropertyAccessExpression(recv) &&
+        ts.isIdentifier(recv.name) &&
+        recv.name.text === "exports" &&
+        ts.isIdentifier(recv.expression) &&
+        recv.expression.text === "module");
+    if (!exportsRef) continue;
+    const body = bodyOf(e.right);
+    if (body !== undefined) return body;
+  }
+  return undefined;
+}
+
+/** Whether an early call of the member `name` is an exact read: the callee
+ * resolves to a function whose body is visible and which reads no top-level
+ * `const`, `let`, `class` (or `using`) binding of its own module. Anything
+ * the analysis cannot see is not exact — Node's answer would depend on the
+ * cycle's evaluation order. */
+/** A module-scope lexical whose initializer is a `require("<spec>")` call:
+ * the binding of the cycle itself. An early call that reads it reads in its
+ * temporal dead zone and Node throws a ReferenceError there, which the
+ * require-cycle TDZ check reproduces; once the declaration has run the read
+ * answers the module handle. Either answer is exact, so such a read does not
+ * make the call inexact. */
+function isRequireInitializer7(d: ts.VariableDeclaration): boolean {
+  const init = d.initializer;
+  return (
+    init !== undefined &&
+    ts.isCallExpression(init) &&
+    ts.isIdentifier(init.expression) &&
+    init.expression.text === "require" &&
+    init.arguments.nodes.length === 1 &&
+    ts.isStringLiteralLike(init.arguments.nodes[0]!)
+  );
+}
+
+function requireCycleBindingOf7(d: ts.VariableDeclaration): boolean {
+  if (!isRequireInitializer7(d)) return false;
+  // Only a block-scoped binding has a runtime TDZ check (the done flag the
+  // declaration sets and the reads test); a `var` binding is hoisted and an
+  // early read answers undefined in Node, which the alias plumbing cannot
+  // represent yet, so its early call keeps the refusal.
+  const list = d.parent;
+  return (
+    list !== undefined &&
+    ts.isVariableDeclarationList(list) &&
+    (list.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0
+  );
+}
+
+function exportedMemberCallIsExact7(
+  program: ts.Program,
+  id: ts.Identifier,
+  access: ts.PropertyAccessExpression,
+): boolean {
+  const checker = program.getTypeChecker();
+  const member = access.name;
+  if (!ts.isIdentifier(member)) return false;
+  // The dependency the binding requires: `var import_index = require("./index")`.
+  const binding = checker.getSymbolAtLocation(id);
+  const decl = binding?.valueDeclaration ?? binding?.declarations?.[0];
+  let spec: string | undefined;
+  if (decl !== undefined && ts.isVariableDeclaration(decl)) {
+    const init = decl.initializer;
+    if (init !== undefined && ts.isCallExpression(init) && ts.isIdentifier(init.expression)) {
+      const arg = init.arguments.nodes[0];
+      if (arg !== undefined && ts.isStringLiteralLike(arg)) spec = arg.text;
+    }
+  }
+  if (spec === undefined) return false;
+  const from = ts.getSourceFileOfNode(id);
+  const dirName = from.fileName.includes("/")
+    ? from.fileName.slice(0, from.fileName.lastIndexOf("/"))
+    : "";
+  const candidates = spec.startsWith(".") ? specPaths7(dirName, spec) : [];
+  const files = program.getSourceFiles().filter((sf) => !sf.isDeclarationFile);
+  const target =
+    files.find((sf) => candidates.some((c) => sf.fileName.endsWith(c))) ??
+    (spec.startsWith(".")
+      ? undefined
+      : files.find((sf) => sf.fileName.includes(`node_modules/${spec}/`)));
+  if (target === undefined) return false;
+  // A member the dependency assigns only AFTER its require of the CALLER is
+  // still absent when the call runs: the read is undefined whatever else the
+  // cycle does, and the call throws Node's TypeError. That answer is exact,
+  // so the call is admitted without reading the callee's body.
+  {
+    const requirePos = topLevelRequireOfCaller7(target, from);
+    const assignPos = memberAssignmentPos7(target, member.text);
+    if (requirePos !== undefined && assignPos !== undefined && assignPos > requirePos) return true;
+  }
+  let body: ts.Node | undefined;
+  ts.walkPreorder(target, (n) => {
+    if (body !== undefined) return "stop";
+    if (
+      ts.isFunctionDeclaration(n) &&
+      n.name !== undefined &&
+      n.name.text === member.text &&
+      n.body !== undefined
+    )
+      body = n.body;
+    return undefined;
+  });
+  // An export assigned as a function expression or arrow
+  // (`exports.authorize = () => { … }`, or a table entry of the same shape)
+  // carries a visible body too: its reads decide exactness the same way.
+  if (body === undefined) body = exportedFunctionExpressionBody7(target, member.text);
+  if (body === undefined) body = exportedFunctionBodyByIdentifier7(program, target, member.text);
+  if (body === undefined) return false;
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (ts.isIdentifier(node)) {
+      const sym = checker.getSymbolAtLocation(node);
+      const d = sym?.valueDeclaration ?? sym?.declarations?.[0];
+      if (d !== undefined && ts.getSourceFileOfNode(d) === target) {
+        // Only a MODULE-SCOPE lexical binding can be in its temporal dead
+        // zone when the early call runs: a function-local `const` or `let`
+        // is initialized by the statement that declares it, before any later
+        // statement of the same function reads it, and a local that shadows
+        // a module binding resolves to the local symbol, so it is not this
+        // one.
+        if (ts.isClassDeclaration(d) && ts.isSourceFile(d.parent)) found = true;
+        else if (ts.isVariableDeclaration(d)) {
+          const list = d.parent;
+          const statement =
+            list !== undefined && ts.isVariableDeclarationList(list) ? list.parent : undefined;
+          if (
+            list !== undefined &&
+            ts.isVariableDeclarationList(list) &&
+            statement !== undefined &&
+            ts.isVariableStatement(statement) &&
+            ts.isSourceFile(statement.parent)
+          ) {
+            if ((list.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using)) !== 0) {
+              if (!requireCycleBindingOf7(d)) found = true;
+            }
+            // A `var` require alias is hoisted: an early read answers
+            // undefined in Node, and the alias plumbing has no done flag to
+            // answer that with yet, so the call keeps the refusal instead
+            // of reading the module view
+            else if (isRequireInitializer7(d)) found = true;
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(body);
+  return !found;
+}
+
+/** True for a plain read `binding.name` of the cycle member `dep` used only
+ * where its VALUE is observed (an expression statement, `typeof`, `void`,
+ * a comparison, a condition, a further member read, or an argument to a
+ * `console` call): a live checked-dynamic read that shows exactly what Node
+ * shows, whether or not the export is a function. A call, a store, or any
+ * other escape stays the strict rule's business. */
+function observableExportRead7(program: ts.Program, id: ts.Identifier): boolean {
+  const access = id.parent;
+  if (!ts.isPropertyAccessExpression(access) || access.expression !== id) return false;
+  let use: ts.Node = access;
+  for (;;) {
+    const p = use.parent;
+    if (ts.isParenthesizedExpression(p)) use = p;
+    else break;
+  }
+  const parent = use.parent;
+  if (ts.isPropertyAccessExpression(parent) && parent.expression === use) return true;
+  // Producing the value for an export assignment reads it exactly once, at
+  // this statement, from the live object.
+  if (
+    ts.isBinaryExpression(parent) &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment &&
+    parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment &&
+    parent.right === use
+  )
+    return true;
+  if (ts.isCallExpression(parent) && parent.arguments.nodes.includes(use as never)) {
+    const callee = parent.expression;
+    return (
+      ts.isPropertyAccessExpression(callee) &&
+      ts.isIdentifier(callee.expression) &&
+      callee.expression.text === "console" &&
+      !sourceBinding7(program, callee.expression)
+    );
+  }
+  return (
+    ts.isExpressionStatement(parent) ||
+    ts.isTypeOfExpression(parent) ||
+    ts.isVoidExpression(parent) ||
+    (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken) ||
+    (ts.isBinaryExpression(parent) &&
+      (parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+        parent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken)) ||
+    ((ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) &&
+      parent.expression === use) ||
+    (ts.isConditionalExpression(parent) && parent.condition === use)
+  );
 }
 
 /** True for a plain read `binding.name` (not a call, not a write, not a
@@ -4390,7 +6905,8 @@ function exactCycleRefusal7(
         if (
           dep !== null &&
           members.has(dep) &&
-          !nsBindingUsesAreBareStatements7(program, m, nsName)
+          !nsBindingUsesAreBareStatements7(program, m, nsName) &&
+          !nsBindingUsesAreMemberReads7(program, m, nsName)
         ) {
           return `the namespace import '${nsName.text}' at ${lineOf(stmt)} names a module of the cycle`;
         }
@@ -4581,6 +7097,7 @@ function computeCycleEarlyBindings7(
             end: stmt.end,
             reference: null,
             deferredReference: null,
+            deferredFolded: null,
             folded: null,
             localNames: new Map(),
           });
@@ -4639,8 +7156,6 @@ function computeCycleEarlyBindings7(
         }
         const c = symbol === undefined ? undefined : candidates.get(symbol);
         if (c === undefined || ref === c.name) continue;
-        if (c.folded === null && foldablePosition7(ref)) c.folded = ref;
-        if (c.reference !== null) continue;
         // A class body names its own inner binding, initialized throughout.
         if (
           c.kind === "class" &&
@@ -4649,27 +7164,40 @@ function computeCycleEarlyBindings7(
           ref.end <= c.end
         )
           continue;
+        const foldable = foldablePosition7(ref);
         if (inDeferredPosition7(ref)) {
           if (c.exposed && c.deferredReference === null) c.deferredReference = ref;
+          if (c.exposed && foldable && c.deferredFolded === null) c.deferredFolded = ref;
           continue;
         }
         let early: boolean;
         if (sf === c.module) early = ts.tokenStartOfNode(ref) < c.start;
         else if (!memberSet.has(sf) || !rankOf.has(sf)) early = false;
         else early = !known || rankOf.get(sf)! < c.rank;
-        if (early) c.reference = ref;
+        if (!early) continue;
+        if (c.reference === null) c.reference = ref;
+        // Only a reference that can run before the declaration is a folding
+        // hazard: one that runs after it observes the initialized binding.
+        if (foldable && c.folded === null) c.folded = ref;
       }
     }
     // With a static evaluation order, a deferred reference only runs early
     // when the code that runs before the declaration completes can reach
     // the function holding it.
     const reached =
-      known && [...candidates.values()].some((c) => c.reference === null && c.deferredReference)
+      known && [...candidates.values()].some((c) => c.deferredReference)
         ? cycleReachedDeferredReferences7(program, evaluation, candidates)
         : null;
     for (const c of candidates.values()) {
-      if (c.reference === null && c.deferredReference !== null)
-        c.reference = reached === null ? c.deferredReference : (reached.get(c.symbol) ?? null);
+      if (reached === null) {
+        if (c.reference === null && c.deferredReference !== null) c.reference = c.deferredReference;
+        if (c.folded === null) c.folded = c.deferredFolded;
+      } else {
+        const hit = reached.get(c.symbol);
+        if (c.reference === null && c.deferredReference !== null)
+          c.reference = hit?.reference ?? null;
+        if (c.folded === null && hit?.folded !== undefined) c.folded = hit.folded;
+      }
       if (c.reference === null) continue;
       const settled = new Set<ts.SourceFile>(order.filter((sf) => !rankOf.has(sf)));
       if (known) for (const m of evaluation.slice(c.rank + 1)) settled.add(m);
@@ -4761,6 +7289,12 @@ interface CycleCandidate7 {
   /** A deferred reference (function body, parameter default, instance
    * field) when user code may run before the declaration completes. */
   deferredReference: ts.Identifier | null;
+  /** An exposed deferred reference in a position the lowering may resolve
+   * from the binding's type when the static order says every deferred
+   * reference can run early. */
+  deferredFolded: ts.Identifier | null;
+  /** An early reference in a position the lowering may resolve at compile
+   * time from the binding's type (a property key, a `typeof` operand). */
   folded: ts.Identifier | null;
   localNames: Map<string, string>;
 }
@@ -4782,7 +7316,7 @@ function cycleReachedDeferredReferences7(
   program: ts.Program,
   evaluation: readonly ts.SourceFile[],
   candidates: ReadonlyMap<ts.Symbol, CycleCandidate7>,
-): Map<ts.Symbol, ts.Identifier> | null {
+): Map<ts.Symbol, { reference: ts.Identifier; folded: ts.Identifier | null }> | null {
   const checker = program.getTypeChecker();
   const members = new Set(evaluation);
   for (const sf of evaluation) {
@@ -4893,7 +7427,7 @@ function cycleReachedDeferredReferences7(
     symbol.declarations.some((d) => ts.isSourceFile(d) && members.has(d));
   const declared = new Set<ts.Symbol>();
   const reachedUnits = new Set<ts.Node>();
-  const out = new Map<ts.Symbol, ts.Identifier>();
+  const out = new Map<ts.Symbol, { reference: ts.Identifier; folded: ts.Identifier | null }>();
   const work: ts.Node[] = [];
   const reach = (unit: ts.Node): void => {
     if (reachedUnits.has(unit)) return;
@@ -4939,7 +7473,6 @@ function cycleReachedDeferredReferences7(
         c !== undefined &&
         node !== c.name &&
         !declared.has(symbol) &&
-        !out.has(symbol) &&
         inDeferredPosition7(node) &&
         !(
           c.kind === "class" &&
@@ -4947,8 +7480,14 @@ function cycleReachedDeferredReferences7(
           ts.tokenStartOfNode(node) >= c.start &&
           node.end <= c.end
         )
-      )
-        out.set(symbol, node);
+      ) {
+        const hit = out.get(symbol);
+        if (hit === undefined) {
+          out.set(symbol, { reference: node, folded: foldablePosition7(node) ? node : null });
+        } else if (hit.folded === null && foldablePosition7(node)) {
+          hit.folded = node;
+        }
+      }
       for (const unit of unitsBySymbol.get(symbol) ?? []) reach(unit);
       return undefined;
     });
@@ -5436,7 +7975,12 @@ const SYNC_CALLBACK_HOST_APIS7 = new Set([
 /** True for a reference whose value the lowering can take from the
  * binding's checker type instead of its storage: a property key (element
  * access argument, computed name, `in` operand, through parentheses,
- * casts and template spans) or a `typeof` operand. */
+ * casts and template spans). A `typeof` operand is not one: the typeof
+ * lowering keeps the read of a flagged binding, so its initialization
+ * check runs (Node's typeof throws for a binding not yet initialized).
+ * That holds for every answer it folds from the binding's type, through
+ * type wrappers, and in the `typeof x === "lit"` tests
+ * (withCycleBindingRead, typeof.ts). */
 function foldablePosition7(ref: ts.Identifier): boolean {
   let child: ts.Node = ref;
   for (let p: ts.Node | undefined = ref.parent; p !== undefined; p = p.parent) {
@@ -5451,7 +7995,7 @@ function foldablePosition7(ref: ts.Identifier): boolean {
       child = p;
       continue;
     }
-    if (ts.isTypeOfExpression(p)) return true;
+    if (ts.isTypeOfExpression(p)) return false;
     if (ts.isElementAccessExpression(p)) return p.argumentExpression === child;
     if (ts.isComputedPropertyName(p)) return true;
     if (ts.isBinaryExpression(p))
@@ -5504,10 +8048,26 @@ function resolveImport7(
 ): ts.SourceFile | null {
   const resolved = resolveProjectModule(from.fileName, specifier);
   if (resolved !== null) return program.getSourceFile(resolved) ?? null;
+  // A JSON document is data, not a package's module surface: Node reads it in
+  // any module system, and a compiled package requires its own data files
+  // (mime-db's db.json) whether or not the package ships declarations. The
+  // document itself is the dependency.
+  if (specifier.endsWith(".json")) {
+    const json = resolveBareModule(from.fileName, specifier, "js-only", resolutionKind);
+    if (json !== null && json.typesFile.endsWith(".json"))
+      return program.getSourceFile(json.typesFile) ?? null;
+  }
   const npm = resolveNpmImport7(from.fileName, specifier, resolutionKind);
-  return npm && isNpmStaticPackage(npm.packageName)
-    ? npmStaticProgramDep(program, npm.packageName, npm.typesFile, reportMiss)
-    : null;
+  if (!npm || !isNpmStaticPackage(npm.packageName)) return null;
+  if (!isJsSourceFileName(npm.typesFile)) {
+    // Types-first resolution answered the package's declarations (a package
+    // whose "exports" map has no "types" condition, resolved to the sibling
+    // index.d.ts): the program compiles the RUNTIME entry, resolved with the
+    // js-only pass.
+    const js = resolveBareModule(from.fileName, specifier, "js-only", resolutionKind);
+    if (js !== null) return npmStaticProgramDep(program, npm.packageName, js.typesFile, reportMiss);
+  }
+  return npmStaticProgramDep(program, npm.packageName, npm.typesFile, reportMiss);
 }
 
 function resolveNpmImport7(
@@ -5671,14 +8231,17 @@ function sameResolvedFile(a: string, b: string): boolean {
 /** A program file TypeScript's checker pulled in from a package the build
  * does not compile — unselected node_modules JavaScript, or an unselected
  * workspace package's shipped JavaScript at a realpath outside node_modules
- * (the symlinked-install shape): Node never loads it as program source. */
+ * (the symlinked-install shape): Node never loads it as program source. A
+ * workspace package whose bare import resolves to its TypeScript source
+ * compiles from source, and its JavaScript modules compile with it. */
 function unselectedPackageJsFilePredicate(entryFileName: string): (file: string) => boolean {
   const entryPackageFile = entryPackageFilePredicate(entryFileName);
   return (file) =>
     isJsSourceFileName(file) &&
     !entryPackageFile(file) &&
     npmStaticPackageOfPath(file) === null &&
-    (isNodeModulesPath(file) || workspacePackageOfPath(file) !== null);
+    (isNodeModulesPath(file) ||
+      (workspacePackageOfPath(file) !== null && !isWorkspaceSourcePath(file)));
 }
 
 /** Workspace-linked packages register before the tsc gate. Their files live
@@ -5712,8 +8275,11 @@ function registerWorkspaceEdges(load: LoadResult): void {
       if (probed.has(key)) return;
       probed.add(key);
       const r = resolveBareModule(fromFile, spec);
-      if (r !== null && r.workspaceDir !== undefined)
+      if (r !== null && r.workspaceDir !== undefined) {
         registerWorkspacePackage(r.packageName, r.workspaceDir);
+        if (resolveWorkspaceSourceModule(fromFile, spec) !== null)
+          registerWorkspaceSourcePackage(r.workspaceDir);
+      }
     };
     for (const sf of program.getImplementationSourceFiles()) {
       if (sf.isDeclarationFile || sf.fileName.endsWith(".json")) continue;
@@ -5777,7 +8343,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
         sf.fileName !== ambient &&
         !sf.isDeclarationFile &&
         !sf.fileName.endsWith(".json") &&
-        (!isNodeModulesPath(sf.fileName) ||
+        (!isInstalledPackagePath(sf.fileName) ||
           entryPackageFile(sf.fileName) ||
           npmStaticPackageOfPath(sf.fileName) !== null) &&
         !unselectedPackageJsFile(sf.fileName),
@@ -5833,8 +8399,8 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
     : runtimeFiles;
   program.getTypeChecker().prefetchSourceFileStructures(userFiles);
 
-  // Unselected node_modules JS is not native program source even when
-  // maxNodeModuleJsDepth pulled it into the checker (nodeModulesJsSuppressed).
+  // Unselected node_modules JS is not native program source even when a
+  // root put it in the checker's program (nodeModulesJsSuppressed).
   // Node stops at the nearest package.json even when it is malformed, and
   // an explicit CommonJS scope (or .cjs/.cts extension) disables ambiguous-
   // file syntax detection entirely. TypeScript's bundler checker models
@@ -5979,16 +8545,19 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
           ) {
             continue;
           }
-          // NAMED re-exports from an INSTALLED npm package (`export
-          // { isUrl } from "url-or-path"` — the pattern's universal facade,
-          // `export { visitorKeys as default } from "@glimmer/syntax"`):
-          // import-plus-export plumbing. The lowering owns the package
-          // value diagnostic when no compiled source can supply the binding.
+          // NAMED and STAR re-exports from an INSTALLED npm package
+          // (`export { isUrl } from "url-or-path"` — the pattern's
+          // universal facade, `export { visitorKeys as default } from
+          // "@glimmer/syntax"`, and `export * from "@vercel/drives"`):
+          // import-plus-export plumbing. Importers chase each name through
+          // the alias chain to the package's own declarations; the lowering
+          // owns the package value diagnostic when no compiled source can
+          // supply the binding. A namespace re-export (`export * as ns`)
+          // still needs a namespace object, so it keeps its fence.
           if (
-            stmt.exportClause !== undefined &&
-            ts.isNamedExports(stmt.exportClause) &&
             !fromSpec.startsWith("#") &&
-            resolveNpmImport7(sf.fileName, fromSpec) !== null
+            resolveNpmImport7(sf.fileName, fromSpec) !== null &&
+            (stmt.exportClause === undefined || ts.isNamedExports(stmt.exportClause))
           ) {
             continue;
           }
@@ -6136,7 +8705,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
       }
       // --npm-static: an opted-in package's import is a PROGRAM-MODULE
       // edge — its resolution (types stripped) answered the shipped JS,
-      // which allowJs + maxNodeModuleJsDepth pulled into the program, so
+      // which root discovery put in the program (allowJs), so
       // the entry joins the module order like any user module and the
       // clause fences below apply to it as to program JS. A miss (the
       // resolution still answers declarations, or the file never joined
@@ -6306,15 +8875,9 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
         if (clause.name && !isJson && dep === null && !defaultOk) {
           diags.push(unsupportedDiag("SC1012", locOf7(clause.name)));
         }
-        if (clause.namedBindings && ts.isNamedImports(clause.namedBindings) && isJson) {
-          diags.push(
-            unsupportedDiag(
-              "SC1012",
-              locOf7(clause.namedBindings),
-              "named imports from JSON modules",
-            ),
-          );
-        }
+        // Named JSON imports lower: resolveJsonModule types the document's
+        // keys, and collectJsonImports bakes each named binding from the
+        // parsed document (a default import bakes the whole record).
         if (clause.namedBindings && ts.isNamespaceImport(clause.namedBindings)) {
           // `import * as ns from "./m"` of a RESOLVED user module lowers:
           // ns.member accesses resolve statically through the checker to
@@ -6345,19 +8908,10 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
             // sources every use passes here: member reads lower through the
             // names Node's lexer detects, and the other reads refuse at
             // their site (lower-namespaces.ts, cjsNamespaceImportDep). Any
-            // OTHER use in TypeScript keeps the fence.
-            if (
-              !isJsSourceFileName(sf.fileName) &&
-              !nsBindingUsesAreBareStatements7(program, sf, clause.namedBindings.name)
-            ) {
-              diags.push(
-                unsupportedDiag(
-                  "SC1013",
-                  locOf7(clause.namedBindings),
-                  "namespace imports of CommonJS modules",
-                ),
-              );
-            }
+            // A member read lowers like the named import `import { name }`
+            // (nsMemberIdentOf), and a use the lexer does not serve - the
+            // namespace as a first-class value, `default`, a name Node's
+            // lexer does not detect - refuses at its own site.
           } else if (
             dep === null &&
             !(!isRelative && ambientModules.has(spec)) &&
@@ -6472,6 +9026,20 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
               module: string | null,
             ): boolean =>
               pattern.elements.nodes.every((e) => {
+                // `const { a, ...rest } = require("./m")` of a program module:
+                // the named bindings alias the module's exports and `rest`
+                // reads the remaining export names through the same table, so
+                // the whole pattern is alias plumbing (lower-stmts.ts).
+                if (
+                  e.dotDotDotToken !== undefined &&
+                  e.initializer === undefined &&
+                  e.name !== undefined &&
+                  ts.isIdentifier(e.name) &&
+                  module === null &&
+                  builtin === null &&
+                  bindingKind !== "createRequire"
+                )
+                  return true;
                 if (e.initializer !== undefined || e.dotDotDotToken !== undefined) return false;
                 if (e.name !== undefined && ts.isIdentifier(e.name)) return true;
                 // A nested pattern under a named export of a program module
@@ -6671,9 +9239,19 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
   //    closing edge's bindings are used only in deferred positions, so no
   //    read can execute before every member initialized);
   //  - the EXACT INITIALIZATION rule: an ES-module cluster whose early
-  //    reads are all let/const bindings with module storage — the
-  //    lowering checks each one (cycleEarlyBindings) and throws Node's
-  //    ReferenceError on a read before the declaration ran.
+  //    reads are all let/const bindings with module storage, or classes —
+  //    the lowering checks each one (cycleEarlyBindings) and throws
+  //    Node's ReferenceError on a read before the declaration ran.
+  // require() of an ES module is Node 24's synchronous require(esm) — unless
+  // the target is still evaluating, which Node refuses with
+  // ERR_REQUIRE_CYCLE_MODULE. Every such target carries a %evaluating flag
+  // the require site tests at run time.
+  for (const list of edges.values()) {
+    for (const e of list) {
+      if (e.stmt === undefined && isNodeEsmFile7(e.dep, program))
+        program.analysis.requireEsmTargets.add(e.dep);
+    }
+  }
   const cycleAdmissionReason = makeCycleAdmission(program, (sf) => {
     const all = edges.get(sf) ?? [];
     return all.some((e) => e.call !== undefined) ? all.filter((e) => e.call === undefined) : all;
@@ -6682,6 +9260,12 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
   const inlineRequireCycleCalls = new Set<ts.Node>();
   const state = new Map<ts.SourceFile, "visiting" | "done">();
   const stack: string[] = [];
+  // The stack depth at which each enclosing lazily-loaded subtree began.
+  // The lazy require that entered the subtree lowers to its target's %init
+  // at that call site, so the subtree initializes after its own requirer's
+  // top level, not eagerly: the walk visits it here only to give its
+  // modules a place in the emission order.
+  const lazyBases: number[] = [];
   const visit = (sf: ts.SourceFile): void => {
     state.set(sf, "visiting");
     stack.push(sf.fileName);
@@ -6695,6 +9279,16 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
           inlineRequireCycleCalls.add(e.call);
           continue;
         }
+        // A back edge into a module that was already evaluating when the
+        // enclosing lazily-loaded subtree began is a Node cache hit at run
+        // time: the subtree runs its init at the lazy require's call site,
+        // after that module's requirer's top level completed. The walk's
+        // eager visit of the subtree is only about emission order, so the
+        // edge needs no admission analysis — the same trust the walk gives
+        // a lazy edge whose target is still evaluating (skipped below) and
+        // an inline require() call that closes a cycle.
+        const lazyBase = lazyBases[lazyBases.length - 1];
+        if (lazyBase !== undefined && stack.indexOf(e.dep.fileName) < lazyBase) continue;
         // A back-edge: Node answers it from the cache (the module is
         // already evaluating) — admitted by the cheap per-edge rule, the
         // declaration-only init window rule, or the exact initialization
@@ -6721,7 +9315,11 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
     // Lazy inline requires run after this module's top level: their
     // modules join the order afterwards (cache hits when already loaded).
     for (const e of edges.get(sf) ?? []) {
-      if (e.lazy === true && state.get(e.dep) === undefined) visit(e.dep);
+      if (e.lazy === true && state.get(e.dep) === undefined) {
+        lazyBases.push(stack.length);
+        visit(e.dep);
+        lazyBases.pop();
+      }
     }
   };
   visit(entry);
@@ -6774,7 +9372,7 @@ function preflightStructure7(load: LoadResult): PreflightStructure {
     reach(entry, startup);
     const covered = new Set<ts.SourceFile>();
     for (const sf of userFiles) {
-      if (!sf.text.includes("import")) continue;
+      if (!ts.sourceTextIncludes(sf, "import")) continue;
       for (const call of moduleSourceCandidates(program, sf).calls) {
         const arg = call.arguments.nodes[0];
         if (call.expression.kind !== ts.SyntaxKind.ImportKeyword || arg === undefined) continue;
@@ -6871,19 +9469,99 @@ function preflightDiagnostics7(
     startupCrash = null;
     for (const d of structure.fallbacks) diags.push(d);
   }
+  // Node validates import attributes while the graph loads, before it
+  // instantiates any module, so a missing or unsupported attribute (or
+  // `type: "json"` on a module that is not JSON) precedes every link error.
+  const attributeCrash =
+    startupCrash !== null || diags.length > 0 ? null : jsonAttributeCrash7(program, entry);
   const linkCrash =
     startupCrash !== null
       ? null
       : earlierLinkCrash(
           order,
-          cjsNamedImportLinkCheck(program, entry, order, diags),
+          earlierLinkCrash(
+            order,
+            cjsNamedImportLinkCheck(program, entry, order, diags),
+            jsonNamedImportLinkCrash7(program, entry),
+          ),
           esmNamedImportLinkCheck(program, entry, order, diags),
         );
   // ECMAScript early errors the TypeScript checker does not model (plan
   // §7.7 D-4): a JavaScript source the spec makes a SyntaxError fails here,
   // before any lowering, exactly where a tsc parse error fails.
   diags.push(...earlyErrorDiagnostics7(order, (sf) => isNodeEsmFile7(sf, program)));
-  return { diags, startupCrash: startupCrash ?? linkCrash };
+  // A void-typed call's result read as a value: Node answers the callee's
+  // value where the call carries none (the denylist-predicate class).
+  diags.push(...voidCallResultReadDiags7(program, order));
+  return { diags, startupCrash: startupCrash ?? attributeCrash ?? linkCrash };
+}
+
+/** The block-comment spans of one source file, in order. Every block comment
+ * is the leading trivia of the first token after it: the token's full start
+ * (which includes the trivia) precedes its start, so the comment opener lies
+ * in `[node.pos, tokenStart)`. Walking the arms rather than the raw text keeps
+ * a `/*` inside a string or a template off the index. */
+export function blockCommentSpansOf(sf: ts.SourceFile): readonly (readonly [number, number])[] {
+  const text = sf.text;
+  const found: [number, number][] = [];
+  const scanned = new Set<number>();
+  const collect = (from: number, to: number): void => {
+    // Search only the trivia span, not the rest of the text: `indexOf` on
+    // `text` runs to the next opener or the end of the file, and a file with
+    // one admitted setter and a large comment-free body gives every node a
+    // trivia span with no opener in it, so the walk would be quadratic in the
+    // file's length.
+    //
+    // Walk the trivia by comment, not by raw `indexOf("/*")`: an opener
+    // spelled inside a line comment (`// /*`) or a shebang opens nothing,
+    // and treating it as a block comment would let it swallow the code that
+    // follows up to the next `*/`. Line terminators are every ECMAScript
+    // one, including CRLF and the Unicode separators.
+    const lineEnd = (at: number): number => {
+      let i = at;
+      while (i < text.length) {
+        const ch = text.charCodeAt(i);
+        if (ch === 10 || ch === 13 || ch === 0x2028 || ch === 0x2029) return i;
+        i++;
+      }
+      return text.length;
+    };
+    let i = from;
+    if (i === 0 && text.startsWith("#!")) i = lineEnd(2);
+    while (i < to) {
+      if (text[i] === "/" && text[i + 1] === "/") {
+        i = Math.max(lineEnd(i + 2), i + 2);
+        continue;
+      }
+      if (text[i] === "/" && text[i + 1] === "*") {
+        const open = i;
+        const close = text.indexOf("*/", open + 2);
+        const end = close < 0 ? text.length : close + 2;
+        // A block-comment opener in the leading trivia of several nodes (a
+        // statement and its first token share a full start) is one comment.
+        if (!scanned.has(open)) {
+          scanned.add(open);
+          found.push([open, end]);
+        }
+        i = Math.min(end, to);
+        continue;
+      }
+      i++;
+    }
+  };
+  let triviaFrom = -1;
+  let triviaTo = -1;
+  ts.walkPreorder(sf, (node) => {
+    const start = ts.tokenStartOfNode(node);
+    if (node.pos < 0 || node.pos >= start) return;
+    // Nodes that share a first token share a trivia span; scan it once.
+    if (node.pos === triviaFrom && start === triviaTo) return;
+    triviaFrom = node.pos;
+    triviaTo = start;
+    collect(node.pos, start);
+  });
+  found.sort((a, b) => a[0] - b[0]);
+  return found.filter((span, index) => index === 0 || span[0] !== found[index - 1]![0]);
 }
 
 /** The tsc gate, and the JavaScript opinion sites it admits on the way: the
@@ -6956,7 +9634,7 @@ function preflightGate7(load: LoadResult): PreflightGate {
     }
     if (names.size === 0) return false;
     const sf = p.getSourceFile(d.fileName);
-    return sf !== undefined && names.has(sf.text.slice(d.pos, d.end));
+    return sf !== undefined && names.has(ts.sourceTextRange(sf, d.pos, d.end));
   };
 
   const npmStaticFileSuppressed = (d: ts.Diagnostic): boolean =>
@@ -6973,7 +9651,16 @@ function preflightGate7(load: LoadResult): PreflightGate {
    * typedef half sits inside the comment, and the code half is suppressed
    * exactly when its partner (same file, same name) was comment-side, so
    * a REAL duplicate declaration (both halves in code — Node's own
-   * SyntaxError) keeps tsc's voice. */
+   * SyntaxError) keeps tsc's voice. A generic written without its type
+   * arguments (`{Array}`, `{Set}`) draws 2314 from tsgo, where 5.9.3
+   * instantiates every omitted argument as `any` and reports nothing. The
+   * checker still types the reference with those `any` arguments, so
+   * admitting the diagnostic restores the 5.9.3 verdict without changing
+   * the type the lowering sees. A `@readonly` tag on a getter, setter, or
+   * method is documentation 5.9.3 ignores and tsgo turns into a synthesized
+   * modifier, which it then reports as 1024 for appearing outside a property
+   * declaration. The diagnostic sits inside the comment, so the member keeps
+   * the accessor or method its code declares. */
   const insideBlockComment = (text: string, pos: number): boolean => {
     const open = text.lastIndexOf("/*", pos);
     if (open < 0) return false;
@@ -6986,32 +9673,72 @@ function preflightGate7(load: LoadResult): PreflightGate {
     commentDup: Set<string>,
   ): boolean => {
     if (d.fileName === undefined || !isJsSourceFileName(d.fileName)) return false;
-    if (d.code !== 2304 && d.code !== 2552 && d.code !== 2300 && d.code !== 1003) return false;
+    if (
+      d.code !== 2304 &&
+      d.code !== 2552 &&
+      d.code !== 2300 &&
+      d.code !== 1003 &&
+      d.code !== 2314 &&
+      d.code !== 1024
+    )
+      return false;
     if (d.pos === undefined) return false;
     const sf = p.getSourceFile(d.fileName);
     if (!sf) return false;
     if (insideBlockComment(sf.text, d.pos)) return true;
-    return d.code === 2300 && commentDup.has(`${d.fileName}:${sf.text.slice(d.pos, d.end)}`);
+    return (
+      d.code === 2300 && commentDup.has(`${d.fileName}:${ts.sourceTextRange(sf, d.pos, d.end)}`)
+    );
   };
 
-  /* `typeof window` / `typeof self` in a JavaScript file: the operand of
-   * typeof may name a global nothing declares (Node answers "undefined"
-   * and never throws), the feature-detection idiom every isomorphic
-   * package uses, and the guarded uses of that name (`typeof window < "u"
-   * ? window : …`) are code Node never runs. A name the file feature-tests
-   * this way is therefore not a type error in JavaScript; a reached use
-   * still meets the lowering's located refusal. TypeScript files keep the
-   * error and its hint. */
-  const typeofTestedNameSuppressed = (p: ts.Program, d: ts.Diagnostic): boolean => {
-    if (d.code !== 2304 && d.code !== 2552 && d.code !== 2584) return false;
-    if (d.fileName === undefined || !isJsSourceFileName(d.fileName)) return false;
+  /* TS1051 on a setter parameter whose `?` exists only in JSDoc
+   * (`/** @param {string | null} [next] *\/`): tsc synthesizes the optional
+   * token inside the comment, while Node parses the executable parameter,
+   * where it is mandatory. A real `?`, a default, a rest parameter, or a
+   * second parameter keeps its diagnostic, because its span is the
+   * executable token and never lies inside a comment. The comment spans are
+   * collected once per SourceFile and found by binary search: a dependency
+   * can document many setters, and scanning the file's text for every
+   * diagnostic would be quadratic. The memo is keyed by SourceFile
+   * identity, not file name, because the JSX snapshot and the lowered
+   * program carry one file name with different offsets; it lives only for
+   * this gate's diagnostics, so a plain Map is enough. */
+  const commentSpans = new Map<ts.SourceFile, readonly (readonly [number, number])[]>();
+  const commentSpansOf = (sf: ts.SourceFile): readonly (readonly [number, number])[] => {
+    let spans = commentSpans.get(sf);
+    if (spans !== undefined) return spans;
+    spans = blockCommentSpansOf(sf);
+    commentSpans.set(sf, spans);
+    return spans;
+  };
+  const jsdocOptionalSetterParameterSuppressed = (p: ts.Program, d: ts.Diagnostic): boolean => {
+    if (d.code !== 1051 || d.fileName === undefined || !isJsSourceFileName(d.fileName))
+      return false;
     if (d.pos === undefined || d.end === undefined) return false;
     const sf = p.getSourceFile(d.fileName);
-    if (!sf) return false;
-    const name = sf.text.slice(d.pos, d.end);
-    if (!/^[A-Za-z_$][\w$]*$/.test(name)) return false;
-    return new RegExp(`\\btypeof\\s*\\(?\\s*${name.replace(/\$/g, "\\$")}(?![\\w$])`).test(sf.text);
+    if (sf === undefined) return false;
+    const spans = commentSpansOf(sf);
+    let low = 0;
+    let high = spans.length - 1;
+    while (low <= high) {
+      const middle = (low + high) >> 1;
+      const [start, end] = spans[middle]!;
+      if (d.end <= start) high = middle - 1;
+      else if (d.pos >= end) low = middle + 1;
+      else return true;
+    }
+    return false;
   };
+
+  /* TS1052 on a JavaScript setter parameter with a default
+   * (`set x(v = 1) {}`): the grammar rule belongs to TypeScript. The
+   * initializer is legal JavaScript and Node applies the default when the
+   * assigned value is undefined, which the lowering's omittable parameter
+   * prologue already does (call-signatures.ts's paramShape takes the
+   * initializer as an omittable dynamic parameter). A checked JavaScript
+   * file keeps no other opinion about it. */
+  const jsSetterParameterInitializerSuppressed = (d: ts.Diagnostic): boolean =>
+    d.code === 1052 && d.fileName !== undefined && isJsSourceFileName(d.fileName);
 
   // A `return` at the top level of a CommonJS module (TS1108): Node runs
   // the module as a function body, so the return ends the module's
@@ -7023,16 +9750,22 @@ function preflightGate7(load: LoadResult): PreflightGate {
     return sf !== undefined && isCjsJsFile7(sf, p);
   };
 
-  const workspaceImplicitAnySuppressed = (p: ts.Program, d: ts.Diagnostic): boolean => {
+  // A resolved JavaScript module without declarations (7016) says nothing
+  // about the program when scriptc does not compile the module from that
+  // import: a workspace package (a deployment tree ships runtime files
+  // only), and a subpath of a package that runs in a Node island, whose
+  // modules reach the program as handles whether or not a declaration
+  // covers them. The binding types as `any` and its uses take the dynamic
+  // paths. A bare import of a package that ships no declarations keeps the
+  // error: that is the typed import a declaration or a type patch answers.
+  const packageModuleImplicitAnySuppressed = (p: ts.Program, d: ts.Diagnostic): boolean => {
     if (d.code !== 7016 || d.fileName === undefined || d.pos === undefined || d.end === undefined)
       return false;
     const sf = p.getSourceFile(d.fileName);
     if (!sf) return false;
-    const spec = sf.text.slice(d.pos, d.end).replace(/^['"]|['"]$/g, "");
-    const prefix = spec.startsWith("@")
-      ? spec.split("/").slice(0, 2).join("/")
-      : spec.split("/")[0]!;
-    return isWorkspacePackageName(prefix);
+    const spec = ts.sourceTextRange(sf, d.pos, d.end).replace(/^['"]|['"]$/g, "");
+    const pkg = packageNameOfSpecifier(spec);
+    return isWorkspacePackageName(pkg) || (spec !== pkg && isFrontendIsland(pkg));
   };
   // A JavaScript file that TypeScript checks keeps the type errors that
   // protect its JSDoc types: a value of another type reaching a typed slot,
@@ -7065,6 +9798,72 @@ function preflightGate7(load: LoadResult): PreflightGate {
       pos: lowered.rewrittenPosition(site.pos, false),
       end: lowered.rewrittenPosition(site.end, true),
     };
+  };
+  // A name the project's libraries declare and scriptc's do not (`lib`
+  // names the DOM, say): the project's own tsc resolves it, and Node
+  // resolves it at run time, where nothing defines it. In a TypeScript
+  // source its "cannot find name" error is therefore the opinion the
+  // JavaScript rows for the same codes hold (tsc-codes.ts): as a type the
+  // name is the checker's error type, which the lowering stores as a
+  // checked-dynamic value, and as a value a read throws Node's
+  // ReferenceError and `typeof` answers "undefined" (view `throw`). The
+  // same name read off the global object (`globalThis.document`, TS7017
+  // under `noImplicitAny`) is a property the global object does not have:
+  // the ordinary lowering answers undefined (view `checker`). And a
+  // callback parameter that such a name would have typed
+  // (`document.addEventListener("click", (event) => …)`) is implicitly
+  // `any` here and typed in the project: `any` is a truthful bound, so the
+  // ordinary lowering applies (view `checker`). The library world answers
+  // per file which of these errors remain with the project's libraries
+  // loaded; it is built only when such an error exists.
+  const libraryRemaining = new Map<string, ReadonlySet<string>>();
+  const remainingWithProjectLibraries = (fileName: string): ReadonlySet<string> | null => {
+    let remaining = libraryRemaining.get(fileName);
+    if (remaining === undefined) {
+      const world = load.libraryWorld?.();
+      const sf = world?.getSourceFile(fileName);
+      if (world === undefined || sf === undefined) return null;
+      const found = new Set<string>();
+      for (const d of world.getSemanticDiagnostics(sf)) {
+        const family = libraryErrorFamily(d.code);
+        if (family === null || d.pos === undefined || d.end === undefined) continue;
+        found.add(`${family}:${ts.sourceTextRange(sf, d.pos, d.end)}`);
+      }
+      remaining = found;
+      libraryRemaining.set(fileName, remaining);
+    }
+    return remaining;
+  };
+  const projectLibraryName = (p: ts.Program, d: ts.Diagnostic): OpinionView | null => {
+    if (load.libraryWorld === undefined) return null;
+    const family = libraryErrorFamily(d.code);
+    if (family === null) return null;
+    if (d.fileName === undefined || d.pos === undefined || d.end === undefined) return null;
+    if (isJsSourceFileName(d.fileName)) return null;
+    const sf = p.getSourceFile(d.fileName);
+    if (sf === undefined) return null;
+    const name = ts.sourceTextRange(sf, d.pos, d.end);
+    if (family !== "implicit") {
+      const node = diagnosticNode7(sf, d.pos, d.end);
+      if (family === "member") {
+        const access = node.parent;
+        if (
+          access === undefined ||
+          !ts.isPropertyAccessExpression(access) ||
+          access.name !== node ||
+          !ts.isIdentifier(access.expression) ||
+          access.expression.text !== "globalThis"
+        )
+          return null;
+      }
+      // A global Node defines is never absent at run time. As a value such
+      // a name keeps its error (scriptc's declarations do not declare it);
+      // as a type it names no value.
+      if (NODE_GLOBAL_NAMES.has(name) && (family === "member" || !namesType(node))) return null;
+    }
+    const remaining = remainingWithProjectLibraries(d.fileName);
+    if (remaining === null || remaining.has(`${family}:${name}`)) return null;
+    return family === "name" ? "throw" : "checker";
   };
   // keptErrors drops every diagnostic of these files: the gate does not ask
   // the checker for them.
@@ -7113,15 +9912,47 @@ function preflightGate7(load: LoadResult): PreflightGate {
       !nodeModulesJsSuppressed(d) &&
       (d.fileName === undefined || !isPackageShimFile(d.fileName)) &&
       !namespaceCalleeSuppressed(p, d) &&
-      !workspaceImplicitAnySuppressed(p, d) &&
-      !typeofTestedNameSuppressed(p, d) &&
+      !packageModuleImplicitAnySuppressed(p, d) &&
       !cjsTopLevelReturnSuppressed(p, d) &&
-      !jsdocTypeSuppressed(p, d, commentDup);
+      !jsdocTypeSuppressed(p, d, commentDup) &&
+      !jsdocOptionalSetterParameterSuppressed(p, d) &&
+      !jsSetterParameterInitializerSuppressed(d) &&
+      !parameterPropertyOrderSuppressed(p, d, load.parameterPropertiesFirst);
     // Every filter except the opinion admission, in its historical order.
     const keptApartFromOpinion = (d: ts.Diagnostic): boolean =>
       keptApartFromOpinionTextually(d) &&
       !inferredJsDiagnosticSuppressed(p, d) &&
       !isNpmStaticSubclassArgument(p, d);
+    // A dependency's JavaScript: a JS file outside the project's own sources
+    // — a vendored package, or a module reached only through an import — that
+    // the project's tsconfig does not check (dependencyJsPredicate above;
+    // the lowering reads the same predicate, so both stances agree). TypeScript never reports a
+    // dependency's checker opinions: a JavaScript file it does not name is
+    // either an external library it does not typecheck, or (outside
+    // node_modules) plain JavaScript, where only grammar and early errors
+    // are reported. scriptc still compiles that JavaScript, as
+    // checked-dynamic code whose values are checked at every typed boundary,
+    // so the checker's type opinions about it are not build errors. The codes
+    // that stay are the ones scriptc itself adjudicates: a triage row (a
+    // grammar or early error Node rejects too, or a construct the lowering
+    // cannot build, where the refusal stands until a lowering proof lands),
+    // an admitted opinion above, and the file's own parse errors — no
+    // lowering can compile what the parser could not read. A JSDoc error sits
+    // in a comment and tsc reports it only for a file it checks, so it goes.
+    const dependencyJsFile = load.dependencyJs ?? (() => false);
+    const dependencyJsCheckDiagnostic = (d: ts.Diagnostic): boolean => {
+      if (d.fileName === undefined || !isJsSourceFileName(d.fileName)) return false;
+      const sf = p.getSourceFile(d.fileName);
+      // A dependency's shipped JavaScript is external to the project in the
+      // `maxNodeModuleJsDepth` sense: the project's `checkJs` asks tsc to
+      // check the project's JavaScript, not a package's. `// @ts-check` is
+      // the module author's own request to be checked, and stays.
+      if (sf === undefined || isCheckedJsSourceFile(sf, false)) return false;
+      if (!dependencyJsFile(sf.fileName)) return false;
+      if (d.pos !== undefined && insideBlockComment(sf.text, d.pos)) return true;
+      if (jsTscCodeTriage(d.code) !== null) return false;
+      return !syntacticOf(sf).some((s) => s.code === d.code && s.pos === d.pos && s.end === d.end);
+    };
     const admitted: { d: ts.Diagnostic; opinion: Opinion }[] = [];
     const kept = all.filter((d) => {
       if (d.category !== ts.DiagnosticCategory.Error) return false;
@@ -7135,12 +9966,25 @@ function preflightGate7(load: LoadResult): PreflightGate {
         d.code <= 8999
       )
         return false;
+      const libraryView = projectLibraryName(p, d);
+      if (libraryView !== null) {
+        recordAdmittedOpinion(
+          admittedSite(p, {
+            file: d.fileName!,
+            pos: d.pos!,
+            end: d.end!,
+            code: d.code,
+            view: libraryView,
+          }),
+        );
+        return false;
+      }
       const opinion = jsOpinionOf7(p, d, projectCheckJs, syntacticOf);
       if (opinion !== null) {
         admitted.push({ d, opinion });
         return false;
       }
-      return keptApartFromOpinion(d);
+      return keptApartFromOpinion(d) && !dependencyJsCheckDiagnostic(d);
     });
     for (const { d, opinion } of admitted) {
       // No span, no site: nothing a view's lowering could be gated on.
@@ -7177,14 +10021,30 @@ function preflightGate7(load: LoadResult): PreflightGate {
   // to (a factory whose signature does not accept them).
   const tscWorld = load.tscWorld;
   const tscErrors =
-    tscWorld === undefined ? errorsOf(program) : keptErrors(tscWorld.program, tscWorld.diagnostics);
+    tscWorld === undefined
+      ? errorsOf(program)
+      : keptErrors(tscWorld.program, tscWorld.diagnostics());
   if (tscErrors.length > 0) {
+    // A JSX file was checked in a world that hides an opted-in package's
+    // declarations: its JSX types (`JSX.IntrinsicElements` from
+    // @types/react) exist only there, so the second chance is the authored
+    // world, which types owned files against the published declarations.
     const world =
       tscWorld === undefined || tscWorld.declWorldFallback === true
         ? load.projectWorld()
-        : (tscWorld.projectWorld ?? tscWorld.program);
+        : load.jsxGateWorld !== undefined
+          ? load.jsxGateWorld()
+          : (tscWorld.projectWorld ?? tscWorld.program);
+    // The errors a tsconfig setting scriptc does not follow produces, one
+    // by one: a single SC0016 names the setting instead.
+    const projectModule = load.typeWorld?.projectModule ?? null;
+    const moduleFormat: ScrDiagnostic[] = [];
     for (const d of errorsOf(world)) {
       const diag = toPassthrough(d);
+      if (projectModule !== null && (d.code === 1202 || d.code === 1203)) {
+        moduleFormat.push(diag);
+        continue;
+      }
       const lowered = tscWorld === undefined ? undefined : load.jsxSources?.get(diag.loc.file);
       if (lowered !== undefined) {
         diag.loc = {
@@ -7194,6 +10054,17 @@ function preflightGate7(load: LoadResult): PreflightGate {
         };
       }
       diags.push(diag);
+    }
+    if (moduleFormat.length > 0) {
+      diags.push(
+        unfollowedSettingDiag(
+          `"module": "${projectModule}"`,
+          "TypeScript files are compiled as ES modules, the format Node gives them, where 'import x = require(…)' and 'export =' do not exist",
+          moduleFormat[0]!.loc,
+          moduleFormat.length,
+          `write 'import x from "m"' or 'import * as x from "m"', and 'export default'`,
+        ),
+      );
     }
   } else if (load.jsxSources !== undefined) {
     for (const file of load.jsxSources.keys()) {
@@ -7267,6 +10138,246 @@ export function cjsReexportedModules(program: ts.Program, dep: ts.SourceFile): t
 export function cjsNamespaceExportNames(program: ts.Program, dep: ts.SourceFile): Set<string> {
   const names = cjsVisibleNames(dep, lexWithAccessorNames, cjsReexportDep7(program), new Map());
   return new Set([...names, "default", "module.exports"]);
+}
+
+/** Whether the checker can read `name` as a property of a CommonJS module's
+ * `export =` value, the surface a named re-export of the module binds. */
+function cjsWholeExportHasProperty(
+  checker: ts.TypeChecker,
+  wholeExport: ts.Symbol,
+  at: ts.Node,
+  name: string,
+): boolean {
+  const value =
+    (wholeExport.flags & ts.SymbolFlags.Alias) !== 0
+      ? checker.getAliasedSymbol(wholeExport)
+      : wholeExport;
+  const type = checker.getTypeOfSymbolAtLocation(value, at);
+  return (
+    checker.getPropertyOfType(type, name) !== undefined ||
+    checker.getPropertyOfType(type, ts.escapedSymbolName(name) as unknown as string) !== undefined
+  );
+}
+
+/** The binding names a declaration name introduces (`a`, `{ b, c: d }`,
+ * `[e, ...f]`). */
+function declaredBindingNames(name: ts.BindingName, out: Set<string>): void {
+  if (ts.isIdentifier(name)) {
+    out.add(name.text);
+    return;
+  }
+  for (const element of name.elements.nodes) {
+    if (ts.isOmittedExpression(element) || element.name === undefined) continue;
+    declaredBindingNames(element.name, out);
+  }
+}
+
+/** The names a module exports itself, from its syntax: `export`-modified
+ * declarations, export lists naming local bindings, named re-exports, and
+ * export assignments. `default` is included; a star export is not, and
+ * neither is a type-only declaration (it has no runtime export to shadow a
+ * star with). */
+function ownExportNamesOf(sf: ts.SourceFile): Set<string> {
+  const names = new Set<string>();
+  for (const stmt of sf.statements.nodes) {
+    if (ts.isExportDeclaration(stmt)) {
+      const clause = stmt.exportClause;
+      if (stmt.isTypeOnly || clause === undefined) continue;
+      if (ts.isNamedExports(clause)) {
+        for (const element of clause.elements.nodes)
+          if (!element.isTypeOnly) names.add(element.name.text);
+      } else {
+        names.add(clause.name.text);
+      }
+      continue;
+    }
+    if (ts.isExportAssignment(stmt)) {
+      names.add("default");
+      continue;
+    }
+    if (ts.isInterfaceDeclaration(stmt) || ts.isTypeAliasDeclaration(stmt)) continue;
+    const modifiers = ts.getModifiers(stmt as unknown as ts.Declaration);
+    if (modifiers === undefined) continue;
+    if (!modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword)) continue;
+    if (modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword)) continue;
+    if (modifiers.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword)) {
+      names.add("default");
+      continue;
+    }
+    if (ts.isVariableStatement(stmt)) {
+      for (const declaration of stmt.declarationList.declarations.nodes)
+        if (declaration.name !== undefined) declaredBindingNames(declaration.name, names);
+      continue;
+    }
+    const name = (stmt as { name?: ts.Node }).name;
+    if (name !== undefined && ts.isIdentifier(name)) names.add(name.text);
+  }
+  return names;
+}
+
+/* ── `export *` over a CommonJS module ───────────────────────────────────
+ * Node serves a CommonJS module to the ES module graph through the facade
+ * its lexer describes, so `export * from "./x.cjs"` forwards every name of
+ * that facade except `default` — `module.exports` included, the module's
+ * whole export value. TypeScript does not model that facade as a star
+ * source. When the module's shape is an `export =` it refuses the form
+ * outright (TS2498, "uses 'export =' and cannot be used with 'export *'")
+ * and binds none of the names; when its `exports.name` writes type as named
+ * exports it binds those but has no `module.exports` to forward, and the
+ * lowering's link check does not follow the star. Either way the checker,
+ * every importer of the re-export, and the lowering miss exports Node
+ * serves.
+ *
+ * The rewrite below gives the checker the facade Node builds. Each star
+ * statement becomes a side-effect import where it stood — Node initializes a
+ * module's dependencies in source order, so the CommonJS module keeps its
+ * place among them — and the names arrive as explicit re-exports appended
+ * after the last statement, where nothing that already exists moves:
+ *
+ *   export * from "./x.cjs";
+ * becomes (in place)   import "./x.cjs";
+ * and (appended)       export { "a", "b" } from "./x.cjs";
+ *                        import __scriptcCjsStar0 from "./x.cjs";
+ *                        export { __scriptcCjsStar0 as "module.exports" };
+ *
+ * Node's precedence rules decide the names: a name the file exports itself
+ * wins over the star, and a name two DIFFERENT re-exported modules provide
+ * is ambiguous and excluded (probed). A name TypeScript cannot type on the
+ * CommonJS module — a lexer-detected name its JavaScript inference has no
+ * declaration for — is left out as well: the program could not refer to it,
+ * though Node's namespace would still show it. */
+export function cjsStarReexportSources(program: ts.Program): Map<string, string> {
+  const out = new Map<string, string>();
+  const checker = program.getTypeChecker();
+  for (const sf of program.getImplementationSourceFiles()) {
+    if (sf.isDeclarationFile || isCjsJsFile7(sf, program)) continue;
+    // Every `export *` of the file takes part in Node's shadowing and
+    // ambiguity rules, so each one's names are collected; only the CommonJS
+    // targets are rewritten.
+    const reexports: {
+      stmt: ts.ExportDeclaration;
+      spec: string;
+      specNode: ts.StringLiteral;
+      target: ts.SourceFile;
+      /** The names the target's namespace contributes to the star, without
+       * `default`: Node's lexer facade names for a CommonJS module, the
+       * resolved export names for an ES module. */
+      names: Set<string>;
+      /** The CommonJS names the checker can type, the ones re-exported. */
+      typed: string[];
+      commonjs: boolean;
+    }[] = [];
+    for (const stmt of sf.statements.nodes) {
+      if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly || stmt.exportClause !== undefined)
+        continue;
+      const specNode = stmt.moduleSpecifier;
+      if (specNode === undefined || !ts.isStringLiteral(specNode)) continue;
+      const spec = specNode.text;
+      const target = resolveImport7(program, sf, spec) ?? npmStaticDepSf7(program, sf, spec);
+      if (target === null || target.isDeclarationFile || target.fileName.endsWith(".json"))
+        continue;
+      reexports.push({
+        stmt,
+        spec,
+        specNode,
+        target,
+        names: new Set(),
+        typed: [],
+        commonjs: isCjsJsFile7(target, program),
+      });
+    }
+    if (!reexports.some((entry) => entry.commonjs)) continue;
+    // A file without a CommonJS star never pays for the name census below.
+    for (const entry of reexports) {
+      const moduleSymbol = checker.getSymbolAtLocation(entry.specNode);
+      if (entry.commonjs) {
+        const wholeExport = moduleSymbol?.getExports().get("export=" as ts.__String);
+        // A name the checker gives the CommonJS module binds: a property of
+        // its `export =` value, or an export of a JavaScript module whose
+        // `exports.name` writes it types as one.
+        let plainNames: Set<string> | null = null;
+        const binds = (name: string): boolean => {
+          if (wholeExport !== undefined)
+            return cjsWholeExportHasProperty(checker, wholeExport, entry.target, name);
+          if (moduleSymbol === undefined) return false;
+          plainNames ??= new Set(
+            checker.getExportsOfModule(moduleSymbol).map((symbol) => ts.symbolName(symbol)),
+          );
+          return plainNames.has(name);
+        };
+        for (const name of cjsNamespaceExportNames(program, entry.target)) {
+          if (name === "default") continue;
+          entry.names.add(name);
+          if (name !== "module.exports" && binds(name)) entry.typed.push(name);
+        }
+      } else if (moduleSymbol !== undefined) {
+        for (const symbol of checker.getExportsOfModule(moduleSymbol)) {
+          const name = ts.symbolName(symbol);
+          if (name !== "default") entry.names.add(name);
+        }
+      }
+    }
+    const stars = reexports.filter((entry) => entry.commonjs);
+    if (stars.length === 0) continue;
+    // Node's precedence: a name the module exports itself wins over every
+    // star, and a name two DIFFERENT re-exported modules provide is
+    // ambiguous and absent (twice from the SAME module is one binding).
+    const providers = new Map<string, Set<ts.SourceFile>>();
+    for (const entry of reexports) {
+      for (const name of entry.names) {
+        let seen = providers.get(name);
+        if (seen === undefined) providers.set(name, (seen = new Set()));
+        seen.add(entry.target);
+      }
+    }
+    const own = ownExportNamesOf(sf);
+    const kept = (name: string): boolean => !own.has(name) && providers.get(name)?.size === 1;
+    const edits = stars
+      .map((star) => ({
+        start: ts.tokenStartOfNode(star.stmt),
+        end: star.stmt.end,
+        text: `import ${JSON.stringify(star.spec)};`,
+      }))
+      .sort((a, b) => a.start - b.start);
+    const emitted = new Set<ts.SourceFile>();
+    const appended = stars.flatMap((star) => {
+      // Two star statements naming the same module forward one set of names.
+      if (emitted.has(star.target)) return [];
+      emitted.add(star.target);
+      const names = star.typed.filter(kept);
+      return names.length === 0
+        ? []
+        : [
+            `export { ${names.map((name) => JSON.stringify(name)).join(", ")} } from ${JSON.stringify(star.spec)};`,
+          ];
+    });
+    // `module.exports` forwards the module's whole export value, which is
+    // its default import; two different modules providing it are ambiguous.
+    const wholeProviders = providers.get("module.exports");
+    const whole =
+      wholeProviders !== undefined && wholeProviders.size === 1 && kept("module.exports")
+        ? stars.find((star) => wholeProviders.has(star.target))!.spec
+        : null;
+    if (whole !== null) {
+      let binding = "__scriptcCjsStar";
+      for (let n = 0; sf.text.includes(binding); n++) binding = `__scriptcCjsStar${n}`;
+      appended.push(
+        `import ${binding} from ${JSON.stringify(whole)};`,
+        `export { ${binding} as "module.exports" };`,
+      );
+    }
+    let text = "";
+    let at = 0;
+    for (const edit of edits) {
+      text +=
+        sf.text.slice(at, edit.start) + padded(sf.text.slice(edit.start, edit.end), edit.text);
+      at = edit.end;
+    }
+    text += sf.text.slice(at);
+    if (appended.length > 0) text += `\n${appended.join("\n")}\n`;
+    out.set(sf.fileName, text);
+  }
+  return out;
 }
 
 /** The export names a CommonJS module assigns inside functions
@@ -7547,6 +10658,12 @@ interface BadEsmImport {
   spec: string;
   nameNode: ts.Node;
   sf: ts.SourceFile;
+  /** The module the request names: a source file, or a builtin module by
+   * its name. */
+  dep: ts.SourceFile | string;
+  /** Node's star-conflict failure ("contains conflicting star exports for
+   * name 'x'") rather than the generic missing-export one. */
+  conflict?: boolean;
 }
 
 interface EsmNamedImportLinkAnalysis {
@@ -7578,11 +10695,14 @@ function analyzeEsmNamedImportLinks(
     return npmStaticDepSf7(program, from, spec);
   };
 
+  /** One identity per CommonJS module a star re-export spreads, so a name
+   * the same module contributes through two paths stays unambiguous. */
+  const cjsStarExports = new Map<ts.SourceFile, object>();
   const runtimeExport = (
     dep: ts.SourceFile,
     name: string,
     seenModules: ReadonlySet<ts.SourceFile> = new Set(),
-  ): ts.Symbol | undefined => {
+  ): unknown => {
     if (seenModules.has(dep)) return undefined;
     const nextSeen = new Set(seenModules);
     nextSeen.add(dep);
@@ -7625,14 +10745,56 @@ function analyzeEsmNamedImportLinks(
     // resolved symbol may arrive through multiple stars, while distinct
     // symbols make the name unavailable. `default` never star-reexports.
     if (name === "default") return undefined;
-    let starExport: ts.Symbol | undefined;
+    let starExport: unknown;
     for (const stmt of dep.statements.nodes) {
       if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly || stmt.exportClause !== undefined)
         continue;
       if (stmt.moduleSpecifier === undefined || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
       const target = resolveEdge(dep, stmt.moduleSpecifier.text);
-      if (target === null || target.fileName.endsWith(".json") || !isNodeEsmFile7(target, program))
+      if (target === null || target.fileName.endsWith(".json")) continue;
+      if (!isNodeEsmFile7(target, program)) {
+        // `export *` over a CommonJS module: Node re-exports the names its
+        // lexer detects through the module's ESM facade (a member a branch
+        // attaches counts — the lexer reads bytes, not control flow), its
+        // CommonJS re-exports included, and never `default`. Each CommonJS
+        // module contributes bindings of its own, so one name arriving from
+        // two of them is ambiguous exactly as two ES modules' would be.
+        if (!isCjsJsFile7(target, program)) continue;
+        if (!cjsNamespaceExportNames(program, target).has(name)) continue;
+        // The member's own symbol when the checker declares it: a named
+        // re-export of the same member (`export { name } from './x.cjs'`,
+        // reached directly or through another star) resolves to that symbol,
+        // so both paths agree and the name is not called ambiguous. Node
+        // spreads bindings, not paths.
+        const member = checker
+          .getSymbolAtLocation(target)
+          ?.getExports()
+          .get(ts.escapedSymbolName(name));
+        if (member !== undefined) {
+          let resolved = member;
+          const seenSymbols = new Set<ts.Symbol>();
+          while ((resolved.flags & ts.SymbolFlags.Alias) !== 0 && !seenSymbols.has(resolved)) {
+            seenSymbols.add(resolved);
+            resolved = checker.getAliasedSymbol(resolved);
+          }
+          if (resolved.flags & ts.SymbolFlags.Value) {
+            if (starExport !== undefined && starExport !== resolved) return undefined;
+            starExport = resolved;
+            continue;
+          }
+        }
+        // A name only the lexer detects (the checker declares no member):
+        // one identity per contributing module, so the same module reached
+        // through two stars stays unambiguous.
+        let sentinel = cjsStarExports.get(target);
+        if (sentinel === undefined) {
+          sentinel = { commonJsStar: target.fileName };
+          cjsStarExports.set(target, sentinel);
+        }
+        if (starExport !== undefined && starExport !== sentinel) return undefined;
+        starExport = sentinel;
         continue;
+      }
       const candidate = runtimeExport(target, name, nextSeen);
       if (candidate === undefined) continue;
       if (starExport !== undefined && starExport !== candidate) return undefined;
@@ -7641,19 +10803,72 @@ function analyzeEsmNamedImportLinks(
     return starExport;
   };
 
+  /** Whether the module provides `name` at RUNTIME. A project JavaScript
+   * module beside a declaration is one module to the checker, whose export
+   * table is the declaration's: a value the declaration re-exports from a
+   * package must not stand in for a binding the JavaScript Node loads does
+   * not export. Node's linker reads the JavaScript's own export syntax;
+   * two star paths that disagree are its separate "conflicting star
+   * exports" failure, which names this module. */
+  const runtimeExportStatus = (
+    dep: ts.SourceFile,
+    name: string,
+  ): "present" | "missing" | "conflict" => {
+    if (
+      !dep.isDeclarationFile &&
+      !isCjsJsFile7(dep, program) &&
+      projectDeclarationSiblingOf(tsgoPath(dep.fileName)) !== null
+    ) {
+      const runtime = jsRuntimeExportOf(
+        {
+          checker,
+          resolveImport: (from, specifier) => resolveEdge(from, specifier),
+          isCjsModule: (source) => isCjsJsFile7(source, program),
+        },
+        dep,
+        name,
+      );
+      if (runtime === null) return "missing";
+      return runtime.conflict === true ? "conflict" : "present";
+    }
+    return runtimeExport(dep, name) !== undefined ? "present" : "missing";
+  };
+
   const firstMissingOf = (sf: ts.SourceFile): BadEsmImport | null => {
+    // A request's target: a program ES module, or a builtin module by its
+    // canonical name. Node links a builtin's named imports against the
+    // enumerable own keys of its exports object (and `default`), the names
+    // the member census records: a name the exports object owns without
+    // enumerating it (`Z_NO_FLUSH` of node:zlib) is not an export.
     const imports: {
       local: string;
       exportName: string;
       spec: string;
       nameNode: ts.Node;
-      dep: ts.SourceFile;
+      dep: ts.SourceFile | string;
     }[] = [];
     for (const stmt of sf.statements.nodes) {
       if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
       const clause = stmt.importClause;
       if (clause === undefined || clause.phaseModifier === ts.SyntaxKind.TypeKeyword) continue;
       const spec = stmt.moduleSpecifier.text;
+      const builtin = npmBuiltinAliasOf(spec) === null ? canonicalBuiltinModule(spec) : null;
+      if (builtin !== null) {
+        if (clause.namedBindings === undefined || !ts.isNamedImports(clause.namedBindings))
+          continue;
+        for (const element of clause.namedBindings.elements.nodes) {
+          if (element.isTypeOnly) continue;
+          const nameNode = element.propertyName ?? element.name;
+          imports.push({
+            local: element.name.text,
+            exportName: nameNode.text,
+            spec,
+            nameNode,
+            dep: builtin,
+          });
+        }
+        continue;
+      }
       const dep = resolveEdge(sf, spec);
       if (dep === null || dep.fileName.endsWith(".json") || !isNodeEsmFile7(dep, program)) continue;
       if (clause.name !== undefined) {
@@ -7683,12 +10898,23 @@ function analyzeEsmNamedImportLinks(
     // more than one erased TypeScript export.
     imports.sort((a, b) => (a.local < b.local ? -1 : a.local > b.local ? 1 : 0));
     for (const request of imports) {
-      if (runtimeExport(request.dep, request.exportName) === undefined) {
+      // A builtin the member census does not enumerate answers null: Node's
+      // linker still decides, so only a known absent member is a missing
+      // export here.
+      const status =
+        typeof request.dep === "string"
+          ? builtinModuleHasMember(request.dep, "esm", request.exportName) === false
+            ? ("missing" as const)
+            : ("present" as const)
+          : runtimeExportStatus(request.dep, request.exportName);
+      if (status !== "present") {
         return {
           exportName: request.exportName,
           spec: request.spec,
           nameNode: request.nameNode,
           sf,
+          dep: request.dep,
+          conflict: status === "conflict",
         };
       }
     }
@@ -7705,8 +10931,16 @@ function analyzeEsmNamedImportLinks(
       for (const element of exportClause.elements.nodes) {
         if (element.isTypeOnly) continue;
         const nameNode = element.propertyName ?? element.name;
-        if (runtimeExport(dep, nameNode.text) === undefined) {
-          return { exportName: nameNode.text, spec, nameNode, sf };
+        const status = runtimeExportStatus(dep, nameNode.text);
+        if (status !== "present") {
+          return {
+            exportName: nameNode.text,
+            spec,
+            nameNode,
+            sf,
+            dep,
+            conflict: status === "conflict",
+          };
         }
       }
     }
@@ -7744,11 +10978,41 @@ function analyzeEsmNamedImportLinks(
   // promise rejection rather than a startup crash.
   const bad = isNodeEsmFile7(entry, program) ? dfs(entry) : null;
   if (bad !== null) {
+    // The usual cause: the name is a type, which Node's type stripping
+    // leaves in a plain import. A builtin module has no source file to ask.
+    const dep = bad.dep;
+    const implementationMissing =
+      bad.conflict !== true &&
+      typeof dep !== "string" &&
+      !dep.isDeclarationFile &&
+      !isCjsJsFile7(dep, program) &&
+      projectDeclarationSiblingOf(tsgoPath(dep.fileName)) !== null;
+    const declaresType =
+      bad.conflict !== true &&
+      !implementationMissing &&
+      typeof dep !== "string" &&
+      checker.getSymbolAtLocation(dep)?.getExports().get(ts.escapedSymbolName(bad.exportName)) !==
+        undefined;
     return {
       crash: {
-        message: `The requested module '${bad.spec}' does not provide an export named '${bad.exportName}'`,
+        message:
+          bad.conflict === true
+            ? `The requested module '${bad.spec}' contains conflicting star exports for name '${bad.exportName}'`
+            : `The requested module '${bad.spec}' does not provide an export named '${bad.exportName}'`,
         className: "%SyntaxError",
         loc: locOf7(bad.nameNode),
+        ...(typeof dep === "string"
+          ? {}
+          : { missingExport: { module: dep.fileName, name: bad.exportName } }),
+        ...(implementationMissing
+          ? {
+              hint: `the JavaScript Node loads (${typeof dep === "string" ? bad.spec : dep.fileName}) exports no '${bad.exportName}': the declaration beside it names a binding the implementation does not export. Export the binding from the implementation, or import one it does export`,
+            }
+          : declaresType
+            ? {
+                hint: `'${bad.exportName}' is a type, and Node's type stripping keeps a plain import of it: mark it 'type' (import type { … } or import { type … }). In a project whose tsconfig.json does not set verbatimModuleSyntax, scriptc drops such imports as tsc does`,
+              }
+            : {}),
       },
       visited,
       firstMissingOf,
@@ -7763,6 +11027,261 @@ export function esmNamedImportLinkCrash(
   entry: ts.SourceFile,
 ): StartupCrash | null {
   return analyzeEsmNamedImportLinks(program, entry).crash;
+}
+
+/** A target Node loads through its type-stripping or CommonJS loader, whose
+ * module format ignores import attributes (a `.json` target never is). */
+function isTypeScriptTarget7(fileName: string): boolean {
+  return (
+    fileName.endsWith(".ts") ||
+    fileName.endsWith(".tsx") ||
+    fileName.endsWith(".mts") ||
+    fileName.endsWith(".cts")
+  );
+}
+
+/** One static import/re-export request of a module: the statement, the
+ * specifier text, and the specifier node Node quotes in its message. */
+interface StaticRequest7 {
+  stmt: ts.ImportDeclaration | ts.ExportDeclaration;
+  spec: string;
+}
+
+/** The module's static requests that carry a runtime edge. A TypeScript
+ * import with only type bindings is erased before Node sees the file, so it
+ * asks the loader nothing (and its attributes are never validated). */
+function staticRequests7(sf: ts.SourceFile): StaticRequest7[] {
+  const out: StaticRequest7[] = [];
+  for (const stmt of sf.statements.nodes) {
+    if (ts.isImportDeclaration(stmt)) {
+      if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+      const clause = stmt.importClause;
+      // Node's TypeScript strip mode erases a whole-statement `import type`
+      // and nothing else: an empty clause (`import {}`), a clause whose
+      // specifiers are all inline type-only (`import { type T }`), and a
+      // namespace import each leave a real `import ... from` that the
+      // loader still fetches and validates.
+      if (
+        clause !== undefined &&
+        (clause.isTypeOnly || clause.phaseModifier === ts.SyntaxKind.TypeKeyword)
+      )
+        continue;
+      out.push({ stmt, spec: stmt.moduleSpecifier.text });
+    } else if (ts.isExportDeclaration(stmt)) {
+      // `export type { T } from` is erased; `export { type T } from`
+      // leaves `export {} from`, which loads the target.
+      if (stmt.isTypeOnly) continue;
+      if (stmt.moduleSpecifier === undefined || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+      out.push({ stmt, spec: stmt.moduleSpecifier.text });
+    }
+  }
+  return out;
+}
+
+/** The target a static request names in Node's error messages: the resolved
+ * file as a file URL, a builtin by its canonical `node:` name, or null when
+ * scriptc cannot name it (an unresolved or non-file dependency). */
+function requestTargetUrl7(program: ts.Program, from: ts.SourceFile, spec: string): string | null {
+  const dep = resolveImport7(program, from, spec) ?? npmStaticDepSf7(program, from, spec);
+  if (dep !== null) return pathToFileURL(dep.fileName).href;
+  const builtin = canonicalBuiltinModule(spec);
+  if (builtin === null) return null;
+  // Node names a builtin by its `node:` spelling in these messages.
+  return builtin.startsWith("node:") ? builtin : `node:${builtin}`;
+}
+
+function requestTargetFile7(
+  program: ts.Program,
+  from: ts.SourceFile,
+  spec: string,
+): ts.SourceFile | null {
+  return resolveImport7(program, from, spec) ?? npmStaticDepSf7(program, from, spec);
+}
+
+/** The entry's static module graph, in the order Node's loader walks it:
+ * each request in source order, before the module that request names. */
+function forEachEntryGraph7(
+  program: ts.Program,
+  entry: ts.SourceFile,
+  visit: (sf: ts.SourceFile, request: StaticRequest7) => StartupCrash | null,
+): StartupCrash | null {
+  const seen = new Set<ts.SourceFile>();
+  const walk = (sf: ts.SourceFile): StartupCrash | null => {
+    if (seen.has(sf)) return null;
+    seen.add(sf);
+    for (const request of staticRequests7(sf)) {
+      const crash = visit(sf, request);
+      if (crash !== null) return crash;
+      const dep = requestTargetFile7(program, sf, request.spec);
+      if (dep === null || dep.fileName.endsWith(".json")) continue;
+      if (!isNodeEsmFile7(dep, program)) continue;
+      const child = walk(dep);
+      if (child !== null) return child;
+    }
+    return null;
+  };
+  return walk(entry);
+}
+
+/** Node's import-attribute rules, validated as the load fetches each
+ * request: a JSON module loads only with exactly `with { type: "json" }`
+ * (ERR_IMPORT_ATTRIBUTE_MISSING without it, ERR_IMPORT_ATTRIBUTE_UNSUPPORTED
+ * for any other attribute it names), and `type: "json"` on a module that is
+ * not JSON is ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE. Every one of these is
+ * a TypeError the loader raises before any module body runs. TypeScript
+ * targets (.ts/.mts/.tsx, and .cts through the CommonJS loader) take no
+ * part: Node's type-stripping loader ignores their import attributes. */
+function jsonAttributeCrash7(program: ts.Program, entry: ts.SourceFile): StartupCrash | null {
+  if (!isNodeEsmFile7(entry, program)) return null;
+  return forEachEntryGraph7(program, entry, (sf, request) => {
+    const dep = requestTargetFile7(program, sf, request.spec);
+    const json = dep !== null && dep.fileName.endsWith(".json");
+    const url = requestTargetUrl7(program, sf, request.spec);
+    if (url === null) return null;
+    const loc = locOf7(request.stmt);
+    const attributes = request.stmt.attributes;
+    const list = attributes === undefined ? [] : attributes.attributes.nodes;
+    // A repeated attribute key is a SyntaxError of the import-attributes
+    // grammar itself, raised before any module loads.
+    {
+      const seen = new Set<string>();
+      for (const attribute of list) {
+        const key = attribute.name.text;
+        if (!seen.has(key)) {
+          seen.add(key);
+          continue;
+        }
+        return {
+          message: `Import attribute has duplicate key '${key}'`,
+          className: "%SyntaxError",
+          loc: locOf7(attribute),
+        };
+      }
+    }
+    if (dep !== null && isTypeScriptTarget7(dep.fileName)) {
+      // Node's type-stripping loader ignores an attribute VALUE on a
+      // TypeScript target (`type: "css"` still loads), but it still
+      // refuses an attribute it does not know the name of.
+      for (const attribute of list) {
+        if (attribute.name.text === "type") continue;
+        const value = ts.isStringLiteralLike(attribute.value)
+          ? attribute.value.text
+          : attribute.value.getText();
+        return {
+          message: `Import attribute "${attribute.name.text}" with value "${value}" is not supported in ${url}`,
+          className: "%TypeError",
+          code: "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
+          url,
+          loc: locOf7(attribute),
+          hint: "Node's TypeScript loader ignores attribute values but not unknown attribute names",
+        };
+      }
+      return null;
+    }
+    if (list.length === 0) {
+      if (!json) return null;
+      return {
+        message: `Module "${url}" needs an import attribute of "type: json"`,
+        className: "%TypeError",
+        code: "ERR_IMPORT_ATTRIBUTE_MISSING",
+        url,
+        loc,
+        hint: 'import the module with `with { type: "json" }`',
+      };
+    }
+    for (const attribute of list) {
+      const name = attribute.name.text;
+      const value = ts.isStringLiteralLike(attribute.value)
+        ? attribute.value.text
+        : attribute.value.getText();
+      if (name === "type" && value === "json") continue;
+      return {
+        message: `Import attribute "${name}" with value "${value}" is not supported in ${url}`,
+        className: "%TypeError",
+        code: "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED",
+        url,
+        loc: locOf7(attribute),
+        hint: 'Node supports only `with { type: "json" }`, on a JSON module',
+      };
+    }
+    if (json) return null;
+    return {
+      message: `Module "${url}" is not of type "json"`,
+      className: "%TypeError",
+      code: "ERR_IMPORT_ATTRIBUTE_TYPE_INCOMPATIBLE",
+      url,
+      loc,
+      hint: "drop the import attributes: the module is not JSON",
+    };
+  });
+}
+
+/** The named requests one module makes of JSON dependencies, checked the way
+ * V8 resolves them: a JSON module's export table holds `default` only, and
+ * the first missing name fails instantiation with the generic missing-export
+ * SyntaxError. Regular named imports are checked in local-binding-name
+ * order, then `export { x } from` elements in source order. */
+function jsonNamedImportCrashOf7(program: ts.Program, sf: ts.SourceFile): StartupCrash | null {
+  const missing = (spec: string, exportName: string, nameNode: ts.Node): StartupCrash => ({
+    message: `The requested module '${spec}' does not provide an export named '${exportName}'`,
+    className: "%SyntaxError",
+    loc: locOf7(nameNode),
+    hint: 'read the document\'s default export: `import doc from "./doc.json" with { type: "json" }`',
+  });
+  const imports: { local: string; exportName: string; nameNode: ts.Node; spec: string }[] = [];
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    const clause = stmt.importClause;
+    if (!clause || clause.isTypeOnly || clause.phaseModifier === ts.SyntaxKind.TypeKeyword)
+      continue;
+    if (!clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) continue;
+    const spec = stmt.moduleSpecifier.text;
+    const dep = requestTargetFile7(program, sf, spec);
+    if (dep === null || !dep.fileName.endsWith(".json")) continue;
+    for (const e of clause.namedBindings.elements.nodes) {
+      if (e.isTypeOnly) continue;
+      const nameNode = e.propertyName ?? e.name;
+      imports.push({ local: e.name.text, exportName: nameNode.text, nameNode, spec });
+    }
+  }
+  imports.sort((a, b) => (a.local < b.local ? -1 : a.local > b.local ? 1 : 0));
+  for (const e of imports) {
+    if (e.exportName !== "default") return missing(e.spec, e.exportName, e.nameNode);
+  }
+  for (const stmt of sf.statements.nodes) {
+    if (!ts.isExportDeclaration(stmt) || stmt.isTypeOnly) continue;
+    if (stmt.moduleSpecifier === undefined || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    if (!stmt.exportClause || !ts.isNamedExports(stmt.exportClause)) continue;
+    const spec = stmt.moduleSpecifier.text;
+    const dep = requestTargetFile7(program, sf, spec);
+    if (dep === null || !dep.fileName.endsWith(".json")) continue;
+    for (const e of stmt.exportClause.elements.nodes) {
+      if (e.isTypeOnly) continue;
+      const nameNode = e.propertyName ?? e.name;
+      if (nameNode.text !== "default") return missing(spec, nameNode.text, nameNode);
+    }
+  }
+  return null;
+}
+
+/** The JSON link failure of the entry's static graph, in instantiation order:
+ * a dependency's own graph links before the module that requests it. */
+function jsonNamedImportLinkCrash7(program: ts.Program, entry: ts.SourceFile): StartupCrash | null {
+  if (!isNodeEsmFile7(entry, program)) return null;
+  const seen = new Set<ts.SourceFile>();
+  const walk = (sf: ts.SourceFile): StartupCrash | null => {
+    if (seen.has(sf)) return null;
+    seen.add(sf);
+    for (const request of staticRequests7(sf)) {
+      const dep = requestTargetFile7(program, sf, request.spec);
+      if (dep === null || dep.fileName.endsWith(".json")) continue;
+      if (!isNodeEsmFile7(dep, program)) continue;
+      const child = walk(dep);
+      if (child !== null) return child;
+    }
+    return jsonNamedImportCrashOf7(program, sf);
+  };
+  return walk(entry);
 }
 
 function esmNamedImportLinkCheck(
@@ -7918,24 +11437,7 @@ export function isJsSourceFile(sf: ts.SourceFile): boolean {
   return isJsSourceFileName(sf.fileName);
 }
 
-/** True for a JavaScript file of the program that TypeScript type-checks:
- * one with a `// @ts-check` comment before its first statement, or any
- * file of a project whose tsconfig sets `checkJs` unless the file has a
- * `// @ts-nocheck` comment. Files under node_modules are never checked. */
-export function isCheckedJsSourceFile(sf: ts.SourceFile, projectCheckJs: boolean): boolean {
-  if (!isJsSourceFile(sf) || isNodeModulesPath(sf.fileName)) return false;
-  let checked = projectCheckJs;
-  const head = sf.text.slice(
-    0,
-    (sf.statements.nodes.length === 0 ? undefined : ts.tokenStartOfNode(sf.statements.nodes[0]!)) ??
-      sf.text.length,
-  );
-  for (const line of head.split("\n")) {
-    const directive = /^\s*\/\/\s*@ts-(no)?check\b/.exec(line);
-    if (directive) checked = directive[1] === undefined;
-  }
-  return checked;
-}
+export { isCheckedJsSourceFile };
 
 export function orderedImportsOf(
   program: ts.Program,
@@ -7980,6 +11482,9 @@ export function npmStaticLoadableFiles(
   };
   for (const sf of moduleOrder) add(sf);
   let computed = false;
+  // The bounder a computed import() site needs (SPEC §3.1); built on the
+  // first such site only.
+  let boundContext: SpecifierBoundContext | null = null;
   while (work.length > 0 && !computed) {
     const sf = work.pop()!;
     const packageJs =
@@ -7997,7 +11502,15 @@ export function npmStaticLoadableFiles(
         const arg = n.arguments.nodes[0];
         if (arg !== undefined && ts.isStringLiteralLike(arg))
           follow(arg.text, isImport ? "import" : "require");
-        else if (packageJs || isImport) computed = true;
+        else if (isImport) {
+          // A bounded site is its literal values, one edge each; a site
+          // whose values cannot be bounded has no build-time closure
+          // (SPEC §7 B2).
+          boundContext ??= specifierBoundContextOf(program);
+          const bound = arg === undefined ? null : boundSpecifier(boundContext, arg);
+          if (bound === null || bound.kind !== "set") computed = true;
+          else for (const value of bound.values) follow(value, "import");
+        } else if (packageJs) computed = true;
       } else if (
         packageJs &&
         (ts.isImportDeclaration(n) || ts.isExportDeclaration(n)) &&
@@ -8049,7 +11562,7 @@ export function isModuleExportsAccess(expr: ts.Expression): expr is ts.PropertyA
  *   - member: `exports.f = <expr>` / `module.exports.f = <expr>`.
  * Null for everything else. Callers gate on top-level position in a JS
  * module file — these forms anywhere else keep their generic fences. */
-export function cjsExportAssignmentOf(stmt: ts.Statement):
+export type CjsExportAssignment =
   | {
       kind: "table";
       obj: ts.ObjectLiteralExpression | null;
@@ -8058,8 +11571,51 @@ export function cjsExportAssignmentOf(stmt: ts.Statement):
        * the new value too, so later `exports.f =` members attach to it. */
       rebindsExports?: true;
     }
-  | { kind: "member"; name: ts.MemberName; value: ts.Expression; expr: ts.BinaryExpression }
-  | null {
+  | { kind: "member"; name: ts.MemberName; value: ts.Expression; expr: ts.BinaryExpression };
+
+/** The immutable classification of every statement, memoized: the prologue
+ * walk asks about one statement from many earlier positions, and each
+ * question walks the statement's own syntax. A statement node never changes
+ * after parsing, so one answer per node serves every caller. */
+const cjsExportAssignments = parsedNodeCaches.cjsExportAssignments as unknown as Map<
+  ts.Statement,
+  CjsExportAssignment | null
+>;
+
+export function cjsExportAssignmentOf(stmt: ts.Statement): CjsExportAssignment | null {
+  const cached = cjsExportAssignments.get(stmt);
+  if (cached !== undefined) return cached;
+  const classified = classifyCjsExportAssignment(stmt);
+  cjsExportAssignments.set(stmt, classified);
+  return classified;
+}
+
+function classifyCjsExportAssignment(stmt: ts.Statement): CjsExportAssignment | null {
+  if (ts.isVariableStatement(stmt)) {
+    // `var x = module.exports = <value>` / `var x = (module.exports = <value>)`:
+    // Node's whole-export replacement spelled as a declaration initializer
+    // (the value is stored in module.exports and in `x` alike, evaluated
+    // once). The declaration's own binding is the module's export storage,
+    // so this statement owns the export exactly like the expression
+    // statement spelling. An object-literal value keeps its own statement
+    // path (its members are export globals), and a destructured declarator
+    // has no single binding to read the export through.
+    const decls = stmt.declarationList.declarations.nodes;
+    if (decls.length !== 1) return null;
+    const decl = decls[0]!;
+    if (!ts.isIdentifier(decl.name) || decl.initializer === undefined) return null;
+    let init: ts.Expression = decl.initializer;
+    while (ts.isParenthesizedExpression(init)) init = init.expression;
+    if (
+      ts.isBinaryExpression(init) &&
+      init.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      isModuleExportsAccess(init.left) &&
+      !ts.isObjectLiteralExpression(init.right)
+    ) {
+      return { kind: "table", obj: null, expr: init };
+    }
+    return null;
+  }
   if (!ts.isExpressionStatement(stmt)) return null;
   const e = stmt.expression;
   if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return null;
@@ -8088,6 +11644,128 @@ export function cjsExportAssignmentOf(stmt: ts.Statement):
     }
   }
   return null;
+}
+
+/** Per-file export-table positions: the first and last statement that
+ * replaces the export table, each statement's index, and whether any
+ * statement does. The prologue walk asks "does any statement replace the
+ * table" and "did a replacement precede this one" once per statement; both
+ * answers come from this one pass over the file. */
+interface CjsExportTableFacts {
+  readonly firstTable: number;
+  readonly lastTable: number;
+  readonly indexes: ReadonlyMap<ts.Statement, number>;
+  readonly replacesExports: boolean;
+}
+
+const cjsExportTableFacts = parsedNodeCaches.cjsExportTableFacts as unknown as Map<
+  ts.SourceFile,
+  CjsExportTableFacts
+>;
+
+function cjsExportTableFactsOf(sf: ts.SourceFile): CjsExportTableFacts {
+  const cached = cjsExportTableFacts.get(sf);
+  if (cached !== undefined) return cached;
+  const stmts = sf.statements.nodes;
+  const indexes = new Map<ts.Statement, number>();
+  let firstTable = -1;
+  let lastTable = -1;
+  for (let i = 0; i < stmts.length; i++) {
+    const stmt = stmts[i]!;
+    indexes.set(stmt, i);
+    if (cjsExportAssignmentOf(stmt)?.kind === "table") {
+      if (firstTable < 0) firstTable = i;
+      lastTable = i;
+    }
+  }
+  const facts = { firstTable, lastTable, indexes, replacesExports: lastTable >= 0 };
+  cjsExportTableFacts.set(sf, facts);
+  return facts;
+}
+
+/** Whether a whole-export assignment precedes `stmt` in its file. */
+export function cjsWholeExportReplacedBefore(stmt: ts.Statement): boolean {
+  const sf = stmt.parent;
+  if (!ts.isSourceFile(sf)) return false;
+  const facts = cjsExportTableFactsOf(sf);
+  const index = facts.indexes.get(stmt);
+  return index !== undefined && facts.firstTable >= 0 && index > facts.firstTable;
+}
+
+/** The declarator of a chained whole-export declaration (`var x =
+ * module.exports = <value>` — cjsExportAssignmentOf's declaration
+ * spelling), or null when the assignment is the expression-statement
+ * spelling. The declarator's binding is where the export value lives. */
+export function cjsExportDeclaratorOf(assign: ts.BinaryExpression): ts.VariableDeclaration | null {
+  // `var x = (module.exports = value)` wraps the assignment in parens.
+  let node: ts.Node = assign;
+  while (node.parent !== undefined && ts.isParenthesizedExpression(node.parent)) node = node.parent;
+  const decl = node.parent;
+  if (!ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name)) return null;
+  const list = decl.parent;
+  if (!ts.isVariableDeclarationList(list)) return null;
+  const stmt = list.parent;
+  if (!ts.isVariableStatement(stmt) || !ts.isSourceFile(stmt.parent)) return null;
+  return decl;
+}
+
+/** `var x = module.exports = <value>` and `var x = exports.name = <value>`
+ * (also through `module.exports.name`, and through several members:
+ * `var x = exports.a = exports.b = <value>`): the value the declarator is
+ * initialized with. Node assigns the export and the binding the same value,
+ * so the declaration's own storage takes that value's type and
+ * initialization, not the type of the assignment expression around it (the
+ * checker types `exports.name = []` as `never[]`, where the value alone is
+ * the array every later write grows). Null when the declaration is not a
+ * chained export declaration at the top level of its file. */
+export function cjsChainedExportValueOf(decl: ts.VariableDeclaration): ts.Expression | null {
+  const stmt = decl.parent?.parent;
+  if (stmt === undefined || !ts.isVariableStatement(stmt)) return null;
+  const cjs = cjsExportAssignmentOf(stmt);
+  if (cjs?.kind === "table" && cjs.obj === null && cjsExportDeclaratorOf(cjs.expr) === decl) {
+    let rhs: ts.Expression = cjs.expr.right;
+    while (ts.isParenthesizedExpression(rhs)) rhs = rhs.expression;
+    return rhs;
+  }
+  if (!ts.isSourceFile(stmt.parent) || !ts.isIdentifier(decl.name)) return null;
+  let value: ts.Expression | undefined = decl.initializer;
+  let chained = false;
+  for (;;) {
+    while (value !== undefined && ts.isParenthesizedExpression(value)) value = value.expression;
+    if (
+      value === undefined ||
+      !ts.isBinaryExpression(value) ||
+      value.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+      !ts.isPropertyAccessExpression(value.left) ||
+      value.left.questionDotToken ||
+      !ts.isIdentifier(value.left.name)
+    )
+      break;
+    const recv = value.left.expression;
+    if (!(ts.isIdentifier(recv) && recv.text === "exports") && !isModuleExportsAccess(recv)) break;
+    chained = true;
+    value = value.right;
+  }
+  return chained && value !== undefined ? value : null;
+}
+
+/** The value a chain of plain assignments evaluates to: `a.b = c = <value>`
+ * is `<value>`, since JavaScript's `=` answers its right-hand side unchanged
+ * whatever the target is (a member of a function, of an object, another
+ * binding). The expression itself when it is not such a chain. A declaration
+ * initialized by a chain (`var list = holder.list = []`) therefore holds
+ * exactly that value, and its storage is classified from it. */
+export function assignmentChainValueOf(e: ts.Expression): ts.Expression {
+  let value: ts.Expression = e;
+  let chained = false;
+  for (;;) {
+    let inner: ts.Expression = value;
+    while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+    if (!ts.isBinaryExpression(inner) || inner.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
+      return chained ? inner : e;
+    chained = true;
+    value = inner.right;
+  }
 }
 
 /** The tsc VOID-INIT PREAMBLE (`exports.a = exports.b = void 0;` with the
@@ -8151,6 +11829,230 @@ export function cjsVoidInitPreambleReals(
   return reals;
 }
 
+/** Whether `e` is `void <operand>` or `undefined` as written. */
+function isVoidWritten(e: ts.Expression): boolean {
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  return e.kind === ts.SyntaxKind.VoidExpression || (ts.isIdentifier(e) && e.text === "undefined");
+}
+
+/** The operand a `void <operand>` expression evaluates, or null when the
+ * value is `undefined` itself (nothing to run). */
+function voidValueOperand(e: ts.Expression): ts.Expression | null {
+  while (ts.isParenthesizedExpression(e)) e = e.expression;
+  return e.kind === ts.SyntaxKind.VoidExpression
+    ? ((e.expression as ts.Expression | undefined) ?? null)
+    : null;
+}
+
+/** Whether evaluating `operand` runs nothing: a literal, `undefined`, a
+ * sign applied to one, or a `void` of such. */
+function pureVoidOperand(operand: ts.Expression): boolean {
+  while (ts.isParenthesizedExpression(operand)) operand = operand.expression;
+  if (
+    ts.isNumericLiteral(operand) ||
+    ts.isStringLiteral(operand) ||
+    ts.isNoSubstitutionTemplateLiteral(operand)
+  )
+    return true;
+  if (
+    operand.kind === ts.SyntaxKind.TrueKeyword ||
+    operand.kind === ts.SyntaxKind.FalseKeyword ||
+    operand.kind === ts.SyntaxKind.NullKeyword
+  )
+    return true;
+  if (ts.isIdentifier(operand) && operand.text === "undefined") return true;
+  if (operand.kind === ts.SyntaxKind.VoidExpression) {
+    const inner = operand.expression as ts.Expression | undefined;
+    return inner === undefined || pureVoidOperand(inner);
+  }
+  if (
+    ts.isPrefixUnaryExpression(operand) &&
+    (operand.operator === ts.SyntaxKind.MinusToken || operand.operator === ts.SyntaxKind.PlusToken)
+  )
+    return pureVoidOperand(operand.operand);
+  return false;
+}
+
+/** The export member `exports.<name>` / `module.exports.<name>` names, or
+ * null for any other target. Syntactic: callers have already established
+ * that the receiver is the module's exports object. */
+function writtenExportMemberName(target: ts.Expression): string | null {
+  if (
+    !ts.isPropertyAccessExpression(target) ||
+    target.questionDotToken ||
+    !ts.isIdentifier(target.name)
+  )
+    return null;
+  const recv = target.expression;
+  const isExports = ts.isIdentifier(recv) && recv.text === "exports";
+  return isExports || isModuleExportsAccess(recv) ? target.name.text : null;
+}
+
+/** Whether `expr` assigns export member `name` a value other than
+ * `void 0`/`undefined`, directly or through a chain
+ * (`exports.a = exports.name = value`). */
+function assignsExportMember(expr: ts.Expression, name: string): boolean {
+  let e: ts.Expression = expr;
+  for (;;) {
+    while (ts.isParenthesizedExpression(e)) e = e.expression;
+    if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
+      return false;
+    if (writtenExportMemberName(e.left) === name && !isVoidWritten(e.right))
+      // A value that reads the member it initializes observes `undefined`
+      // before the store, so the statement is a read, not an assignment.
+      return !readsExportMember(e.right, name);
+    e = e.right;
+  }
+}
+
+/** Whether running `node` can read export member `name` through the
+ * exports object. Nested function bodies are skipped: they run later, if at
+ * all (`this` is declined for a different reason). */
+function readsExportMember(node: ts.Node, name: string): boolean {
+  let found = false;
+  ts.walkPreorder(node, (n) => {
+    if (found) return "stop";
+    if (n !== node && ts.isFunctionLike(n)) return "skip";
+    if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.name) && n.name.text === name) {
+      const recv = n.expression;
+      if ((ts.isIdentifier(recv) && recv.text === "exports") || isModuleExportsAccess(recv)) {
+        found = true;
+        return "stop";
+      }
+    }
+    return undefined;
+  });
+  return found;
+}
+
+/** How a statement bears on whether export member `name` is assigned before
+ * the statement list ends: it assigns it (`assigns`), it lets execution
+ * continue without touching it (`neutral`), or it can end execution, or
+ * observe the member while it is still `undefined`, first (`exits`). */
+type ExportAssignState = "assigns" | "neutral" | "exits";
+
+function exportAssignState(stmt: ts.Statement, name: string): ExportAssignState {
+  if (ts.isExpressionStatement(stmt)) {
+    if (assignsExportMember(stmt.expression, name)) return "assigns";
+    return readsExportMember(stmt.expression, name) ? "exits" : "neutral";
+  }
+  if (ts.isVariableStatement(stmt)) {
+    for (const declaration of stmt.declarationList.declarations.nodes)
+      if (declaration.initializer !== undefined && readsExportMember(declaration.initializer, name))
+        return "exits";
+    return "neutral";
+  }
+  if (ts.isFunctionDeclaration(stmt) || ts.isEmptyStatement(stmt)) return "neutral";
+  // A class declaration runs its heritage and static initializers here.
+  if (ts.isClassDeclaration(stmt)) return "exits";
+  if (ts.isBlock(stmt)) {
+    for (const inner of stmt.statements.nodes) {
+      const state = exportAssignState(inner, name);
+      if (state !== "neutral") return state;
+    }
+    return "neutral";
+  }
+  if (ts.isIfStatement(stmt)) {
+    // The condition runs before either arm and may observe the member.
+    if (readsExportMember(stmt.expression, name)) return "exits";
+    const thenState = exportAssignState(stmt.thenStatement, name);
+    const elseState =
+      stmt.elseStatement === undefined ? "neutral" : exportAssignState(stmt.elseStatement, name);
+    if (thenState === "assigns" && elseState === "assigns") return "assigns";
+    if (thenState === "exits" || elseState === "exits") return "exits";
+    return "neutral";
+  }
+  // Loops may run zero times or observe the member, `try` may not reach its
+  // assignments, and the abrupt-completion statements end execution here.
+  return "exits";
+}
+
+/** A `void 0` export preamble write the lowering may elide. */
+export interface CjsVoidInitPreamble {
+  /** The export members the chain writes, outermost first. */
+  targets: ts.PropertyAccessExpression[];
+  /** The `void` operand the write evaluates (and whose value is discarded),
+   * or null for a pure `void 0`/`undefined`. The operand's effects still
+   * run when the write is elided. */
+  effect: ts.Expression | null;
+}
+
+/** The export preamble a `void`-valued assignment chain writes
+ * (`exports.a = exports.b = void 0` names both, outermost first), or null
+ * when any target is not such a member or the chain ends in something
+ * else. */
+function voidInitExportTargets(assign: ts.BinaryExpression): CjsVoidInitPreamble | null {
+  const targets: ts.PropertyAccessExpression[] = [];
+  let e: ts.Expression = assign;
+  for (;;) {
+    while (ts.isParenthesizedExpression(e)) e = e.expression;
+    if (!ts.isBinaryExpression(e) || e.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
+      return null;
+    if (writtenExportMemberName(e.left) === null) return null;
+    targets.push(e.left as ts.PropertyAccessExpression);
+    let right: ts.Expression = e.right;
+    while (ts.isParenthesizedExpression(right)) right = right.expression;
+    if (ts.isBinaryExpression(right) && right.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      e = right;
+      continue;
+    }
+    if (!isVoidWritten(right)) return null;
+    const operand = voidValueOperand(right);
+    return { targets, effect: operand !== null && !pureVoidOperand(operand) ? operand : null };
+  }
+}
+
+/** The `void` operand an export assignment chain would evaluate before
+ * discarding its value, or null when the chain is not a `void` write or its
+ * operand is provably pure. */
+export function cjsVoidInitWriteEffect(assign: ts.BinaryExpression): ts.Expression | null {
+  return voidInitExportTargets(assign)?.effect ?? null;
+}
+
+/** The export members of a tsc-style `void 0` preamble write
+ * (`exports.name = void 0`, or a chain of them) whose member every path
+ * continuing past the write's statement list assigns a real value before
+ * execution ends or a statement that mentions the member, or null when the
+ * write should keep its ordinary lowering. The export takes its value at
+ * those assignments, so a lowering may elide the write — the same reasoning
+ * as the top-level preamble, extended to a preamble whose real assignments
+ * sit inside a conditional (scheduler's `if (…performance…) { exports.now =
+ * f } else { exports.now = g }`). A write that some path or some statement
+ * the scan reaches can observe keeps its ordinary lowering (Node answers
+ * `undefined` there); a call in the window that reaches module code reading
+ * the member is the same transient-undefined window the top-level preamble
+ * accepts. An elided write still evaluates an effectful `void` operand. */
+export function cjsVoidInitPreambleTargets(
+  assign: ts.BinaryExpression,
+): CjsVoidInitPreamble | null {
+  const target = voidInitExportTargets(assign);
+  if (target === null) return null;
+  let outer: ts.Node = assign;
+  while (outer.parent !== undefined && ts.isParenthesizedExpression(outer.parent))
+    outer = outer.parent;
+  const stmt = outer.parent;
+  if (stmt === undefined || !ts.isExpressionStatement(stmt) || stmt.expression !== outer)
+    return null;
+  const list = stmt.parent;
+  if (list === undefined || (!ts.isBlock(list) && !ts.isSourceFile(list))) return null;
+  const index = list.statements.nodes.indexOf(stmt);
+  if (index < 0) return null;
+  for (const access of target.targets) {
+    const name = (access.name as ts.Identifier).text;
+    let assigned = false;
+    for (let i = index + 1; i < list.statements.nodes.length; i++) {
+      const state = exportAssignState(list.statements.nodes[i]!, name);
+      if (state === "exits") return null;
+      if (state === "assigns") {
+        assigned = true;
+        break;
+      }
+    }
+    if (!assigned) return null;
+  }
+  return target;
+}
+
 /** The members and shared value of a CHAINED member export
  * `exports.a = exports.b = module.exports.c = value` (outermost name
  * first), or null when the assignment is not a chain of at least two
@@ -8196,12 +12098,11 @@ export function cjsExportDiscardReason(stmt: ts.Statement): string | null {
   const mine = cjsExportAssignmentOf(stmt);
   if (!mine) return null;
   const stmts = sf.statements.nodes;
-  let lastTable = -1;
-  for (let i = 0; i < stmts.length; i++) {
-    if (cjsExportAssignmentOf(stmts[i]!)?.kind === "table") lastTable = i;
-  }
+  const facts = cjsExportTableFactsOf(sf);
+  const lastTable = facts.lastTable;
   if (lastTable < 0) return null;
-  const myIdx = stmts.indexOf(stmt as never);
+  const myIdx = facts.indexes.get(stmt);
+  if (myIdx === undefined) return null;
   if (mine.kind === "table") {
     return myIdx < lastTable
       ? "multiple 'module.exports =' assignments (Node keeps only the last one — this table is discarded)"
@@ -8334,6 +12235,53 @@ const DOM_GLOBALS = new Set([
 /** Root identifiers whose members the bundled Node fallback declares. */
 const NODE_GLOBAL_ROOTS = new Set(["process", "Buffer", "console", "globalThis"]);
 
+/** TS2729 ("Property 'x' is used before its initialization") for a field
+ * initializer that reads a parameter property, in a file whose tsconfig
+ * compiles class fields in the constructor: there the parameter properties
+ * are assigned first, the lowering follows that order
+ * (LoadResult.parameterPropertiesFirst), and the read is defined. The same
+ * error about a field declared further down stays: that read is undefined
+ * in either order. */
+function parameterPropertyOrderSuppressed(
+  program: ts.Program,
+  d: ts.Diagnostic,
+  files: ReadonlySet<string> | undefined,
+): boolean {
+  if (d.code !== 2729 || files === undefined || d.fileName === undefined) return false;
+  if (d.pos === undefined || !files.has(d.fileName)) return false;
+  const sf = program.getSourceFile(d.fileName);
+  if (sf === undefined) return false;
+  const pos = d.pos;
+  // The property's name, where the error stands.
+  const name = ts.sourceTextRange(sf, pos, d.end ?? pos);
+  // The innermost class around the read, and its constructor's parameters.
+  let owner: ts.Node | null = null;
+  ts.walkPreorder(
+    sf,
+    (node) => {
+      if (ts.tokenStartOfNode(node) > pos || node.end <= pos) return "skip";
+      owner = node;
+      return undefined;
+    },
+    CLASSES,
+  );
+  if (owner === null) return false;
+  const members = (owner as ts.ClassDeclaration).members.nodes;
+  for (const member of members) {
+    if (!ts.isConstructorDeclaration(member)) continue;
+    for (const parameter of member.parameters.nodes) {
+      if (!ts.isIdentifier(parameter.name) || parameter.name.text !== name) continue;
+      if ((ts.getModifiers(parameter)?.length ?? 0) > 0) return true;
+    }
+  }
+  return false;
+}
+
+const CLASSES: ReadonlySet<ts.SyntaxKind> = new Set([
+  ts.SyntaxKind.ClassDeclaration,
+  ts.SyntaxKind.ClassExpression,
+]);
+
 /** A hint when a TypeScript error comes from scriptc's own type world rather
  * than from the project: a library member newer than ES2025, a global of
  * another runtime or of the DOM, a Node member the bundled fallback types
@@ -8349,7 +12297,13 @@ function typeWorldHint(d: ts.Diagnostic, message: string, load: LoadResult): str
       return `'${quoted}' is another runtime's global; scriptc's type world declares the ES2025 library and Node only — feature-test it through globalThis instead, e.g. '(globalThis as { ${quoted}?: unknown }).${quoted}' (the native program runs as Node would, where it is undefined)`;
     }
     if (quoted !== undefined && DOM_GLOBALS.has(quoted)) {
-      return `'${quoted}' comes from the DOM library, which scriptc's type world does not include (it checks with the ES2025 library and Node types regardless of the project's "lib") — declare the shape you need locally, or move browser-only code out of the program`;
+      // With the DOM library in the project's "lib" the name is admitted
+      // (preflightGate7, projectLibraryName) unless it is read as a value
+      // and Node defines a global of that name (`navigator`).
+      if (NODE_GLOBAL_NAMES.has(quoted)) {
+        return `'${quoted}' is a Node.js global, but the Node declarations this build type-checks with do not declare it — install a current @types/node in the project`;
+      }
+      return `'${quoted}' comes from the DOM library, which the project's tsconfig does not name in "lib" (scriptc checks with the ES2025 library, Node types and the names of the libraries "lib" lists) — add "dom" to "lib": the name then type-checks as under the project's tsc, and at run time it is absent as under Node.js (a read throws ReferenceError, typeof answers "undefined"); or declare the shape you need locally`;
     }
     if (d.code === 2583) {
       return `scriptc checks with the ES2025 library regardless of the project's "lib" setting, and '${quoted ?? "this name"}' comes from a newer library that does not compile yet`;
@@ -8373,6 +12327,18 @@ function typeWorldHint(d: ts.Diagnostic, message: string, load: LoadResult): str
         return `the project has no @types/node, so scriptc types Node with its bundled declarations, which list only the members that compile natively — '${quoted ?? "this member"}' does not compile natively yet (https://scriptc.dev/limitations); installing @types/node turns this into a located refusal with a hint`;
       }
     }
+  }
+  // TS2503: Cannot find namespace. A CommonJS project reads a package's
+  // `require` entry, whose declarations (`export =` merged with a namespace)
+  // can differ from the `import` entry's that an ES module resolves.
+  if (
+    d.code === 2503 &&
+    world.projectModule === "commonjs" &&
+    quoted !== undefined &&
+    d.fileName !== undefined &&
+    importsPackageAs(load, d.fileName, quoted)
+  ) {
+    return `this project compiles to CommonJS ("module": "commonjs"), where a package resolves through its 'require' entry and that entry's declarations; scriptc compiles TypeScript files as ES modules, the format Node gives them, and resolved the package's 'import' entry, which declares no namespace '${quoted}'`;
   }
   if (world.forcedStrictNullChecks && /\b(?:null|undefined)\b/.test(message)) {
     return `the project disables strictNullChecks, which scriptc always enables — this error appears only under strict null checks; narrow the value (or enable "strictNullChecks" in the project to see the same errors from its own tsc)`;
@@ -8401,6 +12367,21 @@ function receiverRoot(text: string, pos: number): string | null {
     i--;
     if (text[i] === "?") i--;
   }
+}
+
+/** Whether `name` is the default or namespace binding of an import of a
+ * package (a bare specifier) in `fileName`. */
+function importsPackageAs(load: LoadResult, fileName: string, name: string): boolean {
+  const sf = load.program.getSourceFile(fileName);
+  for (const stmt of sf?.statements?.nodes ?? []) {
+    if (!ts.isImportDeclaration(stmt) || !ts.isStringLiteral(stmt.moduleSpecifier)) continue;
+    if (isRelativeSpecifier(stmt.moduleSpecifier.text)) continue;
+    const clause = stmt.importClause;
+    if (clause?.name?.text === name) return true;
+    const bindings = clause?.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings) && bindings.name.text === name) return true;
+  }
+  return false;
 }
 
 /** Whether `name` is bound in `fileName` by an import of a Node builtin. */

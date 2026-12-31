@@ -6,7 +6,8 @@
  * observable results against Node): the C-level contracts — RC accounting
  * of results, catchable throws through the exception cell (replaceAll
  * without /g), capture-group splitting, the CESU-8 pattern re-encoding
- * for non-/u astral patterns, and the UTF-16 buffer round-trip.
+ * for non-/u astral patterns, the UTF-16 buffer round-trip, and the
+ * constructor's first-byte analysis staying linear in the pattern.
  *
  */
 #include "../src/scr_runtime.h"
@@ -15,9 +16,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef SCR_RC_AUDIT
 long scr_str_live_count(void); /* provided by scr_string.c */
+#endif
+
+#ifdef SCR_REGEX_TEST_HOOKS
+extern long scr_first_work_hook; /* defined in scr_regex.c via scr_regex_native.h */
 #endif
 
 static long total = 0, failed = 0;
@@ -515,6 +521,143 @@ static void test_string_replace(void) {
   scr_str_release(plain);
 }
 
+static void test_string_replace_one_char(void) {
+  /* A one-character search value: one scan, the subject itself when it has
+   * no match, and otherwise a result allocated once at its exact size. */
+  ScrStr *s = S("..a..b.");
+  ScrStr *dot = S(".");
+  ScrStr *x = S("x");
+  ScrStr *empty = S("");
+  ScrStr *plain = S("--");
+  ScrStr *dollars = S("[$&$$$1]");
+  ScrStr *same = scr_str_replace_literal(s, x, plain, true);
+  check(same == s, "one-char replaceAll: a subject without the character is returned as it is");
+  scr_str_release(same);
+  same = scr_str_replace_literal(s, x, plain, false);
+  check(same == s, "one-char replace: a subject without the character is returned as it is");
+  scr_str_release(same);
+  same = scr_str_replace_literal(empty, x, plain, true);
+  check(same == empty, "one-char replaceAll: the empty subject");
+  scr_str_release(same);
+  same = scr_str_replace_literal(dot, plain, x, true);
+  check(same == dot, "replaceAll: a search value longer than the subject");
+  scr_str_release(same);
+  expect_str(scr_str_replace_literal(s, dot, plain, true), "----a----b--",
+             "one-char replaceAll: adjacent matches at both ends");
+  expect_str(scr_str_replace_literal(s, dot, plain, false), "--.a..b.", "one-char replace: the first match");
+  expect_str(scr_str_replace_literal(s, dot, x, true), "xxaxxbx", "one-char replaceAll: same length");
+  expect_str(scr_str_replace_literal(s, dot, empty, true), "ab", "one-char replaceAll: removal");
+  expect_str(scr_str_replace_literal(s, dot, dollars, true), "[.$$1][.$$1]a[.$$1][.$$1]b[.$$1]",
+             "one-char replaceAll: $& and $$ expand, $1 stays");
+  expect_str(scr_str_replace_literal(dot, dot, plain, true), "--", "one-char replaceAll: the whole subject");
+  /* Non-ASCII text around an ASCII search value, and a non-ASCII one. */
+  ScrStr *wide = S("\xC3\xA9" "." "\xC3\xBC" "." "\xF0\x9F\x98\x80");
+  ScrStr *eacute = S("\xC3\xA9");
+  expect_str(scr_str_replace_literal(wide, dot, plain, true),
+             "\xC3\xA9" "--" "\xC3\xBC" "--" "\xF0\x9F\x98\x80", "one-char replaceAll: non-ASCII subject");
+  expect_str(scr_str_replace_literal(wide, eacute, plain, true), "--." "\xC3\xBC" "." "\xF0\x9F\x98\x80",
+             "replaceAll: non-ASCII search value");
+  expect_str(scr_str_replace_literal(wide, dot, eacute, true),
+             "\xC3\xA9" "\xC3\xA9" "\xC3\xBC" "\xC3\xA9" "\xF0\x9F\x98\x80",
+             "one-char replaceAll: non-ASCII replacement");
+  /* Matches do not overlap: the scan resumes after each one. */
+  ScrStr *run = S("aaa");
+  ScrStr *pair = S("aa");
+  ScrStr *a = S("a");
+  expect_str(scr_str_replace_literal(run, pair, x, true), "xa", "replaceAll: matches do not overlap");
+  expect_str(scr_str_replace_literal(run, a, pair, true), "aaaaaa",
+             "one-char replaceAll: the replacement is not scanned again");
+  scr_str_release(s);
+  scr_str_release(dot);
+  scr_str_release(x);
+  scr_str_release(empty);
+  scr_str_release(plain);
+  scr_str_release(dollars);
+  scr_str_release(wide);
+  scr_str_release(eacute);
+  scr_str_release(run);
+  scr_str_release(pair);
+  scr_str_release(a);
+}
+
+/* Builds `^(?:[a-z][a-z])?` repeated `groups` times followed by `$`,
+ * constructs its RegExp and, when the test hook is compiled in, records the
+ * FIRST-analysis edge relaxations performed by construction in *work. The
+ * caller owns the returned regex. */
+static ScrRegex *build_optional_run(int groups, long *work) {
+  static const char UNIT[] = "(?:[a-z][a-z])?";
+  const size_t unit = sizeof UNIT - 1;
+  char *text = malloc((size_t)groups * unit + 3);
+  if (!text) return NULL;
+  size_t at = 0;
+  text[at++] = '^';
+  for (int i = 0; i < groups; i++) {
+    memcpy(text + at, UNIT, unit);
+    at += unit;
+  }
+  text[at++] = '$';
+  text[at] = '\0';
+  ScrStr *pattern = scr_str_new(text, at);
+  free(text);
+  ScrStr *flags = S("");
+  (void)work;
+#ifdef SCR_REGEX_TEST_HOOKS
+  scr_first_work_hook = 0;
+#endif
+  ScrRegex *re = scr_regex_new(pattern, flags);
+#ifdef SCR_REGEX_TEST_HOOKS
+  if (work) *work = scr_first_work_hook;
+#endif
+  scr_str_release(pattern);
+  scr_str_release(flags);
+  return re;
+}
+
+/* A RegExp whose body is a flat run of optional multi-character groups makes
+ * every split's alternative the rest of the body. Construction walks the FIRST
+ * set of each split, and doing that from scratch per split is quadratic in the
+ * pattern (it quadrupled for every doubling of the group count); the analysis
+ * now memoizes each op's set. Measure the FIRST-analysis edge relaxations at
+ * two sizes of that shape: linear work doubles with the group count, so the
+ * larger run must stay within 2.2x of the smaller. Then check a long run still
+ * matches what it describes: an anchored run of lowercase letters of even
+ * length. */
+static void test_first_set_analysis(void) {
+#ifdef SCR_REGEX_TEST_HOOKS
+  long small = 0, large = 0;
+  ScrRegex *re_small = build_optional_run(2000, &small);
+  ScrRegex *re_large = build_optional_run(4000, &large);
+  check(re_small != NULL && re_large != NULL,
+        "first-set analysis: both runs of optional groups construct");
+  char what[160];
+  snprintf(what, sizeof what,
+           "first-set analysis: edge relaxations stay linear (%ld at 2000 vs %ld at 4000)", small,
+           large);
+  check(small > 0 && large <= small * 22 / 10, what);
+  if (re_small) scr_regex_release(re_small);
+  if (re_large) scr_regex_release(re_large);
+#endif
+
+  enum { GROUPS = 12000 };
+  ScrRegex *re = build_optional_run(GROUPS, NULL);
+  check(re != NULL, "first-set analysis: a long run of optional groups constructs");
+  if (re) {
+    /* Only subjects a greedy pass settles in one linear walk: a failing
+     * match against a long chain of optional groups backtracks through every
+     * split combination, which no engine here tries to make cheap. */
+    ScrStr *even = S("ababababababababababababababababababababababababababababababababababab");
+    check(scr_regex_test(re, even), "first-set analysis: an even-length run matches");
+    scr_str_release(even);
+    ScrStr *empty = S("");
+    check(scr_regex_test(re, empty), "first-set analysis: every group skips on an empty subject");
+    scr_str_release(empty);
+    ScrStr *upper = S("AB");
+    check(!scr_regex_test(re, upper), "first-set analysis: a subject outside the groups does not match");
+    scr_str_release(upper);
+    scr_regex_release(re);
+  }
+}
+
 int main(int argc, char **argv) {
   (void)argc;
   (void)argv;
@@ -534,10 +677,12 @@ int main(int argc, char **argv) {
   test_capture_capacity();
   test_exec_groups();
   test_string_replace();
+  test_string_replace_one_char();
   test_build_time_matcher();
   test_replace_matcher();
   test_exec_spans();
   test_replace_chars();
+  test_first_set_analysis();
 
 #ifdef SCR_RC_AUDIT
   check(scr_str_live_count() == 0, "no live heap strings at exit (RC audit)");

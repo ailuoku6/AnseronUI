@@ -20,6 +20,9 @@ test.each([false, true])(
         "-Wall",
         "-Wextra",
         "-fsanitize=address,undefined",
+        // Test entry points only (a pass at one generation); the collector
+        // itself is the one every executable links.
+        "-DSCR_CYC_TESTING",
         ...(audit ? ["-DSCR_RC_AUDIT"] : []),
         "-I",
         src,
@@ -28,8 +31,10 @@ test.each([false, true])(
         ...[
           "scr_json.test.c",
           "scr_json.c",
+          "scr_record_source_get.c",
           "scr_string.c",
           "scr_array.c",
+          "scr_context.c",
           "scr_arena.c",
           "scr_map.c",
           "scr_exception.c",
@@ -57,7 +62,9 @@ test.each([false, true])(
           env: {
             ...process.env,
             SCR_CYCLE_THRESHOLD: threshold,
-            ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
+            // LeakSanitizer watches the wide-layout snapshot and pooled slot
+            // buffers in both flavors; Darwin has no LSan.
+            ASAN_OPTIONS: `detect_leaks=${process.platform === "linux" ? "1" : "0"}:halt_on_error=1`,
             UBSAN_OPTIONS: "halt_on_error=1",
           },
         });

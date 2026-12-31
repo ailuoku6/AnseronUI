@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import * as ts from "../typescript.mjs";
 /* Split a large TypeScript module into files by a manifest of top-level
  * declaration names, as a pure move.
  *
@@ -39,7 +38,8 @@ import * as ts from "../typescript.mjs";
  * so the same manifest applies to an edited copy of the module. */
 import { readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, posix } from "node:path";
-import { confine } from "./confine.mjs";
+import { createRequire } from "node:module";
+import { confine, confineHost } from "./confine.mjs";
 import { formatFiles } from "./format.mjs";
 
 const [command, configPath, ...flags] = process.argv.slice(2);
@@ -49,7 +49,7 @@ const flag = (name) => {
   return i >= 0 ? flags[i + 1] : undefined;
 };
 // --repo runs on another checkout (a temporary worktree); --tools names the
-// checkout whose node_modules supply typescript.
+// checkout whose node_modules supply typescript5.
 const repo = resolve(flag("--repo") ?? config.repo ?? process.cwd());
 // Every read and write stays inside the checkout, or for the manifest, the
 // config's directory (confine.mjs).
@@ -58,11 +58,13 @@ const configFiles = confine(dirname(resolve(configPath)));
 // The manifest path is relative to the config file.
 config.manifest = resolve(dirname(resolve(configPath)), flag("--manifest") ?? config.manifest);
 const toolsDir = resolve(flag("--tools") ?? config.repo ?? process.cwd());
+const require = createRequire(join(toolsDir, "package.json"));
+const ts = require("typescript5");
 const modulePath = join(repo, config.module);
 const moduleDir = dirname(modulePath);
 
 function parse(text, path = modulePath) {
-  return ts.parse(path, text);
+  return ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
 }
 
 /* ── extract ─────────────────────────────────────────────────────────── */
@@ -152,9 +154,23 @@ function inTypePosition(node) {
  * each declaration's references (local names and import bindings), each
  * marked type-only when every reference sits in a type position. */
 function analyze(text) {
-  checkout.check(join(repo, config.tsconfig));
-  const { source, checker, close } = ts.sourceProject(modulePath, text);
-  try {
+  const sf = parse(text);
+  const host = confineHost(ts.createCompilerHost({}), checkout);
+  const tsconfigPath = join(repo, config.tsconfig);
+  checkout.check(tsconfigPath);
+  const tsconfig = ts.getParsedCommandLineOfConfigFile(
+    tsconfigPath,
+    {},
+    { ...confineHost(ts.sys, checkout), onUnRecoverableConfigFileDiagnostic: () => {} },
+  );
+  const options = { ...tsconfig.options, noEmit: true };
+  const realGet = host.getSourceFile;
+  host.getSourceFile = (fileName, lang, ...rest) =>
+    resolve(fileName) === modulePath ? sf : realGet.call(host, fileName, lang, ...rest);
+  const program = ts.createProgram([modulePath], options, host);
+  const checker = program.getTypeChecker();
+  const source = program.getSourceFile(modulePath);
+
   const imports = new Map(); // binding name -> { decl, spec, kind, typeOnly }
   const statements = [];
   for (const st of source.statements) {
@@ -221,7 +237,7 @@ function analyze(text) {
           let sym = checker.getSymbolAtLocation(node);
           if (ts.isShorthandPropertyAssignment(parent))
             sym = checker.getShorthandAssignmentValueSymbol(parent);
-          const decl = sym?.declarations?.[0]?.resolve();
+          const decl = sym?.declarations?.[0];
           if (decl && decl.getSourceFile() === source) {
             const typePos = inTypePosition(node);
             let target;
@@ -255,7 +271,6 @@ function analyze(text) {
     s.refs = refs;
   }
   return { source, statements, imports };
-  } finally { close(); }
 }
 
 /* ── plan ────────────────────────────────────────────────────────────── */

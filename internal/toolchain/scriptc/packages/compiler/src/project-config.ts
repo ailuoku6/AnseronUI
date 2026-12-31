@@ -14,7 +14,9 @@
  *       "zod": { "shapes": false }       // no shape-inference overlay
  *     },
  *     "nodeIslands": { "auto": true, "modules": ["src/plugins/*.ts"] },
+ *     "strict": true,                    // performance findings fail a build
  *     "wasm": ["build/module.wasm"],
+ *     "source": true,                    // installed elsewhere: program source
  *     "typePatches": {                   // frontend/type-patches/layer.ts
  *       "commander@^15.0.0": {
  *         "declarations": { "HelpContext.helpWidth": "| undefined" }
@@ -68,7 +70,9 @@ export interface NodeIslandsSetting {
   speculativeStart: boolean;
   /** Environment variables whose build-time values a deferred island
    * module's boot guards may record in the executable (snapshot.ts). A
-   * deferred load that reads any other variable stays eager. */
+   * load that reads any other variable that is set at build time stays
+   * eager. A variable that is unset at build time needs no listing: its
+   * guard records only that it was unset. */
   publicEnv: string[];
 }
 
@@ -105,6 +109,9 @@ export interface ProjectConfig {
   manifestText: string | null;
   packages: Map<string, PackageSetting>;
   nodeIslands: NodeIslandsSetting;
+  /** `scriptc.strict`: turn performance diagnostics and Node island use
+   * into build errors, as `--strict` does. */
+  strict: boolean;
   /** `scriptc.wasm`: module paths, resolved against the manifest. */
   wasm: string[];
   /** `scriptc.typePatches`, in manifest order. */
@@ -169,6 +176,7 @@ export function emptyProjectConfig(): ProjectConfig {
     manifestText: null,
     packages: new Map<string, PackageSetting>(),
     nodeIslands: defaultNodeIslands(),
+    strict: false,
     wasm: [],
     typePatches: [],
     localFiles: [],
@@ -219,6 +227,13 @@ export function parseProjectConfig(manifest: string, text: string): ProjectConfi
       }),
     );
   };
+
+  // `source` is a package's own declaration that its files are program
+  // sources when another program installs it (frontend/resolve.ts,
+  // isSourcePackagePath). The project's own files already are.
+  const source = root["source"];
+  if (source !== undefined && typeof source !== "boolean")
+    problem(["source"], `must be true or false, not ${shown(source)}`, "use a boolean");
 
   const packages = root["packages"];
   if (packages !== undefined) {
@@ -380,6 +395,13 @@ export function parseProjectConfig(manifest: string, text: string): ProjectConfi
         else setting.nodeVersion = v;
       }
     }
+  }
+
+  const strict = root["strict"];
+  if (strict !== undefined) {
+    if (typeof strict !== "boolean")
+      problem(["strict"], `must be true or false, not ${shown(strict)}`, `write "strict": true`);
+    else config.strict = strict;
   }
 
   const patches = root["typePatches"];

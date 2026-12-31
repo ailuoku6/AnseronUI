@@ -1,27 +1,49 @@
+import { callbackTakesEveryArgument } from "../callback-arg.js";
 import { widensReducedRecords } from "../function-returns.js";
 import { keyedHelperName } from "../stable-names.js";
 import { isDateJsonSource } from "./dates.js";
+import { isPerfEntryType } from "./performance.js";
+import { isX509Type, x509ToString } from "./x509.js";
 import { dynUndefinedExpr, varRef } from "../../../ir/build.js";
 import { InternalCompilerError } from "../../../errors.js";
 import * as ts from "../../ts7/adapter.js";
+import { withoutParentheses } from "../../outer-expressions.js";
 import { type Lowerer } from "../lowerer.js";
+import { recordDeclaresToJson } from "../json-walk.js";
+
+/** Whether `node`, seen through parentheses and a non-null assertion, is an
+ * ELEMENT read whose lowered value keeps an absent (undefined) arm the
+ * checker's type does not name: the read whose runtime value the JSON
+ * lowering serializes (undefined at the root, dropped in an object). A call
+ * or a plain property read keeps its declared type and its fence. */
+function runtimeOptionalRead(lowerer: Lowerer, node: ts.Expression, value: IrExpr): boolean {
+  let read = node;
+  while (ts.isParenthesizedExpression(read) || ts.isNonNullExpression(read)) read = read.expression;
+  return (
+    ts.isElementAccessExpression(read) &&
+    lowerer.isRuntimeOptionalOrigin(read) &&
+    lowerer.bareUndefinedArmedUnion(value.type)
+  );
+}
 import { locOf } from "../../program.js";
 import {
   isJsonStringifyDynamicType,
+  isJsonStringifyRuntimeScalarType,
   BOOL,
   DYN,
   type IrType,
   classDynViewSupported,
   isClassOwnEnumerableFieldName,
   isDynTypedRefType,
+  isLiveDynRefType,
   type IrExpr,
+  type IrStmt,
   STRING,
   type SrcLoc,
   canBoxFuncIntoDyn,
   isUnitType,
 } from "../../../ir/ir.js";
 import { optionalStringTags } from "./arguments.js";
-import { constituentTypes } from "../../ts7/checker.js";
 
 /** JSON parse produces checked-dynamic data; a native reviver walks it
  * bottom-up before any checked cast. Stringify without a callback keeps
@@ -103,6 +125,10 @@ export function lowerJsonMethodCall(
         narrowed &&
         !isUnitType(narrowed) &&
         narrowed.kind !== "void" &&
+        // A runtime-optional read (an absent dictionary key, an empty array
+        // slot) can still BE the absent arm at run time: narrowing to the
+        // checker's type would throw where Node serializes the absence.
+        !runtimeOptionalRead(lowerer, argNode, value) &&
         !widensReducedRecords(lowerer, narrowed, value.type)
       ) {
         const helper =
@@ -111,6 +137,19 @@ export function lowerJsonMethodCall(
             : lowerer.narrowedArmHelper(value.type.unionId, narrowed, loc);
         if (helper) value = { kind: "call", callee: helper, args: [value], type: narrowed, loc };
       }
+    }
+    // A performance entry serializes through its toJSON, and the fields
+    // that answers depend on the entry's runtime class: a resource entry
+    // carries its timing fields and no detail, while a mark or measure
+    // carries detail. The static type does not say which class a value is
+    // (a PerformanceEntry-typed value can be either), so the record or the
+    // array crosses to the runtime walker, which runs the entry
+    // prototype's toJSON.
+    if (
+      (value.type.kind === "record" && isPerfEntryType(lowerer, value.type)) ||
+      (value.type.kind === "array" && isPerfEntryType(lowerer, value.type.elem))
+    ) {
+      value = { kind: "dynFrom", value, type: DYN, loc };
     }
     const replacer = call.arguments.nodes[1];
     if (replacer && !jsonNullishArgument(lowerer, replacer)) {
@@ -160,8 +199,32 @@ export function lowerJsonMethodCall(
         loc,
       };
     }
+    // An X509Certificate serializes through its toJSON, which answers its
+    // PEM: the JSON text is that string's (a root string takes no
+    // indentation).
+    if (isX509Type(lowerer, value.type))
+      return { kind: "jsonStringify", value: x509ToString(value, loc), type: STRING, loc };
     const optionalString = lowerOptionalStringifyRoot(lowerer, value, indent, loc);
     if (optionalString) return optionalString;
+    // A null root is the text "null" (Node never writes its unit literal
+    // through the typed serializer, which rejects a bare unit).
+    if (value.type.kind === "nullT")
+      return constantStringifyRoot(
+        lowerer,
+        call,
+        value,
+        { kind: "strLit", value: "null", type: STRING, loc },
+        loc,
+      );
+    const maybeUndefined = lowerMaybeUndefinedStringifyRoot(
+      lowerer,
+      value,
+      indent,
+      loc,
+      argNode,
+      call,
+    );
+    if (maybeUndefined) return maybeUndefined;
     // A program class instance whose class (or a base) declares toJSON:
     // JSON.stringify serializes whatever toJSON(key) returns, so the
     // instance crosses into the runtime walker, which calls the hook
@@ -170,6 +233,20 @@ export function lowerJsonMethodCall(
       value.type.kind === "object" &&
       lowerer.findMethodOn(lowerer.classes.get(value.type.className) ?? null, "toJSON") !== null &&
       lowerer.dynConvertible(value.type);
+    // A record that declares toJSON is serialized by the runtime walker for
+    // the same reason: the method runs with the record as receiver, and the
+    // value it answers is what gets serialized. Its other methods stay
+    // function-valued properties, which Node omits.
+    const toJsonRecord = recordDeclaresToJson(lowerer, value.type);
+    if (toJsonRecord && !lowerer.dynConvertible(value.type)) {
+      lowerer.unsupported(
+        "SC1090",
+        argNode,
+        `JSON.stringify of '${lowerer.fmt(value.type)}' values ` +
+          `(the record declares toJSON, which must be called, and the value cannot cross ` +
+          `into the checked-dynamic boundary)`,
+      );
+    }
     // A Buffer serializes through its toJSON ({ type: "Buffer", data }), and
     // another typed array as an object keyed by index: the runtime walker
     // tells them apart by the box.
@@ -178,7 +255,13 @@ export function lowerJsonMethodCall(
       value.type.kind === "dyn" ||
       value.type.kind === "bytes" ||
       toJsonClass ||
+      toJsonRecord ||
       isJsonStringifyDynamicType(
+        value.type,
+        (id) => lowerer.shapes.get(id),
+        (id) => lowerer.unions.get(id),
+      ) ||
+      isJsonStringifyRuntimeScalarType(
         value.type,
         (id) => lowerer.shapes.get(id),
         (id) => lowerer.unions.get(id),
@@ -196,14 +279,18 @@ export function lowerJsonMethodCall(
       }
       // Keep the original containers live while the runtime visits them:
       // a toJSON callback can mutate a later field, and shared/cyclic
-      // references must retain their identities throughout traversal.
+      // references must retain their identities throughout traversal. A
+      // union of scalars only (`bigint | number`, `symbol | string`) holds
+      // no container: it converts by value.
       const boxed: IrExpr =
         value.type.kind === "dyn"
           ? value
           : {
               kind: "dynFrom",
               value,
-              ...(value.type.kind === "url" ? {} : { liveRef: true }),
+              ...(isLiveDynRefType(value.type, (id) => lowerer.unions.get(id))
+                ? { liveRef: true }
+                : {}),
               type: DYN,
               loc,
             };
@@ -215,31 +302,18 @@ export function lowerJsonMethodCall(
         loc,
       };
       // A dyn root can serialize to undefined (undefined, a function, a
-      // symbol). Where the program can observe that (jsonResultObserved),
-      // keep the actual undefined; elsewhere the dyn-root string ABI
-      // stays, whose undefined result prints the same text.
-      return (value.type.kind === "dyn" || toJsonClass) && !jsonResultObserved(lowerer, call)
+      // symbol). The result keeps the actual undefined unless every use
+      // reads it as the text "undefined" (jsonResultTextOnly); those keep
+      // the dyn-root string ABI.
+      return (value.type.kind === "dyn" || toJsonClass || toJsonRecord) &&
+        jsonResultTextOnly(lowerer, call)
         ? { kind: "toString", operand: raw, type: STRING, loc }
         : { kind: "dynCheck", value: raw, type: lowerer.withUndefinedArm(STRING), loc };
     }
 
     if (!lowerer.jsonStringifySafe(value.type)) {
-      // Bare undefined-armed unions get their own wording: Node's
-      // stringify of bare undefined is not a string at all — per-type
-      // serialization cannot match that exactly, so the fence is
-      // deliberate, not a gap. (Undefined-armed RECORD FIELDS pass the
-      // fence: the field drops from the output, exactly Node.)
-      if (lowerer.bareUndefinedArmedUnion(value.type)) {
-        lowerer.unsupported(
-          "SC1090",
-          argNode,
-          `JSON.stringify of '${lowerer.fmt(value.type)}' values ` +
-            `(Node's stringify of bare undefined is not a string at all — ` +
-            `narrow with '!== undefined' first, model absence with a null arm, ` +
-            `or use an optional record field ('{ a?: string }'), which drops ` +
-            `from the output like Node's)`,
-        );
-      }
+      // Maybe-undefined roots took the walker above; everything left has no
+      // serializer at all.
       lowerer.unsupported(
         "SC1090",
         argNode,
@@ -252,6 +326,110 @@ export function lowerJsonMethodCall(
     return node;
   }
   return null; // unknown members are tsc errors before lowering
+}
+
+/** True when a lowered type's value may be undefined at run time: the
+ * undefined type itself, or a union with an undefined arm. */
+export function jsonTypeMaybeUndefined(lowerer: Lowerer, t: IrType): boolean {
+  // A call to a function declared to return undefined lowers to the void
+  // type: its value is undefined, Node's stringify of it is not a string.
+  if (t.kind === "undefinedT" || t.kind === "void") return true;
+  if (t.kind !== "union") return false;
+  const def = lowerer.unions.get(t.unionId);
+  return def !== undefined && def.arms.some((arm) => arm.kind === "undefinedT");
+}
+
+/** True when a `JSON.stringify` root expression's checker type may be
+ * undefined at run time: a bare undefined, a union with an undefined arm,
+ * the dynamic boundary, an untyped JavaScript value, or a class whose
+ * toJSON can answer undefined. */
+export function jsonStringifyRootMaybeUndefined(lowerer: Lowerer, root: ts.Expression): boolean {
+  const type = lowerer.typeOf(root);
+  const mapped = lowerer.mapTypeOf(type);
+  if (mapped === null) return (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
+  if (mapped.kind === "dyn") return true;
+  if (jsonTypeMaybeUndefined(lowerer, mapped)) return true;
+  return (
+    mapped.kind === "object" &&
+    lowerer.findMethodOn(lowerer.classes.get(mapped.className) ?? null, "toJSON") !== null
+  );
+}
+
+/** A `JSON.stringify` root that may be undefined: Node answers undefined
+ * for it (JSON.stringify(undefined) is not a string at all), so the runtime
+ * walker carries the missing root through and the result keeps the
+ * undefined arm instead of being narrowed to the lib type's string. */
+function lowerMaybeUndefinedStringifyRoot(
+  lowerer: Lowerer,
+  value: IrExpr,
+  indent: string,
+  loc: SrcLoc,
+  argNode: ts.Expression,
+  call: ts.CallExpression,
+): IrExpr | null {
+  if (value.type.kind === "undefinedT" || value.type.kind === "void") {
+    const missing = lowerer.wrappedUndefined(lowerer.withUndefinedArm(STRING), loc);
+    if (!missing)
+      throw new InternalCompilerError("JSON.stringify of undefined needs an undefined arm");
+    return constantStringifyRoot(lowerer, call, value, missing, loc);
+  }
+  if (!jsonTypeMaybeUndefined(lowerer, value.type)) return null;
+  if (!lowerer.dynConvertible(value.type)) {
+    lowerer.unsupported(
+      "SC1090",
+      argNode,
+      `JSON.stringify of '${lowerer.fmt(value.type)}' values ` +
+        `(the value may be undefined and cannot cross into the checked-dynamic boundary)`,
+    );
+  }
+  // A record, array or class root stays a live reference while the walker
+  // visits it: a toJSON hook can mutate a later field, as in Node. A union
+  // of scalars only holds no container and converts by value.
+  const boxed: IrExpr = {
+    kind: "dynFrom",
+    value,
+    ...(isLiveDynRefType(value.type, (id) => lowerer.unions.get(id))
+      ? { liveRef: true as const }
+      : {}),
+    type: DYN,
+    loc,
+  };
+  const raw: IrExpr = {
+    kind: "libCall",
+    fn: "json.stringifyReplacer",
+    args: [boxed, dynUndefinedExpr(loc), { kind: "strLit", value: indent, type: STRING, loc }],
+    type: DYN,
+    loc,
+  };
+  return { kind: "dynCheck", value: raw, type: lowerer.withUndefinedArm(STRING), loc };
+}
+
+/** A root whose answer is fixed by its value still evaluates every argument
+ * expression, in source order: Node runs the root's own expression (a
+ * `(f(), null)` operand keeps its call) and the replacer/space expressions
+ * before the serializer can answer. */
+function constantStringifyRoot(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+  rootValue: IrExpr | null,
+  result: IrExpr,
+  loc: SrcLoc,
+): IrExpr {
+  const stmts: IrStmt[] = [];
+  call.arguments.nodes.forEach((node, index) => {
+    const value = index === 0 && rootValue !== null ? rootValue : lowerer.lowerExpr(node);
+    for (const stmt of evalOnlyStmts(value)) stmts.push(stmt);
+  });
+  return stmts.length === 0 ? result : { kind: "seqExpr", stmts, result, type: result.type, loc };
+}
+
+/** The statements that evaluate `value` for its effects alone: a unit or a
+ * sequence ending in one contributes only its own effects (a bare unit
+ * literal is not a value the emitter may write). */
+function evalOnlyStmts(value: IrExpr): IrStmt[] {
+  if (value.kind === "unitLit") return [];
+  if (value.kind === "seqExpr") return [...value.stmts, ...evalOnlyStmts(value.result)];
+  return [{ kind: "exprStmt", expr: value, loc: value.loc }];
 }
 
 function lowerOptionalStringifyRoot(
@@ -315,104 +493,90 @@ function lowerOptionalStringifyRoot(
   return { kind: "call", callee: helper, args: [value], type: resultT, loc };
 }
 
-/** True when a `JSON.stringify` result is used where JavaScript can tell
- * undefined from the text "undefined": compared with undefined/null,
- * `typeof`, `??`, `?.`, truth tests, a return from a function declaring
- * an undefined result, or an unannotated local binding whose references
- * do one of these. The lib types say `string`, so other uses (concatenation,
- * printing, string parameters) cannot tell the difference. */
-function jsonResultObserved(lowerer: Lowerer, call: ts.CallExpression): boolean {
+/** True when no use of a `JSON.stringify` result can tell undefined from
+ * the text "undefined": the call is itself such a use (textOnlyUse), or it
+ * initializes an unannotated `const` or `let` binding whose every
+ * reference is one. The lib types say `string`, but the result is
+ * undefined for a root that is undefined, a function or a symbol; every
+ * other use (a comparison, `typeof`, a truth test, an array element, an
+ * argument, a return value, a field) keeps the actual undefined. */
+export function jsonResultTextOnly(lowerer: Lowerer, call: ts.CallExpression): boolean {
   let node: ts.Node = call;
   while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
-  if (observesUndefined(node as ts.Expression)) return true;
+  if (textOnlyUse(lowerer, node as ts.Expression)) return true;
   const parent = node.parent;
-  if (ts.isReturnStatement(parent)) {
-    let fn: ts.Node | undefined = parent.parent;
-    while (fn && !ts.isFunctionLike(fn)) fn = fn.parent;
-    const annotation = fn && ts.isFunctionLike(fn) ? fn.type : undefined;
-    if (!annotation) return false;
-    const type = lowerer.checker.getTypeAtLocation(annotation);
-    const parts = type.flags & ts.TypeFlags.Union ? constituentTypes(type) : [type];
-    return parts.some((part) => (part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Void)) !== 0);
-  }
-  // Module-scope bindings are globals whose slot type comes from the
-  // checker's `string`; only function- and block-scoped locals adopt the
-  // initializer's checked `string | undefined`.
   if (
     !ts.isVariableDeclaration(parent) ||
     parent.initializer !== node ||
     parent.type ||
     !ts.isIdentifier(parent.name) ||
-    (ts.isVariableDeclarationList(parent.parent) &&
-      ts.isVariableStatement(parent.parent.parent) &&
-      ts.isSourceFile(parent.parent.parent.parent))
+    !ts.isVariableDeclarationList(parent.parent) ||
+    !ts.isVariableStatement(parent.parent.parent) ||
+    (ts.getModifiers(parent.parent.parent) ?? []).some(
+      (modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword,
+    )
   )
     return false;
   const name = parent.name;
   const symbol = lowerer.checker.getSymbolAtLocation(name);
   if (!symbol) return false;
-  let scope: ts.Node = parent;
-  while (!ts.isBlock(scope.parent) && !ts.isSourceFile(scope.parent) && scope.parent)
-    scope = scope.parent;
-  let observed = false;
+  let textOnly = true;
   const visit = (current: ts.Node): void => {
-    if (observed) return;
+    if (!textOnly) return;
     if (ts.isIdentifier(current)) {
       if (
         current !== name &&
         current.text === name.text &&
         lowerer.checker.getSymbolAtLocation(current) === symbol &&
-        observesUndefined(current)
+        !textOnlyUse(lowerer, current)
       )
-        observed = true;
+        textOnly = false;
       return;
     }
     ts.forEachChild(current, visit);
   };
+  // The binding's references all lie in the block that declares it.
+  let scope: ts.Node = parent;
+  while (scope.parent && !ts.isBlock(scope.parent) && !ts.isSourceFile(scope.parent))
+    scope = scope.parent;
   visit(scope.parent ?? scope);
-  return observed;
+  return textOnly;
 }
 
-function observesUndefined(expr: ts.Expression): boolean {
+/** A use that reads undefined and the text "undefined" alike: a discarded
+ * value, a template span, a string literal's `+` operand, the argument of
+ * `String(...)`, or a console argument that no format specifier renders. */
+function textOnlyUse(lowerer: Lowerer, expr: ts.Expression): boolean {
   let node: ts.Node = expr;
   while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
   const parent = node.parent;
-  if (ts.isTypeOfExpression(parent)) return true;
-  if (ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken)
-    return true;
+  if (ts.isExpressionStatement(parent) || ts.isVoidExpression(parent)) return true;
+  if (ts.isTemplateSpan(parent)) return ts.isTemplateExpression(parent.parent);
+  const text = (other: ts.Node): boolean => {
+    while (ts.isParenthesizedExpression(other)) other = other.expression;
+    return (
+      ts.isStringLiteral(other) ||
+      ts.isNoSubstitutionTemplateLiteral(other) ||
+      ts.isTemplateExpression(other)
+    );
+  };
+  if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.PlusToken)
+    return text(parent.left === node ? parent.right : parent.left);
+  if (!ts.isCallExpression(parent) || !parent.arguments.nodes.includes(node as ts.Expression))
+    return false;
+  const callee = parent.expression;
+  if (ts.isIdentifier(callee))
+    return parent.arguments.nodes.length === 1 && lowerer.isStdlibGlobal(callee, "String");
   if (
-    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) &&
-    parent.expression === node &&
-    parent.questionDotToken
+    !ts.isPropertyAccessExpression(callee) ||
+    !ts.isIdentifier(callee.expression) ||
+    !lowerer.isStdlibGlobal(callee.expression, "console") ||
+    !["log", "error", "warn", "info", "debug"].includes(callee.name.text)
   )
-    return true;
-  if (
-    (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) &&
-    parent.expression === node
-  )
-    return true;
-  if (ts.isConditionalExpression(parent) && parent.condition === node) return true;
-  if (ts.isBinaryExpression(parent)) {
-    const op = parent.operatorToken.kind;
-    if (op === ts.SyntaxKind.QuestionQuestionToken) return parent.left === node;
-    if (op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.BarBarToken)
-      return parent.left === node;
-    if (
-      op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-      op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
-      op === ts.SyntaxKind.EqualsEqualsToken ||
-      op === ts.SyntaxKind.ExclamationEqualsToken
-    ) {
-      let other: ts.Node = parent.left === node ? parent.right : parent.left;
-      while (ts.isParenthesizedExpression(other)) other = other.expression;
-      return (
-        other.kind === ts.SyntaxKind.NullKeyword ||
-        (ts.isIdentifier(other) && other.text === "undefined") ||
-        ts.isVoidExpression(other)
-      );
-    }
-  }
-  return false;
+    return false;
+  // A leading string with a specifier formats the arguments after it.
+  const first = parent.arguments.nodes[0]!;
+  return first === node || !text(first) || !ts.getTextOfNode(first).includes("%");
 }
 
 /** True when a class field type holds a RegExp or a Promise outside a
@@ -451,7 +615,7 @@ function holdsUnwritable(lowerer: Lowerer, t: IrType, visiting: Set<string>): bo
  * a Promise, which the runtime JSON traversal cannot write. The traversal
  * reads class instances through that view, so such a class is refused at
  * compile time instead of throwing when the view is built or written. */
-function classFieldWithoutJsonView(
+export function classFieldWithoutJsonView(
   lowerer: Lowerer,
   t: IrType,
   visiting: Set<string>,
@@ -532,14 +696,22 @@ function lowerJsonCallback(
   role: "replacer" | "reviver",
 ): IrExpr {
   const callback = lowerer.lowerExpr(node);
-  if (callback.type.kind === "dyn") return callback;
+  // Node passes a reviver three arguments: the key, the value and the
+  // source context, which has no native form. A reviver that names two
+  // parameters cannot tell; one that takes every argument can, whatever
+  // type its value arrives as (held untyped by a constant, or lowered
+  // against the two-parameter signature), so it takes the refusal below.
+  const context = role === "reviver" && callbackTakesEveryArgument(lowerer, node);
+  if (callback.type.kind === "dyn" && !context) return callback;
   if (
+    !context &&
     role === "replacer" &&
     callback.type.kind === "array" &&
     lowerer.dynConvertible(callback.type)
   )
     return lowerer.coerceToExpected(callback, DYN);
   if (
+    !context &&
     callback.type.kind === "union" &&
     lowerer.dynConvertible(callback.type) &&
     lowerer.unions
@@ -555,6 +727,7 @@ function lowerJsonCallback(
   )
     return lowerer.coerceToExpected(callback, DYN);
   if (
+    !context &&
     callback.type.kind === "func" &&
     callback.type.params.length <= 2 &&
     (role !== "reviver" || (!callback.type.rest && !callback.type.argumentsAll)) &&
@@ -585,11 +758,9 @@ function stringifySpaceIndent(lowerer: Lowerer, call: ts.CallExpression): string
       "the serializer is type-directed — shape the value before stringifying",
     );
   if (call.arguments.nodes.length <= 1) return "";
-  const unwrap = (e: ts.Expression): ts.Expression =>
-    ts.isParenthesizedExpression(e) ? unwrap(e.expression) : e;
   const isUndefined = (e: ts.Expression): boolean => jsonNullishArgument(lowerer, e);
   if (call.arguments.nodes.length === 2) return "";
-  const space = unwrap(call.arguments.nodes[2]!);
+  const space = withoutParentheses(call.arguments.nodes[2]!);
   if (space.kind === ts.SyntaxKind.NullKeyword || isUndefined(space)) return "";
   if (ts.isNumericLiteral(space)) {
     const n = Number(space.text.replace(/_/g, ""));
@@ -599,7 +770,7 @@ function stringifySpaceIndent(lowerer: Lowerer, call: ts.CallExpression): string
   if (
     ts.isPrefixUnaryExpression(space) &&
     space.operator === ts.SyntaxKind.MinusToken &&
-    ts.isNumericLiteral(unwrap(space.operand))
+    ts.isNumericLiteral(withoutParentheses(space.operand))
   ) {
     return "";
   }

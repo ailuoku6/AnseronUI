@@ -173,7 +173,7 @@ void scr_pub_refuse(ScrPub *ctx, const char *message) {
 
 /* An emitted refusing walker: the static path is diagnostic only. */
 void scr_pub_refuse_at(ScrPub *ctx, const char *message, const char *detail) {
-  if (!ctx->refusal && getenv("SCRIPTC_PUBLISH_TRACE"))
+  if (!ctx->refusal && scr_getenv("SCRIPTC_PUBLISH_TRACE"))
     fprintf(stderr, "scriptc: publish refused %s\n", detail);
   scr_pub_refuse(ctx, message);
 }
@@ -216,8 +216,20 @@ static __attribute__((noinline)) void scr_pub_cref_elems(ScrArr *a, ScrPub *ctx,
 
 void scr_pub_arr(void *v, ScrPub *ctx, ScrPubFn elem) {
   ScrArr *a = v;
-  if (scr_arr_ext_of(a) && (scr_arr_ext_of(a)->props || scr_arr_ext_of(a)->metadata)) {
+  /* A stored prototype is mutable, refcounted state of this thread: a
+   * published array is shared across workers by pointer, so it is refused
+   * like the array's other out-of-line state. */
+  if (scr_arr_ext_of(a) &&
+      (scr_arr_ext_of(a)->props || scr_arr_ext_of(a)->metadata ||
+       scr_arr_ext_of(a)->prototype)) {
     scr_pub_refuse(ctx, "Cannot publish an array with non-index properties");
+    return;
+  }
+  /* An instance of a program class that extends Array keeps the class's own
+   * fields after the array header, and its class descriptor owns them; the
+   * shared array would expose and outlive that state. */
+  if (scr_arr_ext_of(a) && scr_arr_ext_of(a)->cls) {
+    scr_pub_refuse(ctx, "Cannot publish an Array subclass instance");
     return;
   }
   if (!scr_pub_mark(ctx, a, a->cyc != 0, SCR_PUB_KIND_ARRAY)) return;
@@ -249,7 +261,7 @@ void scr_pub_map(void *v, ScrPub *ctx, ScrPubFn key, ScrPubFn val) {
       : m->key_kind == SCR_MAP_KEY_DYN ? scr_pub_dyn_fn
       : m->key_kind == SCR_MAP_KEY_REF || m->key_kind == SCR_MAP_KEY_UNION_REF ||
               m->key_kind == SCR_MAP_KEY_BIGINT || m->key_kind == SCR_MAP_KEY_UNION_VALUE ||
-              m->key_kind == SCR_MAP_KEY_CLOSURE
+              m->key_kind == SCR_MAP_KEY_CLOSURE || m->key_kind == SCR_MAP_KEY_PROMISE
           ? key
           : NULL;
   ScrPubFn vfn = m->val_kind == SCR_MAP_VAL_REF || m->val_kind == SCR_MAP_VAL_CREF ? val : NULL;
@@ -438,7 +450,7 @@ void scr_publish(void *root, ScrPubFn fn) {
   ctx.refusal = NULL;
   int traced = atomic_load_explicit(&scr_pub_trace, memory_order_relaxed);
   if (traced < 0) {
-    traced = getenv("SCRIPTC_PUBLISH_TRACE") != NULL;
+    traced = scr_getenv("SCRIPTC_PUBLISH_TRACE") != NULL;
     atomic_store_explicit(&scr_pub_trace, traced, memory_order_relaxed);
   }
   bool trace = traced != 0;
@@ -530,12 +542,27 @@ void scr_throw_published_field(const char *prop, const char *owner) {
   scr_pub_throw("Cannot assign to read only property '%s' of object '#<%s>'", prop, owner);
 }
 
-bool scr_throw_published_array(int op, const ScrArr *a, double index, double n) {
-  return scr_array_frozen_error(op, a->len, index, n, 0);
+/* The emitted array guards: SCR_FROZEN_THREW after throwing, SCR_FROZEN_NOOP
+ * when the operation writes nothing (the receiver is the result), else
+ * SCR_FROZEN_RUN (scr_array.h). */
+int scr_throw_published_array(int op, const ScrArr *a, double index, double n) {
+  return scr_array_frozen_guard(op, a, a->len, index, n, 0);
 }
 
-bool scr_throw_published_array_range(int op, const ScrArr *a, double x, double y, double z) {
-  return scr_array_frozen_error(op, a->len, x, y, z);
+int scr_throw_published_array_range(int op, const ScrArr *a, double x, double y, double z) {
+  return scr_array_frozen_guard(op, a, a->len, x, y, z);
+}
+
+/* A sloppy-mode element write (op 0) or delete (op 5) on an array that was
+ * FROZEN is ignored: Node's [[Set]]/[[Delete]] answer false there and the
+ * caller's escape is the sloppy one. Every other operation — a mutating
+ * method, or an array that is only published — keeps throwing. */
+int scr_throw_published_array_sloppy(int op, const ScrArr *a, double index, double n) {
+  /* An element write (0), a delete (5) and a length store (3) on a FROZEN
+   * array answer false from Node's [[Set]]/[[Delete]]/length setter in
+   * sloppy code, so they are ignored; everything else keeps throwing. */
+  if ((op == 0 || op == 3 || op == 5) && scr_arr_frozen(a)) return SCR_FROZEN_NOOP;
+  return scr_array_frozen_guard(op, a, a->len, index, n, 0);
 }
 
 void scr_throw_published_collection(bool set) {

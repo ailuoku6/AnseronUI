@@ -16,7 +16,7 @@ test('Core stamp detects protocol, page, compiler and config changes without dep
     const config = { sourceDirs: ['examples/page'], pages: [{ source: 'examples/page/page.tsx' }] };
     write('anseronui.config.json', JSON.stringify(config));
     for (const path of [...androidCompilerInputs, 'scripts/stage-core.mjs', 'scripts/core-inputs.mjs', 'scripts/build-core.mjs', 'scripts/android-abi.mjs',
-      'internal/toolchain/build-library.mjs', 'internal/toolchain/async-embedding.patch', 'scripts/harmony-library.mjs', 'scripts/harmony-sdk.mjs',
+      'internal/toolchain/build-library.mjs', 'internal/toolchain/scriptc.vendor.json', 'internal/toolchain/async-embedding.patch', 'scripts/harmony-library.mjs', 'scripts/harmony-sdk.mjs',
       'internal/toolchain/harmony-api21.patch', 'packages/core/native/profile.json',
       'packages/core/native/framework.profile.json', 'packages/core/native/business.profile.json', 'scripts/prepare-compiler.mjs',
       'packages/core/native/split_bridge.c', 'scripts/lower-timers.mjs', 'packages/devtools/instrumentation/index.mjs',
@@ -40,9 +40,13 @@ test('Core stamp detects protocol, page, compiler and config changes without dep
     assert.equal(check().status, 0, 'Matching Core must be accepted');
     utimesSync(join(root, 'packages/protocol/src/index.ts'), new Date(0), new Date(0));
     assert.equal(coreFingerprint(root), original, 'Touching a file must not require rebuilding');
-    for (const path of [...androidCompilerInputs, 'packages/protocol/src/index.ts', 'examples/page/index.ts', 'packages/ui-compiler/src/index.ts', 'internal/toolchain/async-embedding.patch']) {
+    for (const path of [...androidCompilerInputs, 'packages/protocol/src/index.ts', 'examples/page/index.ts', 'packages/ui-compiler/src/index.ts', 'internal/toolchain/scriptc.vendor.json', 'internal/toolchain/async-embedding.patch']) {
       write(path, 'changed');
       assert.notEqual(coreFingerprint(root), original, path);
+      if (path.endsWith('scriptc.vendor.json')) {
+        assert.notEqual(frameworkFingerprint(root), framework);
+        assert.notEqual(businessFingerprint(root), business);
+      }
       const stale = check();
       assert.equal(stale.status, 1, 'Stale Core must stop the Xcode build');
       assert.match(stale.stderr, /npm run build:ios/);

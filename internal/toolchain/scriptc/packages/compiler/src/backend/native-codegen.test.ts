@@ -19,7 +19,18 @@ import {
   NativeCodegenError,
   validateNativeCodegenVersion,
 } from "./native-codegen.js";
-import { nativePartitionPaths, nativeProgramPartitions } from "./native-codegen-core.js";
+import {
+  cgroupReclaimableBytes,
+  failureText,
+  generatedDispatchOptFor,
+  nativeBuildPartitions,
+  nativeCodegenAvailableBytes,
+  nativeCodegenJobs,
+  nativeHelperFailureMessage,
+  nativePartitionPaths,
+  nativeProgramPartitions,
+} from "./native-codegen-core.js";
+import { nativeCodegenDiag } from "../diagnostics/diagnostic.js";
 import { nativeArtifactDependenciesStillMatch } from "./native-toolchain.js";
 import { LINUX_X64_GNU_TARGET, MACOS_ARM64_TARGET, WASM32_WASI_TARGET } from "./targets.js";
 import { compilerReleaseVersion } from "../library/sidecar.js";
@@ -34,10 +45,14 @@ async function fakePackage(
     protocol?: string;
     packageVersion?: string;
     emitFailure?: boolean;
+    emitExitStatus?: number;
+    emitSignal?: string;
+    emitStderr?: string;
     emptyOutput?: boolean;
     missingOutput?: boolean;
     changePackageDuringEmit?: boolean;
     profileReport?: string;
+    features?: string[];
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "scriptc-native-helper-test-"));
@@ -57,6 +72,7 @@ async function fakePackage(
     supported_targets: [MACOS_ARM64_TARGET.llvmTriple],
     default_target: MACOS_ARM64_TARGET.llvmTriple,
     data_layout: MACOS_ARM64_TARGET.dataLayout,
+    ...(options.features === undefined ? {} : { features: options.features }),
   });
   await writeFile(
     bin,
@@ -76,13 +92,19 @@ while [ "$#" -gt 0 ]; do
 done
 ${options.changePackageDuringEmit === true ? `printf '\\n' >> '${packageJson}'` : ""}
 ${
-  options.emitFailure === true
-    ? 'printf \'%s\\n\' \'{"ok":false,"code":"verification_failed","message":"bad module"}\' >&2; exit 1'
-    : options.emptyOutput === true
-      ? ': > "$output"'
-      : options.missingOutput === true
-        ? ":"
-        : 'for each in $outputs; do cp "$input" "$each"; done'
+  options.emitExitStatus !== undefined
+    ? `exit ${options.emitExitStatus}`
+    : options.emitSignal !== undefined
+      ? `kill -${options.emitSignal} $$`
+      : options.emitStderr !== undefined
+        ? `printf '%s\\n' '${options.emitStderr}' >&2; exit 1`
+        : options.emitFailure === true
+          ? 'printf \'%s\\n\' \'{"ok":false,"code":"verification_failed","message":"bad module"}\' >&2; exit 1'
+          : options.emptyOutput === true
+            ? ': > "$output"'
+            : options.missingOutput === true
+              ? ":"
+              : 'for each in $outputs; do cp "$input" "$each"; done'
 }
 ${options.profileReport === undefined ? "" : `printf '%s\\n' '${options.profileReport}'`}
 `,
@@ -108,6 +130,155 @@ function request(
     cacheRoot: join(root, "cache"),
   };
 }
+
+test("the release posture asks for the light dispatch level", () => {
+  expect(generatedDispatchOptFor(undefined)).toBe("light");
+  expect(generatedDispatchOptFor("release")).toBe("light");
+  expect(generatedDispatchOptFor("dev")).toBeUndefined();
+  expect(generatedDispatchOptFor("speed")).toBeUndefined();
+});
+
+test("a dispatch level reaches a helper that advertises it and keys the cache", async () => {
+  const pkg = await fakePackage({ features: ["dispatch-opt"] });
+  await emitNativeArtifact({
+    ...request(pkg.root, pkg.packageJson),
+    dispatchOpt: generatedDispatchOptFor("release"),
+  });
+  expect(await readFile(pkg.log, "utf8")).toContain("--dispatch-opt light");
+
+  // A speed build asks for no level: the option is absent, and the artifact
+  // is not the release cache entry (the helper runs again).
+  await emitNativeArtifact({
+    ...request(pkg.root, pkg.packageJson, join(pkg.root, "speed.o")),
+    dispatchOpt: generatedDispatchOptFor("speed"),
+  });
+  const calls = (await readFile(pkg.log, "utf8")).trim().split("\n");
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).not.toContain("--dispatch-opt");
+});
+
+test("caps codegen lanes by the memory available", () => {
+  const bytes = 512 * 1024 * 1024;
+  // A lane parses and optimizes one of the module's 64 partitions and may
+  // hold 16 times its 8 MB, or the 192 MB floor: 2 GB gives every thread a
+  // lane; dividing by the thread count instead would model 64 MB lanes and
+  // run a fraction of them.
+  expect(nativeCodegenJobs(bytes, 64, { availableBytes: 64 * 2 ** 30, parallelism: 8 })).toBe(8);
+  expect(nativeCodegenJobs(bytes, 64, { availableBytes: 2 * 2 ** 30, parallelism: 8 })).toBe(8);
+  // A few large partitions peak higher: two 256 MB partitions are 4 GB lanes,
+  // so a smaller host gives the build fewer of them.
+  expect(nativeCodegenJobs(bytes, 2, { availableBytes: 8 * 2 ** 30, parallelism: 8 })).toBe(1);
+  expect(nativeCodegenJobs(bytes, 2, { availableBytes: 16 * 2 ** 30, parallelism: 8 })).toBe(3);
+  expect(nativeCodegenJobs(bytes, 2, { availableBytes: 64 * 2 ** 30, parallelism: 8 })).toBe(8);
+  // An unoptimized build's lanes peak lower, and one partition compiles alone.
+  expect(
+    nativeCodegenJobs(bytes, 2, {
+      availableBytes: 8 * 2 ** 30,
+      parallelism: 8,
+      unoptimized: true,
+    }),
+  ).toBe(2);
+  expect(nativeCodegenJobs(bytes, 1, { availableBytes: 64 * 2 ** 30, parallelism: 8 })).toBe(1);
+});
+
+test("measures macOS memory by its physical memory", () => {
+  // macOS reports only free and inactive pages as available.
+  expect(nativeCodegenAvailableBytes(2 * 2 ** 30, 16 * 2 ** 30, "darwin")).toBe(16 * 2 ** 30);
+  // A host that reports more than its physical memory keeps that report.
+  expect(nativeCodegenAvailableBytes(32 * 2 ** 30, 16 * 2 ** 30, "darwin")).toBe(32 * 2 ** 30);
+  // Other hosts keep what the process measured: Linux without page cache its
+  // cgroup can reclaim, and any other platform.
+  expect(
+    nativeCodegenAvailableBytes(2 * 2 ** 30, 16 * 2 ** 30, "linux", { reclaimableBytes: 0 }),
+  ).toBe(2 * 2 ** 30);
+  expect(nativeCodegenAvailableBytes(2 * 2 ** 30, 16 * 2 ** 30, "win32")).toBe(2 * 2 ** 30);
+});
+
+test("counts the page cache a Linux cgroup can reclaim as available", () => {
+  const GB = 2 ** 30;
+  const measure = (measured: number, reclaimable: number, host: number) =>
+    nativeCodegenAvailableBytes(measured, 16 * GB, "linux", {
+      reclaimableBytes: reclaimable,
+      hostAvailableBytes: host,
+    });
+  // A warm cache inside a limited cgroup: the measured number leaves out the
+  // cache the kernel drops on demand, up to what the host has.
+  expect(measure(0.25 * GB, 5.5 * GB, 7.75 * GB)).toBe(5.75 * GB);
+  expect(measure(2 * GB, 9 * GB, 7.75 * GB)).toBe(7.75 * GB);
+  // Never less than what was measured.
+  expect(measure(8 * GB, 1 * GB, 7.75 * GB)).toBe(8 * GB);
+});
+
+test("reads the reclaimable page cache from the process's memory cgroup", () => {
+  const MB = 1024 * 1024;
+  const files = (entries: Record<string, string>) => (path: string) => entries[path];
+  // cgroup v2: inactive file pages, less those dirty or under writeback.
+  const v2 = files({
+    "/proc/self/cgroup": "0::/sandbox/task\n",
+    "/sys/fs/cgroup/sandbox/task/memory.stat": `anon ${8000 * MB}\nfile ${7000 * MB}\nactive_file ${2000 * MB}\ninactive_file ${5000 * MB}\nfile_dirty ${300 * MB}\nfile_writeback ${200 * MB}\n`,
+  });
+  expect(cgroupReclaimableBytes(v2)).toBe(4500 * MB);
+  // A container whose own path is hidden reads the root's.
+  const root = files({
+    "/proc/self/cgroup": "0::/\n",
+    "/sys/fs/cgroup/memory.stat": `inactive_file ${1000 * MB}\n`,
+  });
+  expect(cgroupReclaimableBytes(root)).toBe(1000 * MB);
+  // cgroup v1 names its totals.
+  const v1 = files({
+    "/proc/self/cgroup": "12:cpu,cpuacct:/a\n7:memory:/build\n",
+    "/sys/fs/cgroup/memory/build/memory.stat": `total_inactive_file ${3000 * MB}\ntotal_dirty ${500 * MB}\ntotal_writeback 0\n`,
+  });
+  expect(cgroupReclaimableBytes(v1)).toBe(2500 * MB);
+  // A hybrid host lists the v2 hierarchy (0::) beside v1 controllers; its
+  // memory is accounted by the v1 memory controller, whose stats count.
+  const hybrid = files({
+    "/proc/self/cgroup": "12:memory:/build\n4:cpu,cpuacct:/build\n0::/build\n",
+    "/sys/fs/cgroup/memory/build/memory.stat": `total_inactive_file ${3000 * MB}\ntotal_dirty ${500 * MB}\n`,
+  });
+  expect(cgroupReclaimableBytes(hybrid)).toBe(2500 * MB);
+  // A v1 memory controller whose stats cannot be read leaves the v2 hierarchy.
+  const unreadableV1 = files({
+    "/proc/self/cgroup": "12:memory:/build\n0::/build\n",
+    "/sys/fs/cgroup/build/memory.stat": `inactive_file ${800 * MB}\n`,
+  });
+  expect(cgroupReclaimableBytes(unreadableV1)).toBe(800 * MB);
+  // No cgroup, or files that cannot be read, reclaim nothing.
+  expect(cgroupReclaimableBytes(files({}))).toBe(0);
+  expect(cgroupReclaimableBytes(files({ "/proc/self/cgroup": "0::/x\n" }))).toBe(0);
+  // More dirty than inactive pages is no negative reclaim.
+  const dirty = files({
+    "/proc/self/cgroup": "0::/x\n",
+    "/sys/fs/cgroup/x/memory.stat": `inactive_file ${100 * MB}\nfile_dirty ${300 * MB}\n`,
+  });
+  expect(cgroupReclaimableBytes(dirty)).toBe(0);
+});
+
+test("reuses an artifact for the same module name from another directory", async () => {
+  const pkg = await fakePackage();
+  await emitNativeArtifact(request(pkg.root, pkg.packageJson));
+  // A second app's copy of the same code has a different absolute path but
+  // the same module source file name; only the directories differ, so the
+  // artifact is the same.
+  await emitNativeArtifact({ ...request(pkg.root, pkg.packageJson), sourcePath: "/other/app.ts" });
+  const calls = (await readFile(pkg.log, "utf8")).trim().split("\n");
+  expect(calls).toHaveLength(1);
+});
+
+test("does not reuse an artifact for the same module under another source name", async () => {
+  const pkg = await fakePackage();
+  await emitNativeArtifact(request(pkg.root, pkg.packageJson));
+  // The source file name is the module's source name and prefixes its
+  // local-function profile identities, so another name is another artifact.
+  const other = join(pkg.root, "other.o");
+  await emitNativeArtifact({
+    ...request(pkg.root, pkg.packageJson, other),
+    sourcePath: "/other/main.ts",
+  });
+  expect(await readFile(other, "utf8")).toContain("define i32 @answer");
+  const calls = (await readFile(pkg.log, "utf8")).trim().split("\n");
+  expect(calls).toHaveLength(2);
+});
 
 test("resolves the build host's platform helper", async () => {
   const pkg = await fakePackage();
@@ -344,9 +515,21 @@ test("reports a missing platform package as an actionable installation diagnosti
 });
 
 test.skipIf(process.platform === "win32")(
-  "reports unreadable or non-executable helper binaries as installation failures",
+  "repairs a writable helper binary installed without execute bits",
   async () => {
-    for (const mode of [0o111, 0o644]) {
+    const pkg = await fakePackage();
+    await chmod(pkg.bin, 0o644);
+    const output = join(pkg.root, "repaired.o");
+    await emitNativeArtifact(request(pkg.root, pkg.packageJson, output));
+    expect((await stat(pkg.bin)).mode & 0o111).not.toBe(0);
+    expect(await readFile(output, "utf8")).toContain("define i32 @answer");
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "reports an unreadable or read-only helper binary as an installation failure",
+  async () => {
+    for (const mode of [0o111, 0o444]) {
       const pkg = await fakePackage();
       await chmod(pkg.bin, mode);
       await expect(emitNativeArtifact(request(pkg.root, pkg.packageJson))).rejects.toMatchObject({
@@ -395,6 +578,39 @@ test("translates structured helper failures and preserves an existing output", a
   });
   expect(await readFile(output, "utf8")).toBe("caller artifact\n");
 });
+
+test.skipIf(process.platform === "win32")(
+  "reports the exit status of a helper that fails without a diagnostic",
+  async () => {
+    const pkg = await fakePackage({ emitExitStatus: 3 });
+    await expect(emitNativeArtifact(request(pkg.root, pkg.packageJson))).rejects.toMatchObject({
+      diagnosticCode: "SC3004",
+      message: expect.stringContaining("exit status 3"),
+    });
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "reports the signal that ended a helper that printed nothing",
+  async () => {
+    const pkg = await fakePackage({ emitSignal: "SEGV" });
+    await expect(emitNativeArtifact(request(pkg.root, pkg.packageJson))).rejects.toMatchObject({
+      diagnosticCode: "SC3004",
+      message: expect.stringContaining("signal SIGSEGV"),
+    });
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "reports what a helper printed when it ends without a diagnostic",
+  async () => {
+    const pkg = await fakePackage({ emitStderr: "dyld: Library not loaded: libLLVM.dylib" });
+    await expect(emitNativeArtifact(request(pkg.root, pkg.packageJson))).rejects.toMatchObject({
+      diagnosticCode: "SC3004",
+      message: expect.stringContaining("dyld: Library not loaded: libLLVM.dylib"),
+    });
+  },
+);
 
 test("rejects a successful helper that leaves an empty staged output", async () => {
   const pkg = await fakePackage({ emptyOutput: true });
@@ -480,6 +696,22 @@ test("program partitions follow module size and the host's threads", () => {
     "C:\\build.d\\program",
     "C:\\build.d\\program.part1",
   ]);
+});
+
+test("a dispatching build compiles the module whole", () => {
+  const kilobyte = 1024;
+  const megabyte = 1024 * kilobyte;
+  // A module's own text would divide, and the copies only add to it, but the
+  // copies and the functions they call stay one object so LLVM can inline
+  // between them.
+  expect(nativeBuildPartitions(4 * megabyte, { cpuDispatch: true })).toBe(1);
+  expect(nativeBuildPartitions(4 * megabyte, { cpuDispatch: true, unoptimized: true })).toBe(1);
+  // Every other build keeps the partitions of its size.
+  expect(nativeBuildPartitions(4 * megabyte, {})).toBe(nativeProgramPartitions(4 * megabyte));
+  expect(nativeBuildPartitions(4 * megabyte, { unoptimized: true })).toBe(
+    nativeProgramPartitions(4 * megabyte, true),
+  );
+  expect(nativeBuildPartitions(4 * megabyte, { singleObject: true })).toBe(1);
 });
 
 test("partitioned objects are emitted, cached and restored together", async () => {
@@ -636,3 +868,59 @@ test.skipIf(process.platform === "win32")(
     expect(await readFile(output, "utf8")).toContain("define i32 @answer");
   },
 );
+
+test("an error without a message names what failed and where it was thrown", () => {
+  class Refusal extends Error {
+    override name = "Refusal";
+  }
+  const unnamed = failureText(new Refusal());
+  expect(unnamed).toContain("internal compiler error (Refusal)");
+  expect(unnamed).toContain("native-codegen.test");
+  expect(failureText(new Error("the linker ran out of memory"))).toBe(
+    "the linker ran out of memory",
+  );
+  expect(failureText("not an error")).toBe("not an error");
+});
+
+test("a native-helper diagnostic never reports an empty message", () => {
+  for (const code of ["SC3002", "SC3003", "SC3004"] as const) {
+    const diagnostic = nativeCodegenDiag(code, "   ", "entry.ts");
+    expect(diagnostic.code).toBe(code);
+    expect(diagnostic.message.trim()).not.toBe("");
+  }
+  expect(nativeCodegenDiag("SC3004", "the helper wrote no object", "entry.ts").message).toBe(
+    "the helper wrote no object",
+  );
+});
+
+test("a helper diagnostic with a blank reason reports how the helper ended", () => {
+  // A native panic can answer its structured diagnostic with a code and an
+  // empty message. The build must still name the failure instead of ending
+  // the message at its colon.
+  const structured = nativeHelperFailureMessage({
+    message: "Command failed: scriptc-llvm-codegen emit",
+    code: 1,
+    stderr: '{"code":"emit_failed","message":""}',
+  });
+  expect(structured.code).toBe("emit_failed");
+  expect(structured.message.trim()).not.toBe("");
+  expect(structured.message).toContain("exit status 1");
+  expect(structured.message).toContain("gave no reason");
+  const signal = nativeHelperFailureMessage({
+    message: "Command failed: scriptc-llvm-codegen emit",
+    signal: "SIGKILL",
+    stderr: '{"message":"   "}',
+  });
+  expect(signal.message).toContain("signal SIGKILL");
+  expect(signal.message.trim()).not.toBe("");
+  // A structured message is still reported verbatim.
+  expect(
+    nativeHelperFailureMessage({ message: "Command failed", stderr: '{"message":"boom"}' }).message,
+  ).toBe("boom");
+});
+
+test("a non-Error thrown without text still names the internal failure", () => {
+  expect(failureText("")).toBe("internal compiler error (a non-Error value was thrown)");
+  expect(failureText("   ")).toBe("internal compiler error (a non-Error value was thrown)");
+  expect(failureText("plain text")).toBe("plain text");
+});

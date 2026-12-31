@@ -13,6 +13,11 @@
  *   projected alias instead;
  * - package-produced expressions (`S.parse(x)`, `r.data`) are wrapped in
  *   `(<expr> as __scriptc_decl_N)`, the boundary cast;
+ * - so is a call that selects one of several declared signatures where the
+ *   JavaScript body's inferred result holds more arms than the selected
+ *   signature declares (`weigh("3kg")` declared `number`, body `number |
+ *   string | undefined`): the cast is the checked extraction of the
+ *   declared arms;
  * - untyped parameters of user callbacks the package calls gain the alias.
  *
  * The lowering world is then rebuilt from the rewritten text, so the
@@ -26,8 +31,12 @@
  * other program is untouched (the zero-cost rule). See
  * scriptc-perf/results/design-decl-boundary/DESIGN.md. */
 
+import { RUNTIME_ERROR_CLASSES } from "../ir/ir.js";
 import * as ts from "./ts7/adapter.js";
+import { withoutParenthesesNonNullAwait } from "./outer-expressions.js";
 import { declarationSelector, originAt } from "./lowering/decl-origin.js";
+import { npmStaticPackageOfPath } from "./npm-static.js";
+import { isInstalledPackagePath } from "./resolve.js";
 
 /** Per user file, the origin (lowering/decl-origin.ts) of each boundary
  * cast in source order: the package declaration the cast's type comes
@@ -85,6 +94,16 @@ function castOrigin(checker: ts.TypeChecker, node: ts.Node, type: ts.Type): stri
  * recognizes boundary casts and parameters by it. */
 export const DECL_BOUNDARY_PREFIX = "__scriptc_decl_";
 
+/** Names of the iteration markers the projection emits. A marker wraps a
+ * package-produced iterable (`for await (const x of __scriptc_iter_0(src))`);
+ * its generated declaration gives the loop binding the declaration world's
+ * element type, and the lowering consumes the marker as its source. */
+export const DECL_ITER_PREFIX = "__scriptc_iter_";
+
+export function isDeclIterMarkerName(name: string): boolean {
+  return name.startsWith(DECL_ITER_PREFIX);
+}
+
 /** The generated declaration file's base name. */
 export const DECL_BOUNDARY_FILE = "__scriptc_decl_boundary__.d.ts";
 
@@ -139,8 +158,14 @@ function isPackageDeclarationFile(sf: ts.SourceFile | undefined): boolean {
   const f = sf.fileName.split("\\").join("/");
   // The TypeScript standard library ships inside node_modules too.
   if (/(^|\/)lib(\.[\w.-]+)?\.d\.ts$/.test(f) || f.startsWith("bundled:")) return false;
+  // scriptc's shipped declarations are compiler-owned code wherever scriptc
+  // is installed; an install under node_modules does not make them a
+  // package's declarations. A workspace source package registered as an
+  // npm-static package is a package too: its declarations type the same
+  // modules on disk (the declaration world resolves them already).
+  if (!isInstalledPackagePath(sf.fileName) && npmStaticPackageOfPath(sf.fileName) === null)
+    return false;
   return (
-    f.includes("/node_modules/") &&
     !f.includes("/node_modules/@types/node/") &&
     !f.includes("/node_modules/typescript/") &&
     !f.includes("/node_modules/@typescript/")
@@ -223,7 +248,10 @@ function declaredInUserFile(symbol: ts.Symbol | undefined): boolean {
     decls.length > 0 &&
     decls.every((d) => {
       const sf = ts.getSourceFileOfNode(d);
-      return !sf.isDeclarationFile && !sf.fileName.split("\\").join("/").includes("/node_modules/");
+      // scriptc's package shims are compiler-owned program code, wherever
+      // scriptc is installed: an install under node_modules does not make
+      // their declarations a package's.
+      return !sf.isDeclarationFile && !isInstalledPackagePath(sf.fileName);
     })
   );
 }
@@ -241,7 +269,13 @@ class TypePrinter {
   /** While set, printing registers no recursive alias (projectable()). */
   private dry = false;
 
-  constructor(private readonly checker: ts.TypeChecker) {}
+  constructor(
+    private readonly checker: ts.TypeChecker,
+    /** Whether a source file is one of TypeScript's own default libraries:
+     * the checker's answer, never the file name (a package may ship a file
+     * named lib.d.ts). */
+    private readonly isDefaultLib: (file: ts.SourceFile) => boolean = () => false,
+  ) {}
 
   /** Whether a type projects, without naming it in the generated file. */
   projectable(type: ts.Type): boolean {
@@ -269,6 +303,37 @@ class TypePrinter {
       this.declarations.push(`type ${name} = ${text};`);
     }
     return name;
+  }
+
+  /** Element mode: the type is an iteration element, whose non-data arms
+   * are checked per element rather than adopted. A runtime error class
+   * prints by name (the lowering checks it with instanceof against
+   * %Error and its peers) and a method member prints as a method
+   * signature (the lowering checks it as callable, keeping the receiver).
+   * Everything else that is not pure data still refuses. */
+  projectElement(type: ts.Type): string | null {
+    const was = this.elementMode;
+    this.elementMode = true;
+    try {
+      return this.project(type);
+    } finally {
+      this.elementMode = was;
+    }
+  }
+
+  private elementMode = false;
+
+  /** The printed arms of a type (its own print when it is no union), with
+   * null for an arm that is not pure data. Registers no alias. */
+  arms(type: ts.Type): (string | null)[] {
+    const was = this.dry;
+    this.dry = true;
+    try {
+      const parts = type.isUnionType() ? type.getTypes() : [type];
+      return parts.map((part) => (part.flags & ANYISH ? null : this.print(part, 1)));
+    } finally {
+      this.dry = was;
+    }
   }
 
   private print(type: ts.Type, depth: number): string | null {
@@ -336,6 +401,21 @@ class TypePrinter {
     return this.checker.getBaseTypes(target).every((base) => this.userInterface(base, seen));
   }
 
+  /** Whether a symbol is declared by the TypeScript standard library (a
+   * lib.*.d.ts or a bundled library), not by a package or a user file: the
+   * element-mode names for the global Error and Promise apply only there,
+   * never to a package type that merely shares the name. */
+  private isStandardLibrarySymbol(symbol: ts.Symbol): boolean {
+    const declarations = symbol.declarations ?? [];
+    return (
+      declarations.length > 0 &&
+      declarations.every((d) => {
+        const sf = ts.getSourceFileOfNode(d);
+        return this.isDefaultLib(sf) || sf.fileName.split("\\").join("/").startsWith("bundled:");
+      })
+    );
+  }
+
   private printObject(type: ts.Type, depth: number): string | null {
     const checker = this.checker;
     if (checker.isArrayType(type)) {
@@ -361,8 +441,41 @@ class TypePrinter {
     }
     const symbol = type.getSymbol();
     if (symbol !== undefined) {
+      // A runtime error class is a value the lowering checks by instanceof
+      // (`expected type Error at $, got object`).
+      if (
+        this.elementMode &&
+        (symbol.flags & ts.SymbolFlags.Class) !== 0 &&
+        this.isStandardLibrarySymbol(symbol) &&
+        RUNTIME_ERROR_CLASSES.has(`%${ts.symbolName(symbol)}`)
+      )
+        return ts.symbolName(symbol);
       if (symbol.flags & (ts.SymbolFlags.Class | ts.SymbolFlags.Function | ts.SymbolFlags.Method))
         return null;
+      // The lib's Error instance type is an interface; element mode names
+      // it for the instanceof check all the same.
+      if (
+        this.elementMode &&
+        (symbol.flags & ts.SymbolFlags.Interface) !== 0 &&
+        this.isStandardLibrarySymbol(symbol) &&
+        RUNTIME_ERROR_CLASSES.has(`%${ts.symbolName(symbol)}`)
+      )
+        return ts.symbolName(symbol);
+      // A Promise in an element position is the lowering's promise kind:
+      // the per-element check tests it is a promise and unwraps it.
+      if (
+        this.elementMode &&
+        ts.symbolName(symbol) === "Promise" &&
+        this.isStandardLibrarySymbol(symbol) &&
+        type.isTypeReference()
+      ) {
+        const [inner] = checker.getTypeArguments(type);
+        if (inner !== undefined) {
+          const text = this.print(inner, depth + 1);
+          if (text !== null) return `Promise<${text}>`;
+        }
+        return null;
+      }
       // Interfaces: only user-declared ones describe plain data reliably
       // (package and lib interfaces often describe class instances), and
       // only when every interface they extend is user-declared too: a user
@@ -370,11 +483,9 @@ class TypePrinter {
       // inherits members the package's own constructors create.
       if (symbol.flags & ts.SymbolFlags.Interface && !this.userInterface(type)) return null;
     }
-    if (
-      checker.getCallSignatures(type).length > 0 ||
-      checker.getConstructSignatures(type).length > 0
-    )
-      return null;
+    if (checker.getConstructSignatures(type).length > 0) return null;
+    if (checker.getCallSignatures(type).length > 0)
+      return this.elementMode ? this.printFunctionType(type, depth) : null;
     const memo = this.inProgress.get(type.id);
     if (memo !== undefined) {
       memo.name ??= `${DECL_BOUNDARY_PREFIX}r${type.id}`;
@@ -389,18 +500,24 @@ class TypePrinter {
       for (const prop of props) {
         const key = String(prop.escapedName);
         if (key.startsWith("__@")) continue; // symbol-keyed (brands)
-        if (
-          prop.flags &
-          (ts.SymbolFlags.Method | ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)
-        )
-          return null;
+        if (prop.flags & (ts.SymbolFlags.GetAccessor | ts.SymbolFlags.SetAccessor)) return null;
+        // A member name that is not an identifier (`"read-text"`) prints
+        // quoted or the generated declaration is not valid TypeScript.
+        const name = /^[A-Za-z_$][\w$]*$/.test(key) ? key : JSON.stringify(key);
+        if (prop.flags & ts.SymbolFlags.Method) {
+          if (!this.elementMode) return null;
+          const propType = checker.getTypeOfSymbol(prop);
+          const method = this.printMethodSignature(propType, name, depth);
+          if (method === null) return null;
+          members.push(method);
+          continue;
+        }
         const propType = checker.getTypeOfSymbol(prop);
         const optional = (prop.flags & ts.SymbolFlags.Optional) !== 0;
         let p = this.print(propType, depth + 1);
         if (p === null) return null;
         const readonly = (prop.checkFlags & READONLY_CHECK_FLAG) !== 0 || hasReadonlyModifier(prop);
         if (readonly) readonlyCount++;
-        const name = /^[A-Za-z_$][\w$]*$/.test(key) ? key : JSON.stringify(key);
         if (optional && !/\bundefined\b/.test(p)) p = `${p} | undefined`;
         members.push(`${readonly ? "readonly " : ""}${name}${optional ? "?" : ""}: ${p}`);
       }
@@ -422,6 +539,58 @@ class TypePrinter {
     } finally {
       this.inProgress.delete(type.id);
     }
+  }
+
+  /** `name(a: T): R` for a method member in element mode: the lowering
+   * checks the member is callable and keeps its receiver. Rest parameters
+   * and overload sets refuse (the check would have to pick a signature). */
+  private printMethodSignature(type: ts.Type, name: string, depth: number): string | null {
+    const signatures = this.checker.getSignaturesOfType(type, ts.SignatureKind.Call);
+    if (signatures.length !== 1) return null;
+    const params = this.printSignatureParams(signatures[0]!, depth);
+    if (params === null) return null;
+    const result = this.print(this.checker.getReturnTypeOfSignature(signatures[0]!), depth + 1);
+    if (result === null) return null;
+    return `${name}(${params}): ${result}`;
+  }
+
+  /** `(a: T) => R` for a function-typed member in element mode. */
+  private printFunctionType(type: ts.Type, depth: number): string | null {
+    const signatures = this.checker.getSignaturesOfType(type, ts.SignatureKind.Call);
+    if (signatures.length !== 1) return null;
+    const params = this.printSignatureParams(signatures[0]!, depth);
+    if (params === null) return null;
+    const result = this.print(this.checker.getReturnTypeOfSignature(signatures[0]!), depth + 1);
+    if (result === null) return null;
+    return `(${params}) => ${result}`;
+  }
+
+  private printSignatureParams(signature: ts.Signature, depth: number): string | null {
+    const out: string[] = [];
+    for (const param of signature.getParameters()) {
+      if (
+        (param.declarations ?? []).some((d) => ts.isParameter(d) && d.dotDotDotToken !== undefined)
+      )
+        return null;
+      const type = this.checker.getTypeOfSymbol(param);
+      const text = this.print(type, depth + 1);
+      if (text === null) return null;
+      // A signature parameter's OPTIONAL flag is not always set; its
+      // declaration's question token is, and its type carries undefined.
+      const optional =
+        (param.flags & ts.SymbolFlags.Optional) !== 0 ||
+        (param.declarations ?? []).some((d) => ts.isParameter(d) && d.questionToken !== undefined);
+      const paramName = ts.symbolName(param);
+      const name = /^[A-Za-z_$][\w$]*$/.test(paramName) ? paramName : "arg";
+      const spelled = optional
+        ? text
+            .split(" | ")
+            .filter((part) => part.trim() !== "undefined")
+            .join(" | ")
+        : text;
+      out.push(`${name}${optional ? "?" : ""}: ${spelled}`);
+    }
+    return out.join(", ");
   }
 }
 
@@ -533,11 +702,95 @@ function inTypeContext(node: ts.Node): boolean {
   return false;
 }
 
-function unwrapTransparent(node: ts.Expression): ts.Expression {
-  let e = node;
-  while (ts.isParenthesizedExpression(e) || ts.isNonNullExpression(e) || ts.isAwaitExpression(e))
-    e = e.expression;
-  return e;
+/** Whether the walk reads an expression's own type in the JavaScript world:
+ * considerExpr's gate, which needs no checker answer. The syntactic pass
+ * below selects the same nodes, so the batch it issues is exactly the walk's
+ * query list. */
+function readsExpressionType(node: ts.Node): boolean {
+  if (!ts.isExpression(node)) return false;
+  if (
+    !ts.isCallExpression(node) &&
+    !ts.isNewExpression(node) &&
+    !ts.isTaggedTemplateExpression(node) &&
+    !ts.isPropertyAccessExpression(node) &&
+    !ts.isElementAccessExpression(node) &&
+    !ts.isAwaitExpression(node) &&
+    !ts.isIdentifier(node)
+  )
+    return false;
+  if (inTypeContext(node) || isCallee(node) || isWriteTarget(node)) return false;
+  if (inOptionalChain(node)) return false;
+  const parent = node.parent;
+  if (parent !== undefined && ts.isExpressionStatement(parent)) return false;
+  if (
+    parent !== undefined &&
+    (ts.isImportSpecifier(parent) ||
+      ts.isImportClause(parent) ||
+      ts.isNamespaceImport(parent) ||
+      ts.isExportSpecifier(parent))
+  )
+    return false;
+  if (ts.isIdentifier(node))
+    if (parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === node)
+      return false;
+  return true;
+}
+
+/** The nodes the projection walk reads a type at, per world. */
+interface ProjectionTypeQueries {
+  js: ts.Node[];
+  decl: ts.Node[];
+}
+
+/** Collects the walk's type queries for one file pair, in walk order. The
+ * selection is syntactic — the same gates considerExpr and considerType
+ * apply before their first query — so it needs no checker answers: the
+ * expressions `readsExpressionType` admits, plus the heritage
+ * `ExpressionWithTypeArguments` an interface reads a type at. Parameter
+ * names are identifiers an untyped parameter's considerParam reads. The
+ * walk pairs a node with its twin and stops descending where the twins'
+ * children differ in count, and this pass mirrors that pairing. Type
+ * references are left out: their type comes from getTypeFromTypeNode, which
+ * the server answers one node per request. Reads the gates cannot see
+ * (an optional-chain receiver's type at a chained read) stay direct
+ * queries. */
+export function collectProjectionTypeQueries(
+  jsSf: ts.SourceFile,
+  declSf: ts.SourceFile,
+): ProjectionTypeQueries {
+  const queries: ProjectionTypeQueries = { js: [], decl: [] };
+  const visit = (jsNode: ts.Node, declNode: ts.Node): void => {
+    if (jsNode.kind !== declNode.kind) return;
+    if (ts.isTypeNode(jsNode) || ts.isExpressionWithTypeArguments(jsNode)) {
+      if (ts.isExpressionWithTypeArguments(jsNode)) {
+        // considerType reads a type at a heritage clause's expression of an
+        // interface only; every other form reads getTypeFromTypeNode.
+        const clause = jsNode.parent;
+        if (
+          clause !== undefined &&
+          ts.isHeritageClause(clause) &&
+          clause.parent !== undefined &&
+          ts.isInterfaceDeclaration(clause.parent)
+        ) {
+          queries.js.push(jsNode);
+          queries.decl.push(declNode);
+        }
+      }
+    } else {
+      // considerExpr gates on the JavaScript node and reads the twin at the
+      // same index, so one verdict selects both worlds' query.
+      if (readsExpressionType(jsNode)) {
+        queries.js.push(jsNode);
+        queries.decl.push(declNode);
+      }
+    }
+    const a = childrenOf(jsNode);
+    const b = childrenOf(declNode);
+    if (a.length !== b.length) return;
+    for (let i = 0; i < a.length; i++) visit(a[i]!, b[i]!);
+  };
+  visit(jsSf, declSf);
+  return queries;
 }
 
 /** Plans the projection for one program pair. Answers null when nothing
@@ -545,9 +798,19 @@ function unwrapTransparent(node: ts.Expression): ts.Expression {
 export function planDeclProjection(input: DeclProjectionInput): DeclProjection | null {
   const jsChecker = input.jsProgram.getTypeChecker();
   const declChecker = input.declProgram.getTypeChecker();
-  const printer = new TypePrinter(declChecker);
+  const printer = new TypePrinter(declChecker, (sf) => {
+    try {
+      return input.declProgram.isSourceFileDefaultLibrary(sf);
+    } catch {
+      return false;
+    }
+  });
   const plan: string[] = [];
   const edits = new Map<string, Edit[]>();
+  /** The marker declarations, one per iteration site (a `declare
+   * function` whose result names the projected element type). */
+  const iterDeclarations: string[] = [];
+  let iterSites = 0;
 
   const typeAt = (checker: ts.TypeChecker, node: ts.Node): ts.Type | null => {
     try {
@@ -607,6 +870,38 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
       return false;
     }
   };
+  const jsPrinter = new TypePrinter(jsChecker);
+  /** Whether a call selects one of several declared signatures whose result
+   * is some, and not all, of the arms the JavaScript world infers for the
+   * call. The JavaScript body's result is the union over every way the
+   * function is called; the declaration world's overload resolution chose
+   * one, which the body cannot say. The declared arms must all be data,
+   * and each must be an arm the body can return: a declared type the body
+   * does not hold at all is left to the body's own type. */
+  const selectsNarrowerResult = (
+    call: ts.Expression,
+    jsType: ts.Type,
+    declType: ts.Type,
+  ): boolean => {
+    if (!jsType.isUnionType()) return false;
+    let signatures = 0;
+    try {
+      if (ts.isCallExpression(call)) {
+        const callee = typeAt(declChecker, call.expression);
+        signatures = callee === null ? 0 : declChecker.getCallSignatures(callee).length;
+      } else if (ts.isNewExpression(call)) {
+        const callee = typeAt(declChecker, call.expression);
+        signatures = callee === null ? 0 : declChecker.getConstructSignatures(callee).length;
+      }
+    } catch {
+      return false;
+    }
+    if (signatures < 2) return false;
+    const declared = printer.arms(declType);
+    if (declared.some((arm) => arm === null || arm === "unknown")) return false;
+    const inferred = new Set(jsPrinter.arms(jsType));
+    return declared.every((arm) => inferred.has(arm)) && inferred.size > new Set(declared).size;
+  };
   const namesPackageSymbol = (node: ts.Node): boolean => {
     let found = false;
     const visit = (n: ts.Node): void => {
@@ -624,7 +919,13 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
   for (const file of input.userFiles) {
     const jsSf = input.jsProgram.getSourceFile(file);
     const declSf = input.declProgram.getSourceFile(file);
-    if (jsSf === undefined || declSf === undefined || jsSf.text !== declSf.text) continue;
+    // Both programs must have loaded the same content; nothing is taken from it here.
+    if (
+      jsSf === undefined ||
+      declSf === undefined ||
+      ts.carriedSourceText(jsSf) !== ts.carriedSourceText(declSf)
+    )
+      continue;
     const fileEdits: Edit[] = [];
     const fileOrigins: (string | null)[] = [];
     /** Candidate expressions (by js node) with their declared type, named
@@ -672,40 +973,96 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
       return true;
     };
 
+    /** Iterable expressions the projection wraps in a marker; considerExpr
+     * leaves them to that wrapper. */
+    const handledByIteration = new Set<ts.Node>();
+    /** Whether the declaration-world expression is produced by a package:
+     * a call or construction of a package function or class, a member read
+     * on a package value, or a binding imported from the package. */
+    const producedByPackage = (d: ts.Expression): boolean => {
+      if (ts.isCallExpression(d) || ts.isNewExpression(d)) {
+        const callee = d.expression;
+        const target = ts.isPropertyAccessExpression(callee) ? callee.name : callee;
+        return declaredInPackage(declSymbol(target));
+      }
+      if (ts.isPropertyAccessExpression(d)) return declaredInPackage(declSymbol(d.name));
+      // An index of a package value (`pkg.list[0]`): the package produces
+      // the container; the element type comes from the declaration world.
+      if (ts.isElementAccessExpression(d)) return declaredInPackage(declSymbol(d.expression));
+      if (ts.isIdentifier(d)) {
+        const raw = (() => {
+          try {
+            return declChecker.getSymbolAtLocation(d);
+          } catch {
+            return undefined;
+          }
+        })();
+        return (
+          raw !== undefined &&
+          (raw.flags & ts.SymbolFlags.Alias) !== 0 &&
+          declaredInPackage(resolveAlias(raw))
+        );
+      }
+      return false;
+    };
+    /** `for (const x of expr)` / `for await (const x of expr)` whose
+     * iterable a package produces: the declaration world types the loop
+     * BINDING as the element type, for every iterable shape. When that type
+     * projects, the iterable is wrapped in a generated marker whose
+     * declaration answers that element type, so the loop body narrows as
+     * tsc does. The lowering consumes the marker and iterates the wrapped
+     * expression unchanged. */
+    const considerLoop = (jsNode: ts.Node, declNode: ts.Node): void => {
+      if (!ts.isForOfStatement(jsNode) || !ts.isForOfStatement(declNode)) return;
+      if (handledByIteration.has(jsNode.expression)) return;
+      if (!producedByPackage(declNode.expression as ts.Expression)) return;
+      const list = declNode.initializer;
+      if (!ts.isVariableDeclarationList(list)) return;
+      const binding = list.declarations.nodes[0];
+      if (binding === undefined) return;
+      const elementType = typeAt(declChecker, binding.name);
+      if (elementType === null || isAnyish(elementType)) return;
+      // Element mode decides printability: a runtime class member and a
+      // method member are printable there and checked per element.
+      const alias = printer.projectElement(elementType);
+      if (alias === null) return;
+      const name = `${DECL_ITER_PREFIX}${iterSites++}`;
+      iterDeclarations.push(
+        jsNode.awaitModifier !== undefined
+          ? `declare function ${name}(source: AsyncIterable<unknown> | Iterable<unknown>): AsyncIterable<${alias}>;`
+          : `declare function ${name}(source: Iterable<unknown>): Iterable<${alias}>;`,
+      );
+      handledByIteration.add(jsNode.expression);
+      const start = ts.tokenStartOfNode(jsNode.expression);
+      fileEdits.push({ start, end: start, text: `${name}(` });
+      fileEdits.push({ start: jsNode.expression.end, end: jsNode.expression.end, text: ")" });
+      plan.push(
+        `${file}:${start}: iterate ${jsSf.text.slice(start, Math.min(jsNode.expression.end, start + 60)).replace(/\s+/g, " ")} as ${alias}`,
+      );
+    };
+
     const considerExpr = (jsNode: ts.Node, declNode: ts.Node): void => {
-      if (!ts.isExpression(jsNode)) return;
+      if (!readsExpressionType(jsNode)) return;
+      if (handledByIteration.has(jsNode)) return;
       const isCall =
         ts.isCallExpression(jsNode) ||
         ts.isNewExpression(jsNode) ||
         ts.isTaggedTemplateExpression(jsNode);
-      const isAccess =
-        ts.isPropertyAccessExpression(jsNode) || ts.isElementAccessExpression(jsNode);
-      const isAwait = ts.isAwaitExpression(jsNode);
-      if (!isCall && !isAccess && !isAwait && !ts.isIdentifier(jsNode)) return;
-      if (inTypeContext(jsNode) || isCallee(jsNode) || isWriteTarget(jsNode)) return;
-      if (inOptionalChain(jsNode)) return;
-      const parent = jsNode.parent;
-      if (parent !== undefined && ts.isExpressionStatement(parent)) return;
-      if (
-        parent !== undefined &&
-        (ts.isImportSpecifier(parent) ||
-          ts.isImportClause(parent) ||
-          ts.isNamespaceImport(parent) ||
-          ts.isExportSpecifier(parent))
-      )
-        return;
-      if (ts.isIdentifier(jsNode)) {
-        if (parent !== undefined && ts.isPropertyAccessExpression(parent) && parent.name === jsNode)
-          return;
-      }
       const jsType = typeAt(jsChecker, jsNode);
       if (jsType === null) return;
       // A typed JavaScript value crosses only where its object type lacks a
-      // member the declaration promises (missesDeclaredMembers).
+      // member the declaration promises (missesDeclaredMembers), or where a
+      // call selected a declared signature narrower than the body's result
+      // (selectsNarrowerResult).
       const typedJs = !isAnyish(jsType);
       if (typedJs) {
         const declType = typeAt(declChecker, declNode);
-        if (declType === null || !missesDeclaredMembers(jsType, declType)) return;
+        if (declType === null) return;
+        if (
+          !missesDeclaredMembers(jsType, declType) &&
+          !selectsNarrowerResult(declNode as ts.Expression, jsType, declType)
+        )
+          return;
       }
       // Package-produced?
       const d = declNode as ts.Expression;
@@ -741,7 +1098,7 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
           deferred.add(jsNode);
         }
       } else if (ts.isAwaitExpression(d)) {
-        const inner = unwrapTransparent(d.expression);
+        const inner = withoutParenthesesNonNullAwait(d.expression);
         produced =
           (ts.isCallExpression(inner) || ts.isPropertyAccessExpression(inner)) &&
           (declaredInPackage(
@@ -814,7 +1171,10 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
       try {
         const ctxFn = declChecker.getContextualType(declNode.parent as ts.Expression);
         if (ctxFn === undefined) return;
-        const sigs = declChecker.getCallSignatures(ctxFn);
+        // An optional member's contextual type carries `| undefined`, which
+        // has no call signatures as a union: the callback is typed by the
+        // function arm, as the checker itself types it.
+        const sigs = declChecker.getCallSignatures(declChecker.getNonNullableType(ctxFn));
         if (
           !sigs.some(
             (s) =>
@@ -857,6 +1217,7 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
       if (ts.isTypeNode(jsNode) || ts.isExpressionWithTypeArguments(jsNode)) {
         if (considerType(jsNode, declNode)) return;
       } else {
+        considerLoop(jsNode, declNode);
         considerParam(jsNode, declNode);
         considerExpr(jsNode, declNode);
       }
@@ -865,6 +1226,13 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
       if (a.length !== b.length) return;
       for (let i = 0; i < a.length; i++) walk(a[i]!, b[i]!);
     };
+    // The walk's own type reads, batched per world and only for the nodes the
+    // walk asks about: these files are managed (root discovery prefetched
+    // their symbols), so a miss would otherwise be one request per node, and
+    // a whole-file sweep would fetch positions the walk never reaches.
+    const queries = collectProjectionTypeQueries(jsSf, declSf);
+    jsChecker.prefetchTypeQueries(queries.js);
+    declChecker.prefetchTypeQueries(queries.decl);
     walk(jsSf, declSf);
 
     // Suppress candidates whose receiver chain another candidate types.
@@ -935,7 +1303,7 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
     /** A receiver that stays `any` after the rewrite: a package call whose
      * type does not project, or a user const bound to one. */
     const staysUntyped = (e: ts.Node): boolean => {
-      const u = unwrapTransparent(e as ts.Expression);
+      const u = withoutParenthesesNonNullAwait(e as ts.Expression);
       if (unprojected.has(u)) return true;
       if (!ts.isIdentifier(u)) return false;
       let sym: ts.Symbol | undefined;
@@ -954,7 +1322,7 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
         decl.parent !== undefined &&
         ts.isVariableDeclarationList(decl.parent) &&
         (decl.parent.flags & ts.NodeFlags.Const) !== 0 &&
-        unprojected.has(unwrapTransparent(decl.initializer))
+        unprojected.has(withoutParenthesesNonNullAwait(decl.initializer))
       );
     };
     for (const e of exprOrder) {
@@ -993,7 +1361,7 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
         const recv = receiverOf(e);
         if (
           recv !== null &&
-          (keptSet.has(unwrapTransparent(recv as ts.Expression)) || willBeTyped(recv))
+          (keptSet.has(withoutParenthesesNonNullAwait(recv as ts.Expression)) || willBeTyped(recv))
         )
           continue;
       }
@@ -1052,7 +1420,7 @@ export function planDeclProjection(input: DeclProjectionInput): DeclProjection |
   const declFile = `${input.outDir.split("\\").join("/")}/${DECL_BOUNDARY_FILE}`;
   const declText =
     "// Generated by scriptc: types projected from npm package declarations.\n" +
-    printer.declarations.join("\n") +
+    [...printer.declarations, ...iterDeclarations].join("\n") +
     "\n";
   return { files, declFile, declText, plan };
 }

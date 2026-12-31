@@ -249,6 +249,54 @@ describe.each(EMISSIONS)("library mode, %s emission", (emission) => {
     expect([...undef].filter((s) => loopish.test(s))).toEqual([]);
   });
 
+  /* ── K17: a split piece in a boxed union key ─────────────────────────────
+   * The piece's inferred `string | undefined` type is the key of a Map and
+   * the element of a Set. A library build represents that union as a tagged
+   * box (string-key unions are boxed there), so the piece local must hold
+   * the box; a streamed split cursor's raw string pointer would be read as
+   * a ScrUnion (memory unsafety). The loop therefore keeps the eager array
+   * when the piece's representation is a boxed union. */
+  test("K17: split pieces into boxed union keys", async () => {
+    const expected = "set: 2\nkey: 3\neach set: 2\nkept each: 8\nkept of: 8\n";
+    const plain = await buildLibrary("split-union-piece", emission);
+    const plainProbe = buildProbe("split-union-piece", plain.archive, plain.outDir);
+    const run = runProbe(plainProbe);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(expected);
+    if (process.platform === "linux") {
+      const sanitized = await buildLibrary("split-union-piece", emission, { sanitize: true });
+      const probe = buildProbe("split-union-piece", sanitized.archive, sanitized.outDir, {
+        sanitize: true,
+      });
+      const sanRun = runProbe(probe);
+      expect(sanRun.signal).toBeNull();
+      expect(sanRun.status).toBe(0);
+      expect(sanRun.stdout).toBe(expected);
+    }
+  });
+
+  /* ── K18: parseInt over a slice range in a library ────────────────────── */
+  test("K18: parseInt slices parse in place", async () => {
+    const expected = "total: 21\nwide: 42\nastral: 2\n";
+    const plain = await buildLibrary("parseint-slice", emission);
+    const plainProbe = buildProbe("parseint-slice", plain.archive, plain.outDir);
+    const run = runProbe(plainProbe);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(expected);
+    if (process.platform === "linux") {
+      const sanitized = await buildLibrary("parseint-slice", emission, { sanitize: true });
+      const probe = buildProbe("parseint-slice", sanitized.archive, sanitized.outDir, {
+        sanitize: true,
+      });
+      const sanRun = runProbe(probe);
+      expect(sanRun.signal).toBeNull();
+      expect(sanRun.status).toBe(0);
+      expect(sanRun.stdout).toBe(expected);
+    }
+  });
+
   /* ── K12: the npm posture's compile side ─────────────────────────────── */
 
   test("K12: an eligible npm package (and its own dep) compiles statically", async () => {
@@ -311,6 +359,19 @@ wrap empty: len 2 bytes 60 62
     expect(run.stdout).toBe(BUFFERS_EXPECTED);
   });
 
+  /* ── K16: dynamic constructor hooks in a library session ─────────────── */
+
+  test("K16: a library entry answers a dynamic constructor read", async () => {
+    const { archive, outDir } = await buildLibrary("dyn-constructors", emission);
+    const probe = buildProbe("dyn-constructors", archive, outDir);
+    const run = runProbe(probe);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe(`dyn-constructors ready
+ctor: DOMException
+`);
+  });
+
   /* ── K15: export facades — a re-exported function is an export ───────── */
 
   test("K15: re-export facades supply the entry's exports (Node order and state)", async () => {
@@ -359,6 +420,23 @@ version: sdk-1.0
         "|0123456789ABCDEF|Sep 27 16:33:52 2126 GMT|true|" +
         "7C:5F:CA:18:57:BF:BD:FC:67:AC:BD:21:1C:67:E8:C3:73:48:35:4E:4D:95:A8:2B:83:FF:E0:5A:E7:0A:97:A9\n",
     );
+  });
+
+  /* ── a deferred JavaScript refusal: the plain throw, no reporter ─────── */
+
+  test("a deferred refusal in a library throws without the stderr reporter", async () => {
+    const { archive, outDir } = await buildLibrary("deferred-fence", emission);
+    // An executable throws such a refusal through scr_deferred_fence.c,
+    // which a library archive does not carry: the archive must not name it.
+    const { defined, undef } = nmSymbols(archive);
+    expect(undef.has("scr_deferred_fence")).toBe(false);
+    expect(defined.has("scr_deferred_fence")).toBe(false);
+    const probe = buildProbe("deferred-fence", archive, outDir);
+    const run = runProbe(probe);
+    expect(run.signal).toBeNull();
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe("run: 5\nrun: 6\n");
+    expect(run.stderr).toBe("");
   });
 
   /* ── cstring: NUL-terminated text in, out, and through callbacks ─────── */
@@ -856,6 +934,40 @@ describe("K9: library-mode refusals", () => {
     );
   });
 
+  test("SC4005: process.features as a value", async () => {
+    // The flags object is a gated runtime unit no library archive carries,
+    // so the value form is refused by name instead of leaving the archive
+    // with an undefined symbol.
+    const diags = await refusal(
+      `export function f(): number { return "tls" in process.features ? 1 : 0; }\n`,
+      { exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }] },
+    );
+    expect(diags[0]!.code).toBe("SC4005");
+    expect(diags[0]!.message).toContain("process.features as a value");
+  });
+
+  test("SC4005: process.nextTick refuses instead of leaving an undefined scr_next_tick", async () => {
+    // process.nextTick lowers to scr_next_tick in scr_async.c, which a sync
+    // library archive does not link. Before the gate named it, the graph
+    // passed async_free and the archive carried an undefined reference that
+    // only failed at the embedder's link. Refuse it at compile time.
+    const diags = await refusal(
+      `process.nextTick(() => console.log("t"));\nexport function f(): number { return 1; }\n`,
+      { exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }] },
+    );
+    expect(diags[0]!.code).toBe("SC4005");
+    expect(diags[0]!.message).toContain("process.nextTick");
+  });
+
+  test("SC4005: an imported nextTick refuses too", async () => {
+    const diags = await refusal(
+      `import { nextTick } from "node:process";\nnextTick(() => console.log("t"));\nexport function f(): number { return 1; }\n`,
+      { exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }] },
+    );
+    expect(diags[0]!.code).toBe("SC4005");
+    expect(diags[0]!.message).toContain("process.nextTick");
+  });
+
   test("SC4007: a generic export", async () => {
     const diags = await refusal(
       `export function id<T>(x: T): T { return x; }\nconsole.log(id(1));\n`,
@@ -1192,19 +1304,21 @@ describe.each(EMISSIONS)("K14: determinism fences, %s emission", (emission) => {
   });
 
   test("a code-keyed teachings entry rides a non-fence refusal as the attributed note", async () => {
+    // The surface is the refusal the static tier makes in every environment: a locale call now lowers
+    // through the ICU-enabled runtime pack, where the graph-wide async_free gate (SC4005) answers instead.
     const diags = await refusal(
-      `export function f(): number { return (1234.5).toLocaleString("de-DE").length; }\n`,
+      `import { createRequire } from "node:module";\nexport function f(): number { return createRequire("/x") === undefined ? 0 : 1; }\n`,
       {
         exports: [{ export: "f", symbol: "kx_f", params: [], returns: "f64" }],
         determinism: {
-          teachings: { SC2020: "locale comes from the host; never infer it in a core" },
+          teachings: { SC2020: "module state is the host's; request it as an effect" },
         },
       },
       emission,
     );
     expect(diags[0]!.code).toBe("SC2020");
     expect(diags[0]!.note).toBe(
-      "from the 'refusal-fixture' profile: locale comes from the host; never infer it in a core",
+      "from the 'refusal-fixture' profile: module state is the host's; request it as an effect",
     );
   });
 

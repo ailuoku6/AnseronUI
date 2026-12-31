@@ -13,6 +13,7 @@ import { InternalCompilerError } from "../../errors.js";
  * their runtime prefixes ahead of user fields. */
 import type { IrClassDef, IrFunction, IrModule, IrType, IrUnionDef } from "../../ir/ir.js";
 import {
+  isDynTypedRefType,
   isRefCounted,
   RUNTIME_EMITTER_CLASS,
   RUNTIME_EVENT_CLASS,
@@ -42,6 +43,7 @@ import { cycTypeDescriptor, emitObjectAlloc, emitObjectFree } from "./alloc.js";
 import { llvmCommentText } from "./common.js";
 import { INLINE_UNION_FIELD } from "./inline-unions.js";
 import { NullableRefFields } from "./nullable-fields.js";
+import { NULLABLE_NULL } from "./nullable-unions.js";
 import type { Int32Slots } from "../../ir/int32-slots.js";
 import type { InlineArrayClass } from "../../ir/inline-arrays.js";
 import {
@@ -273,6 +275,38 @@ export function classMembershipIntervals(
   const target = classes.get(targetName);
   if (!target) throw new InternalCompilerError(`undeclared class ${targetName}`);
   return target.membership;
+}
+
+/** The classes a value that is statically a `name` can have been boxed as
+ * without being a `name` or one of its subtypes: every class whose
+ * membership shares a class with it (the ancestors, the erased families
+ * along them, and a family whose instantiation sits in `name`'s subtree),
+ * nearest first. Classes rooted at Error are left out: their instances
+ * become dynamic values as errors, never as typed references.
+ *
+ * The list is computed per call and the caller does not retain it: the
+ * emitted test that consumes it embeds the names it needs. Caching the
+ * lists per class retained O(depth) entries for every class — quadratic in
+ * hierarchy depth — for a scan each class pays once either way. */
+export function classHolderNames(
+  classes: ReadonlyMap<string, LlClassMeta>,
+  name: string,
+): string[] {
+  const target = classes.get(name);
+  if (!target) throw new InternalCompilerError(`undeclared class ${name}`);
+  const own = target.membership;
+  return [...classes.values()]
+    .filter(
+      (meta) =>
+        meta.root.def.name !== "%Error" &&
+        isDynTypedRefType({ kind: "object", className: meta.def.name }) &&
+        !own.some((range) => range.pre <= meta.pre && meta.pre <= range.post) &&
+        meta.membership.some((held) =>
+          own.some((range) => held.pre <= range.post && range.pre <= held.post),
+        ),
+    )
+    .sort((a, b) => b.pre - a.pre)
+    .map((meta) => meta.def.name);
 }
 
 /** Runtime class-value tests normally use one interval. Only generic
@@ -537,6 +571,9 @@ export interface ClassHost extends ShapeHost {
   readonly unionsById: Map<string, IrUnionDef>;
   unitInstanceRef(unionId: string, tag: number): string;
   cstr(text: string): string;
+  /** An immortal string constant's symbol (an Array subclass descriptor's
+   * member names). */
+  internLiteral(text: string): string;
   /** The symbol a vtable stores for a method implementation (its owned
    * entry point unless the slot's calling convention borrows; see
    * LlEmitter.virtualEntry). */
@@ -716,16 +753,51 @@ export function compactHeaderWord(meta: LlClassMeta): number {
 
 /** Lines that decode the 32-bit reference `idx` (an i32) of a compressed
  * field into the pointer `out`. The allocator's window, which holds the
- * program-lifetime region, lies below 32 GiB (LlvmTargetOptions.lowRegion),
- * so a reference is the object's address over 8 and 0 is NULL: one shift,
- * which x86-64 folds into the address of the next load. `t` names the
- * temporaries. */
-export function compactRefLoadLines(idx: string, out: string, t: string): string[] {
+ * program-lifetime region, lies in [base, base + 32 GiB)
+ * (LlvmTargetOptions.lowRegion, compactRefBaseOf), so a reference is the
+ * object's offset over 8 and 0 is NULL. With base 0 (Linux) that is one
+ * shift, which x86-64 folds into the address of the next load. `t` names
+ * the temporaries. */
+export function compactRefLoadLines(base: bigint, idx: string, out: string, t: string): string[] {
+  if (base === 0n)
+    return [
+      `  ${t}.z = zext i32 ${idx} to i64`,
+      `  ${t}.o = shl nuw nsw i64 ${t}.z, 3`,
+      `  ${out} = inttoptr i64 ${t}.o to ptr`,
+    ];
+  return [
+    ...compactRefAddressLines(base, idx, `${t}.a`, t),
+    `  ${out} = inttoptr i64 ${t}.a to ptr`,
+  ];
+}
+
+/** Lines that decode the 32-bit reference `idx` into the i64 address `out`:
+ * 0 stays 0 (NULL); any other reference is its offset over 8 with `base`
+ * ORed in, which every offset's bits lie below. */
+export function compactRefAddressLines(
+  base: bigint,
+  idx: string,
+  out: string,
+  t: string,
+): string[] {
+  if (base === 0n)
+    return [`  ${t}.z = zext i32 ${idx} to i64`, `  ${out} = shl nuw nsw i64 ${t}.z, 3`];
   return [
     `  ${t}.z = zext i32 ${idx} to i64`,
     `  ${t}.o = shl nuw nsw i64 ${t}.z, 3`,
-    `  ${out} = inttoptr i64 ${t}.o to ptr`,
+    `  ${t}.b = or disjoint i64 ${t}.o, ${base}`,
+    `  ${t}.n = icmp eq i32 ${idx}, 0`,
+    `  ${out} = select i1 ${t}.n, i64 0, i64 ${t}.b`,
   ];
+}
+
+/** The window base 32-bit references are offsets from (scr_core.h
+ * SCR_WINDOW_BASE) for a target triple, or the host when it is empty: 0 for
+ * Linux, whose window lies in the low 32 GiB, and 1 TiB for macOS. Encoding
+ * is the same for both: the address over 8 truncated to 32 bits drops the
+ * base's bits. */
+export function compactRefBaseOf(targetTriple: string | undefined): bigint {
+  return /apple|darwin/.test(targetTriple || process.platform) ? 1n << 40n : 0n;
 }
 
 /** Lines that encode the pointer `ptr` (NULL or an object in the window)
@@ -1064,10 +1136,12 @@ export function emitClassShapes(
     if (meta.compact) {
       typeDefs.push(
         `%${mangleClassStruct(cls.name)} = type { ${meta.compactElems.map((e) => e.type).join(", ")} } ` +
-          `; class ${cls.name} (32-bit header) { ${meta.compactElems
-            .slice(1)
-            .map((e) => llvmCommentText(cls.fields[e.field]!.name))
-            .join("; ")} }`,
+          `; class ${llvmCommentText(cls.name)} (32-bit header) { ${llvmCommentText(
+            meta.compactElems
+              .slice(1)
+              .map((e) => llvmCommentText(cls.fields[e.field]!.name))
+              .join("; "),
+          )} }`,
       );
       continue;
     }
@@ -1097,7 +1171,7 @@ export function emitClassShapes(
       : `${host.sizeType}${members.length ? ", " + members.join(", ") : ""}`;
     typeDefs.push(
       `%${mangleClassStruct(cls.name)} = type { ${head} } ` +
-        `; class ${cls.name}${meta.tree ? " (no count: a tree)" : ""}${meta.idInRc ? " (class id in rc)" : meta.hierarchy ? " (vt at 1)" : ""}${streamRooted(meta) ? " (ScrStream prefix at 2)" : runtimePrefix ? ` (${runtimePrefix.struct} prefix at 2)` : ""} { ${cls.fields.map((f) => llvmCommentText(f.name)).join("; ")} }`,
+        `; class ${llvmCommentText(cls.name)}${llvmCommentText(meta.tree ? " (no count: a tree)" : "")}${llvmCommentText(meta.idInRc ? " (class id in rc)" : meta.hierarchy ? " (vt at 1)" : "")}${llvmCommentText(streamRooted(meta) ? " (ScrStream prefix at 2)" : runtimePrefix ? ` (${runtimePrefix.struct} prefix at 2)` : "")} { ${llvmCommentText(cls.fields.map((f) => llvmCommentText(f.name)).join("; "))} }`,
     );
   }
 
@@ -1115,7 +1189,7 @@ export function emitClassShapes(
     const slotPtrs = root.slots.map(() => "ptr").join(", ");
     typeDefs.push(
       `%${mangleVtStruct(root.def.name)} = type { %ScrVt${root.slots.length ? ", " + slotPtrs : ""} } ` +
-        `; vtable: hierarchy rooted at ${root.def.name}${root.slots.length ? ` [${root.slots.map((s) => llvmCommentText(s.method)).join(", ")}]` : ""}`,
+        `; vtable: hierarchy rooted at ${llvmCommentText(root.def.name)}${llvmCommentText(root.slots.length ? ` [${root.slots.map((s) => llvmCommentText(s.method)).join(", ")}]` : "")}`,
     );
   }
 
@@ -1136,7 +1210,7 @@ export function emitClassShapes(
     if (!meta.hierarchy || meta.idInRc) continue;
     defs.push(
       `@${mangleVtInstance(cls.name)} = internal constant %${mangleVtStruct(meta.root.def.name)} ` +
-        `${vtInit(meta)} ; class ${cls.name}`,
+        `${vtInit(meta)} ; class ${llvmCommentText(cls.name)}`,
       ``,
     );
   }
@@ -1153,7 +1227,8 @@ export function emitClassShapes(
     defs.push(
       `@${mangleVtArray(root.def.name)} = internal constant [${members.length} x ${vtt}] [`,
       ...members.map(
-        (m, i) => `  ${vtt} ${vtInit(m)}${i + 1 < members.length ? "," : ""} ; class ${m.def.name}`,
+        (m, i) =>
+          `  ${vtt} ${vtInit(m)}${i + 1 < members.length ? "," : ""} ; class ${llvmCommentText(m.def.name)}`,
       ),
       `]`,
       ``,
@@ -1250,11 +1325,16 @@ export function emitClassShapes(
     // SCR_CYC_ACYCLIC, so releases never buffer them. An Array subclass's
     // trace also visits its elements by their current element ops
     // (scr_arr_subclass_trace), so it is never acyclic.
+    // A class traced only for the weak analysis (ShapeHost.weakOnly) is
+    // never on a cycle either, whatever its fields hold: it is emitted the
+    // same way, and the weak analysis reads its trace from scr_weak_traces.
+    const weakOnly =
+      traced && host.weakOnly !== undefined && !host.weakOnly.cyclic.has(`object:${cls.name}`);
     const acyclic =
       traced &&
       runtimePrefix === null &&
       !isStreamRooted &&
-      tracedFields.length === 0 &&
+      (tracedFields.length === 0 || weakOnly) &&
       cls.arrayElem === undefined;
     const bounded =
       runtimePrefix !== null ||
@@ -1275,7 +1355,7 @@ export function emitClassShapes(
       return [
         `  %${tag}p = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 ${slot}`,
         `  %${tag}v = load ptr, ptr %${tag}p`,
-        `  call void @${entry}(ptr %${tag}v${tail}) ; ${what}`,
+        `  call void @${entry}(ptr %${tag}v${tail}) ; ${llvmCommentText(what)}`,
       ];
     };
     const regCall = (tag: string, entry: string, tail: string): string[] =>
@@ -1288,11 +1368,23 @@ export function emitClassShapes(
     // An instance that keeps its class id in the rc word counts in the
     // low half (CLASS_ID_OFFSET).
     const count = meta.idInRc ? "i32" : host.sizeType;
+    // A lifetime-region instance has no header word to test immortality in,
+    // so a class that is the arm of a `C | null | undefined` union must skip
+    // the null sentinel explicitly; it reaches retain and release as an
+    // owned value of that union, whose unit arm the sentinel encodes.
+    const nullSentinel = lifetime && host.nullableUnions.classMayBeNullSentinel(cls.name);
     // A tree class's retain is the no-op the tree branch below emits: a
     // tree value has one owner, so nothing ever raises its count.
     if (!meta.tree)
       defs.push(
-        ...retainBody(host, mangleClassRetain(cls.name), `retain ${cls.name}`, lifetime, count),
+        ...retainBody(
+          host,
+          mangleClassRetain(cls.name),
+          `retain ${cls.name}`,
+          lifetime,
+          count,
+          nullSentinel,
+        ),
         ``,
       );
 
@@ -1386,7 +1478,7 @@ export function emitClassShapes(
       // depth budget (scr_rc_destroy, scr_cycle.c) so a chain past the
       // budget costs heap rather than stack.
       defs.push(
-        `define internal ptr @${mangleClassRetain(cls.name)}(ptr %o) ${FN_ATTRS} { ; retain ${cls.name} (a tree: its owner is unique)`,
+        `define internal ptr @${mangleClassRetain(cls.name)}(ptr %o) ${FN_ATTRS} { ; retain ${llvmCommentText(cls.name)} (a tree: its owner is unique)`,
         `entry:`,
         `  ret ptr %o`,
         `}`,
@@ -1418,7 +1510,7 @@ export function emitClassShapes(
       defs.push(
         ...(adopted
           ? [
-              `define internal void @${destroy}(ptr %o) ${FN_ATTRS} { ; destroy ${cls.name} (its nodes are the arena's)`,
+              `define internal void @${destroy}(ptr %o) ${FN_ATTRS} { ; destroy ${llvmCommentText(cls.name)} (its nodes are the arena's)`,
               `entry:`,
               `  ret void`,
               `}`,
@@ -1430,15 +1522,29 @@ export function emitClassShapes(
                 struct,
                 refFields.map((f) => f.index),
                 "weak",
+                refFields.map((f) => host.nullableUnions.mayHoldNullSentinel(f.type)),
               )
             : destroyDefinitions(destroy, destroyBody, false, null)),
         ``,
       );
+      // A tree value of a two-unit nullable union (`C | null | undefined`)
+      // reaches this release as the immortal null sentinel, which carries no
+      // count word to recognise it by (a counted instance's -1 count is how
+      // its release skips). NULL is `undefined` in that union, so the
+      // sentinel is the only other value that is not an instance.
+      const sentinelArm = host.nullableUnions.classMayBeNullSentinel(cls.name);
       defs.push(
-        `define internal void @${mangleClassRelease(cls.name)}(ptr %o) ${FN_ATTRS} { ; release ${cls.name} (a tree: destroy the subtree)`,
+        `define internal void @${mangleClassRelease(cls.name)}(ptr %o) ${FN_ATTRS} { ; release ${llvmCommentText(cls.name)} (a tree: destroy the subtree)`,
         `entry:`,
         `  %isnull = icmp eq ptr %o, null`,
-        `  br i1 %isnull, label %done, label %free`,
+        `  br i1 %isnull, label %done, label %${sentinelArm ? "notunit" : "free"}`,
+        ...(sentinelArm
+          ? [
+              `notunit: ; the null arm of a two-unit nullable union`,
+              `  %isunit = icmp eq ptr %o, ${NULLABLE_NULL}`,
+              `  br i1 %isunit, label %done, label %free`,
+            ]
+          : []),
         `free:`,
         budgeted
           ? `  call void @scr_rc_destroy(ptr %o, ptr @${destroy})`
@@ -1476,7 +1582,7 @@ export function emitClassShapes(
           ``,
         );
       defs.push(
-        `define internal void @${dispatchName}(ptr %o) ${userRooted ? "noinline " : ""}${FN_ATTRS} { ; release ${cls.name} (dispatches)`,
+        `define internal void @${dispatchName}(ptr %o) ${userRooted ? "noinline " : ""}${FN_ATTRS} { ; release ${llvmCommentText(cls.name)} (dispatches)`,
         `entry:`,
         `  %isnull = icmp eq ptr %o, null`,
         `  br i1 %isnull, label %done, label %check`,
@@ -1505,7 +1611,7 @@ export function emitClassShapes(
       // count: nothing releases it.
       if (meta.compact) {
         defs.push(
-          `define internal void @${mangleClassReleaseDirect(cls.name)}(ptr %o) ${FN_ATTRS} { ; direct release ${cls.name} (immortal)`,
+          `define internal void @${mangleClassReleaseDirect(cls.name)}(ptr %o) ${FN_ATTRS} { ; direct release ${llvmCommentText(cls.name)} (immortal)`,
           `entry:`,
           `  ret void`,
           `}`,
@@ -1513,7 +1619,7 @@ export function emitClassShapes(
         );
       } else {
         const reld: string[] = [
-          `define internal void @${mangleClassReleaseDirect(cls.name)}(ptr %o) ${FN_ATTRS} { ; direct release ${cls.name}`,
+          `define internal void @${mangleClassReleaseDirect(cls.name)}(ptr %o) ${FN_ATTRS} { ; direct release ${llvmCommentText(cls.name)}`,
           `entry:`,
           `  %rc = load ${count}, ptr %o`,
           `  %n = sub ${count} %rc, 1`,
@@ -1545,7 +1651,7 @@ export function emitClassShapes(
       host.declare(`declare void @scr_arr_subclass_drop(ptr)`);
       const destroy = `${mangleClassRelease(cls.name)}.arrdestroy`;
       const destroyBody: string[] = [
-        `define internal void @${destroy}(ptr %o) ${FN_ATTRS} { ; destroy ${cls.name} (an Array subclass instance)`,
+        `define internal void @${destroy}(ptr %o) ${FN_ATTRS} { ; destroy ${llvmCommentText(cls.name)} (an Array subclass instance)`,
         `entry:`,
       ];
       const fieldsTeardown: string[] = [];
@@ -1563,14 +1669,22 @@ export function emitClassShapes(
         ? cls.name.slice(cls.name.lastIndexOf(".") + 1)
         : cls.name;
       const jsName = cls.jsName ?? displayName;
+      const members = (cls.prototypeNames ?? []).map((name) => `ptr ${host.internLiteral(name)}`);
       defs.push(
         ...destroyBody,
         // The name is the class's own copy: its address identifies the
         // class in dyn snapshots of an instance (scr_arr_copy_metadata).
         `${arrayClassDescriptor(cls.name)}.name = private constant [${Buffer.byteLength(jsName, "utf8") + 1} x i8] c"${nulTerminatedBytes(jsName)}"`,
-        `${arrayClassDescriptor(cls.name)} = internal constant { ptr, ptr, ptr, ptr } { ptr ${arrayClassDescriptor(cls.name)}.name, ptr @${destroy}, ptr ${arrayClassFn(cls.arrayFields)}, ptr ${arrayClassFn(cls.arraySpecies)} }`,
+        // The methods and accessors the class declares, which `in` answers
+        // on an instance (ScrArrClass.members).
+        ...(members.length > 0
+          ? [
+              `${arrayClassDescriptor(cls.name)}.members = private constant [${members.length} x ptr] [${members.join(", ")}]`,
+            ]
+          : []),
+        `${arrayClassDescriptor(cls.name)} = internal constant { ptr, ptr, ptr, ptr, ${host.sizeType}, ptr } { ptr ${arrayClassDescriptor(cls.name)}.name, ptr @${destroy}, ptr ${arrayClassFn(cls.arrayFields)}, ptr ${arrayClassFn(cls.arraySpecies)}, ${host.sizeType} ${members.length}, ptr ${members.length > 0 ? `${arrayClassDescriptor(cls.name)}.members` : "null"} }`,
         ``,
-        `define internal void @${mangleClassRelease(cls.name)}(ptr %o) ${FN_ATTRS} { ; release ${cls.name} (the array's)`,
+        `define internal void @${mangleClassRelease(cls.name)}(ptr %o) ${FN_ATTRS} { ; release ${llvmCommentText(cls.name)} (the array's)`,
         `entry:`,
         `  call void @scr_arr_release(ptr %o)`,
         `  ret void`,
@@ -1613,6 +1727,7 @@ export function emitClassShapes(
               )
             : null,
           count,
+          nullSentinel,
         ),
         ``,
       );
@@ -1627,7 +1742,7 @@ export function emitClassShapes(
     // fields.
     const tail = meta.compact && regionRefs ? (meta.inlineTail ?? null) : null;
     const nw: string[] = [
-      `define internal ptr @${mangleClassNew(cls.name)}(${tail !== null ? "i32 %inl.len" : ""}) ${FN_ATTRS} { ; new ${cls.name}`,
+      `define internal ptr @${mangleClassNew(cls.name)}(${tail !== null ? "i32 %inl.len" : ""}) ${FN_ATTRS} { ; new ${llvmCommentText(cls.name)}`,
       `entry:`,
     ];
     const cycType = `@${mangleClassTrace(cls.name)}.cyctype`;
@@ -1684,7 +1799,7 @@ export function emitClassShapes(
       host.declare(`declare ptr @llvm.launder.invariant.group.p0(ptr)`);
       nw.push(
         `  %o.vt = call ptr @llvm.launder.invariant.group.p0(ptr %o)`,
-        `  store i32 ${compactHeaderWord(meta)}, ptr %o.vt ; class ${llvmCommentText(cls.name)} is ${meta.pre}`,
+        `  store i32 ${compactHeaderWord(meta)}, ptr %o.vt ; class ${llvmCommentText(cls.name)} is ${llvmCommentText(meta.pre)}`,
       );
     } else if (meta.idInRc) {
       // The class id in the high half of the rc word, the count in the low
@@ -1693,7 +1808,7 @@ export function emitClassShapes(
       host.declare(`declare ptr @llvm.launder.invariant.group.p0(ptr)`);
       nw.push(
         `  %o.vt = call ptr @llvm.launder.invariant.group.p0(ptr %o)`,
-        `  store i64 ${classIdRcWord(meta, lifetime)}, ptr %o.vt ; class ${llvmCommentText(cls.name)} is ${meta.pre}`,
+        `  store i64 ${classIdRcWord(meta, lifetime)}, ptr %o.vt ; class ${llvmCommentText(cls.name)} is ${llvmCommentText(meta.pre)}`,
       );
     } else if (!meta.tree)
       nw.push(
@@ -1737,7 +1852,7 @@ export function emitClassShapes(
         : cls.name;
       nw.push(
         `  %clsp = getelementptr inbounds %${struct}, ptr %o, i64 0, i32 3`,
-        `  store ptr ${host.cstr(displayName)}, ptr %clsp ; ${runtimePrefix.what} display name`,
+        `  store ptr ${host.cstr(displayName)}, ptr %clsp ; ${llvmCommentText(runtimePrefix.what)} display name`,
       );
     }
     nw.push(...undefFieldInits(host, meta, nullable));
@@ -1819,12 +1934,16 @@ export function emitClassShapes(
       // trace: visit exactly the cycle-capable fields; gcFree: release
       // exactly the complement, then free (the trace/teardown complement
       // contract in scr_runtime.h).
+      // An acyclic class's descriptor names no trace, so for the collector
+      // every reference is the teardown's.
       const indexed = indexedFields;
       const untracedRefFields = indexed.filter(
-        (f) => isRefCounted(f.type) && traceAdapter(host, f.type) === null,
+        (f) => isRefCounted(f.type) && (acyclic || traceAdapter(host, f.type) === null),
       );
+      if (acyclic && tracedFields.length > 0)
+        host.weakOnly!.trace(cycType, `@${mangleClassTrace(cls.name)}`);
       const tr: string[] = [
-        `define internal void @${mangleClassTrace(cls.name)}(ptr %o, ptr %visit, ptr %ctx) ${FN_ATTRS} { ; trace ${cls.name}`,
+        `define internal void @${mangleClassTrace(cls.name)}(ptr %o, ptr %visit, ptr %ctx) ${FN_ATTRS} { ; trace ${llvmCommentText(cls.name)}`,
         `entry:`,
       ];
       if (runtimePrefix) tr.push(...regCall("tr", runtimePrefix.trace, ", ptr %visit, ptr %ctx"));
@@ -1843,7 +1962,7 @@ export function emitClassShapes(
       defs.push(...tr);
 
       const gf: string[] = [
-        `define internal void @${mangleClassGcFree(cls.name)}(ptr %o) ${FN_ATTRS} { ; gcFree ${cls.name}`,
+        `define internal void @${mangleClassGcFree(cls.name)}(ptr %o) ${FN_ATTRS} { ; gcFree ${llvmCommentText(cls.name)}`,
         `entry:`,
       ];
       if (runtimePrefix) gf.push(...regCall("gf", runtimePrefix.gcFree, ""));
@@ -1914,12 +2033,12 @@ export function emitClassObjDefs(
     const ctorArgs = params.map((p, i) => `${llType(p.type)} %a${i}`);
     const classObj =
       `@${mangleClassObj(className)} = internal ${threadLocal ? "thread_local " : ""}global %ScrClassObj ` +
-      `{ ${host.sizeType} -1, ${host.sizeType} ${intervalMeta.pre}, ${host.sizeType} ${intervalMeta.post}, ptr @${mangleCtorThunk(className)}, ptr ${nameSym}, ${host.sizeType} 0, ${host.sizeType} ${meta.def.jsLength ?? (meta.def.runtime ? 1 : 0)}, ptr null, ptr null, ptr ${baseNameSym ?? "null"}, ${host.sizeType} ${meta.def.ownStaticFields ? 1 : 0} } ; class ${className}`;
+      `{ ${host.sizeType} -1, ${host.sizeType} ${intervalMeta.pre}, ${host.sizeType} ${intervalMeta.post}, ptr @${mangleCtorThunk(className)}, ptr ${nameSym}, ${host.sizeType} 0, ${host.sizeType} ${meta.def.jsLength ?? (meta.def.runtime ? 1 : 0)}, ptr null, ptr null, ptr ${baseNameSym ?? "null"}, ${host.sizeType} ${meta.def.ownStaticFields ? 1 : 0} } ; class ${llvmCommentText(className)}`;
     if (meta.def.runtime) {
       // A runtime-provided class: %C.construct allocates through the
       // runtime and returns the instance.
       out.push(
-        `define internal ptr @${mangleCtorThunk(className)}(ptr %class${paramDecls ? ", " + paramDecls : ""}) ${FN_ATTRS} { ; construct thunk ${className}`,
+        `define internal ptr @${mangleCtorThunk(className)}(ptr %class${paramDecls ? ", " + paramDecls : ""}) ${FN_ATTRS} { ; construct thunk ${llvmCommentText(className)}`,
         `entry:`,
         `  %o = call ptr @${mangleFunction(valueCtor.fn)}(${ctorArgs.join(", ")})`,
         `  ret ptr %o`,
@@ -1972,7 +2091,7 @@ export function emitClassObjDefs(
       localValue = `%base.value${id}`;
     }
     out.push(
-      `define internal ptr @${mangleCtorThunk(className)}(ptr %class${paramDecls ? ", " + paramDecls : ""}) ${FN_ATTRS} { ; construct thunk ${className}`,
+      `define internal ptr @${mangleCtorThunk(className)}(ptr %class${paramDecls ? ", " + paramDecls : ""}) ${FN_ATTRS} { ; construct thunk ${llvmCommentText(className)}`,
       `entry:`,
       `  %o = call ptr @${mangleClassNew(className)}()`,
       // Construction through a class value: the census counts it here.

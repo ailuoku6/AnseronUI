@@ -1,6 +1,6 @@
 import { emitPerKeyOrder } from "./key-orders.js";
 import { recordViewFieldPtr } from "./record-views.js";
-import { f64Lit } from "./common.js";
+import { llvmCommentText, f64Lit } from "./common.js";
 import { InternalCompilerError } from "../../errors.js";
 /* Structure-walking helper EMITTERS for the LLVM backend — the .ll mirror
  * of walkers.ts's phase-3 slice: type-directed JSON serializers over
@@ -17,12 +17,18 @@ import { InternalCompilerError } from "../../errors.js";
  * jsonStringify emission site runs the pending check (join still walks
  * only f64/string/bool/unit arms — the frontend's fence). */
 import type { IrRecordShape, IrType, IrUnionDef } from "../../ir/ir.js";
-import { isRefCounted, typeKey } from "../../ir/ir.js";
+import { isPerfEntryShape } from "../../ir/ir.js";
+import {
+  isPerfNodeTimingShape,
+  isRefCounted,
+  PERF_ENTRY_JSON_FIELDS,
+  PERF_NODE_TIMING_JSON_FIELDS,
+  typeKey,
+} from "../../ir/ir.js";
 import { jsonObjectKeyLabel } from "../json-literal.js";
 import { llvmBytes, wtf8Bytes } from "../literals.js";
 import { mangleFunction, mangleRecordStruct } from "../mangle.js";
 import { BlockBuilder } from "./blocks.js";
-import { llvmCommentText } from "./common.js";
 import {
   llFieldType,
   loadStructField,
@@ -42,6 +48,8 @@ import { undefinedArmTag } from "../../ir/analysis.js";
  * ToString), and NUL-terminated C-string constants (scr_jb_puts /
  * scr_error-style label texts). */
 export interface WalkerHost extends ShapeHost {
+  /** See LlEmitter.contentSymbol. */
+  contentSymbol(prefix: string, text: string): string;
   readonly unionsById: Map<string, IrUnionDef>;
   /** Arrays of this element type can hold SCR_ARR_FOREIGN elements. */
   mayHoldForeign(elem: IrType): boolean;
@@ -54,6 +62,9 @@ export interface WalkerHost extends ShapeHost {
   /** i1: a value loaded from an undefined-armed record field slot is the
    * slot's ABSENT state. */
   fieldAbsentTestIn(B: BlockBuilder, value: string, unionId: string): string;
+  /** `@`-ref of the optional checked-dynamic field slot's ABSENT marker
+   * (an immortal ScrDyn, address-compared). */
+  dynAbsentRef(): string;
 }
 
 const FN_ATTRS = "#0";
@@ -106,7 +117,7 @@ export class LlWalkers {
     this.appendBytes(B, buf, text, () => {
       this.host.declare(`declare void @scr_jb_write_utf8(ptr, ptr, ${this.S})`);
       B.line(
-        `call void @scr_jb_write_utf8(ptr ${buf}, ptr ${this.host.cstr(text)}, ${this.S} ${Buffer.byteLength(text, "utf8")}) ; ${JSON.stringify(text)}`,
+        `call void @scr_jb_write_utf8(ptr ${buf}, ptr ${this.host.cstr(text)}, ${this.S} ${Buffer.byteLength(text, "utf8")}) ; ${llvmCommentText(JSON.stringify(text))}`,
       );
     });
   }
@@ -141,7 +152,7 @@ export class LlWalkers {
     B.line(`${data} = load ptr, ptr ${buf}`);
     B.line(`${at} = getelementptr inbounds i8, ptr ${data}, ${S} ${len}`);
     B.line(
-      `store [${bytes.length} x i8] c"${llvmBytes(bytes, false)}", ptr ${at}, align 1 ; ${JSON.stringify(text)}`,
+      `store [${bytes.length} x i8] c"${llvmBytes(bytes, false)}", ptr ${at}, align 1 ; ${llvmCommentText(JSON.stringify(text))}`,
     );
     B.line(`store ${S} ${end}, ptr ${lenp}`);
     B.br(done);
@@ -194,7 +205,7 @@ export class LlWalkers {
   private jbEdgeProp(B: BlockBuilder, name: string): void {
     this.host.declare(`declare void @scr_jb_edge_prop(ptr, ptr)`);
     B.line(
-      `call void @scr_jb_edge_prop(ptr %b, ptr ${this.host.cstr(name)}) ; ${JSON.stringify(name)}`,
+      `call void @scr_jb_edge_prop(ptr %b, ptr ${this.host.cstr(name)}) ; ${llvmCommentText(JSON.stringify(name))}`,
     );
   }
 
@@ -209,7 +220,7 @@ export class LlWalkers {
     const key = typeKey(t);
     const existing = this.jsonWriters.get(key);
     if (existing) return existing;
-    const name = `sc_jw_${this.jsonWriters.size}`;
+    const name = this.host.contentSymbol("sc_jw_", key);
     this.jsonWriters.set(key, name);
     this.host.journalAllocated?.(name, "walkers.jsonWriteHelper", [t]);
     const B = new BlockBuilder();
@@ -259,12 +270,23 @@ export class LlWalkers {
       case "union":
         this.emitUnionWriter(B, t.unionId);
         break;
+      case "map":
+      case "set":
+        // A Map or a Set held by a record, an array or a tuple has no own
+        // enumerable property and no toJSON: the empty object, whatever it
+        // holds (isJsonSafeAt admits it in those positions only).
+        this.puts(B, "%b", "{}");
+        break;
       default:
-        throw new LlvmUnsupportedError(`jsonStringify:${t.kind}`);
+        throw new LlvmUnsupportedError(
+          `jsonStringify:${t.kind}`,
+          undefined,
+          `JSON.stringify reaching a value of type ${typeKey(t)}`,
+        );
     }
     B.terminate("ret void");
     this.defs.push(
-      `define internal void @${name}(ptr %b, ${this.valTy(t)} %v) ${FN_ATTRS} { ; stringify ${key}`,
+      `define internal void @${name}(ptr %b, ${this.valTy(t)} %v) ${FN_ATTRS} { ; stringify ${llvmCommentText(key)}`,
       B.render(),
       `}`,
       ``,
@@ -295,6 +317,7 @@ export class LlWalkers {
         this.host.rcMode === undefined,
         (text) => this.host.cstr(text),
         this.host.recordViews?.partialTargets.has(shapeId) === true,
+        this.host.recordViews?.marked.has(shapeId) === true,
       );
     } else {
       p = B.tmp();
@@ -356,10 +379,21 @@ export class LlWalkers {
     // Fields serialize in DECLARED order (JS insertion order), or in the
     // value's own order for a shape with orderVariants; internal
     // '%'-fields stay hidden — jsonWriteHelper's contract, ported comment
-    // and all.
-    emitPerKeyOrder(B, shape, fieldBase, "%v", (order) => {
+    // and all. performance.nodeTiming is the exception: stringify runs its
+    // toJSON first, which answers the class's own field list (without
+    // uvMetricsInfo), so that list is what serializes.
+    const toJsonOrder = isPerfNodeTimingShape(shape)
+      ? PERF_NODE_TIMING_JSON_FIELDS
+      : isPerfEntryShape(shape)
+        ? PERF_ENTRY_JSON_FIELDS
+        : null;
+    emitPerKeyOrder(B, shape, fieldBase, "%v", (declaredOrder) => {
+      const order = toJsonOrder ?? declaredOrder;
       const inOrder = new Set(order);
-      if (shape.fields.some((f) => !inOrder.has(f.name) && !f.name.startsWith("%"))) {
+      if (
+        toJsonOrder === null &&
+        shape.fields.some((f) => !inOrder.has(f.name) && !f.name.startsWith("%"))
+      ) {
         throw new InternalCompilerError(
           `llvm emitter bug: declaredOrder of shape ${shapeId} omits a non-internal field`,
         );
@@ -371,8 +405,11 @@ export class LlWalkers {
         .filter((f) => f !== undefined)
         .filter((f) => f.type.kind !== "func");
       const droppable =
-        emitFields.some((f) => undefinedArmTag(f.type, this.host.unionsById) >= 0) ||
-        !!shape.indexValue;
+        emitFields.some(
+          (f) =>
+            undefinedArmTag(f.type, this.host.unionsById) >= 0 ||
+            (f.optional === true && f.type.kind === "dyn"),
+        ) || !!shape.indexValue;
       this.putc(B, "%b", "123"); // '{'
       if (!droppable) {
         emitFields.forEach((f, i) => {
@@ -409,6 +446,15 @@ export class LlWalkers {
             const lw = B.newLabel("jwf.w");
             skip = B.newLabel("jwf.s");
             B.condBr(isu, skip, lw);
+            B.startBlock(lw);
+          } else if (f.optional === true && f.type.kind === "dyn") {
+            // An ABSENT optional checked-dynamic field is dropped, like
+            // Node; a present undefined still serializes as null.
+            const isa = B.tmp();
+            B.line(`${isa} = icmp eq ptr ${v}, ${this.host.dynAbsentRef()}`);
+            const lw = B.newLabel("jwf.w");
+            skip = B.newLabel("jwf.s");
+            B.condBr(isa, skip, lw);
             B.startBlock(lw);
           }
           comma();
@@ -505,7 +551,7 @@ export class LlWalkers {
     const shape = this.host.recordsById.get(shapeId);
     if (!shape)
       throw new InternalCompilerError(`llvm emitter bug: field writer of unknown shape ${shapeId}`);
-    const name = `sc_jwf_${this.recordFieldWriters.size}`;
+    const name = this.host.contentSymbol("sc_jwf_", shapeId);
     this.recordFieldWriters.set(shapeId, name);
     this.host.journalAllocated?.(name, "walkers.recordFieldWriter", [shapeId]);
     const fieldBase = this.host.nullableUnions.fieldBase(shapeId);
@@ -536,6 +582,13 @@ export class LlWalkers {
         const lWrite = B.newLabel("jwf.write");
         B.condBr(isUndefined, lSkip, lWrite);
         B.startBlock(lWrite);
+      } else if (f.optional === true && f.type.kind === "dyn") {
+        // An ABSENT optional checked-dynamic field contributes no key.
+        const isAbsent = B.tmp();
+        B.line(`${isAbsent} = icmp eq ptr ${v}, ${this.host.dynAbsentRef()}`);
+        const lWrite = B.newLabel("jwf.write");
+        B.condBr(isAbsent, lSkip, lWrite);
+        B.startBlock(lWrite);
       }
       const lComma = B.newLabel("jwf.comma");
       const lKey = B.newLabel("jwf.key");
@@ -552,7 +605,7 @@ export class LlWalkers {
     B.startBlock(lSkip);
     B.terminate("ret i1 false");
     this.defs.push(
-      `define internal zeroext i1 @${name}(ptr %b, ptr %v, ${this.S} %i, i1 zeroext %first) ${FN_ATTRS} { ; kept-source fields of ${shapeId}`,
+      `define internal zeroext i1 @${name}(ptr %b, ptr %v, ${this.S} %i, i1 zeroext %first) ${FN_ATTRS} { ; kept-source fields of ${llvmCommentText(shapeId)}`,
       B.render(),
       `}`,
       ``,
@@ -572,10 +625,16 @@ export class LlWalkers {
         return true;
       case "array":
         return this.host.mayHoldForeign(t.elem) || this.jsonWriteMayThrow(t.elem, seen);
-      case "union":
+      case "union": {
+        // A union can reach itself through an array arm; its other arms
+        // are already being asked.
+        const key = `union:${t.unionId}`;
+        if (seen.has(key)) return false;
+        seen.add(key);
         return (this.host.unionsById.get(t.unionId)?.arms ?? []).some((arm) =>
           this.jsonWriteMayThrow(arm, seen),
         );
+      }
       case "record": {
         if (seen.has(t.shapeId)) return false;
         seen.add(t.shapeId);
@@ -740,7 +799,9 @@ export class LlWalkers {
   private writeField(B: BlockBuilder, v: string, t: IrType, comment: string): void {
     const held = isRefCounted(t) && this.serializationMayCallUserCode(t);
     if (held) B.line(`call ptr ${retainSym(this.host, t)}(ptr ${v})`);
-    B.line(`call void @${this.jsonWriteHelper(t)}(ptr %b, ${this.valTy(t)} ${v}) ; ${comment}`);
+    B.line(
+      `call void @${this.jsonWriteHelper(t)}(ptr %b, ${this.valTy(t)} ${v}) ; ${llvmCommentText(comment)}`,
+    );
     if (held) B.line(`call void ${releaseSym(this.host, t)}(ptr ${v})`);
   }
 
@@ -940,7 +1001,7 @@ export class LlWalkers {
       } else {
         // Payload is BORROWED out of the box for the write.
         const p = this.unionPeek(B, "%v", unionId);
-        B.line(`call void @${w}(ptr %b, ptr ${p}) ; ${arm.kind}`);
+        B.line(`call void @${w}(ptr %b, ptr ${p}) ; ${llvmCommentText(arm.kind)}`);
       }
       B.br(done);
     });
@@ -966,13 +1027,14 @@ export class LlWalkers {
     if (existing) return existing;
     const def = this.host.unionsById.get(unionId);
     if (!def) throw new InternalCompilerError(`llvm emitter bug: join of unknown union ${unionId}`);
-    const name = `sc_uj_${this.unionJoinFns.size}`;
+    const name = this.host.contentSymbol("sc_uj_", unionId);
     this.unionJoinFns.set(unionId, name);
     this.host.journalAllocated?.(name, "walkers.unionJoinHelper", [unionId]);
 
     const host = this.host;
     host.declare(`declare void @scr_jb_init(ptr)`);
-    host.declare(`declare ptr @scr_jb_finish(ptr)`);
+    host.declare(`declare void @scr_jb_limit_units(ptr)`);
+    host.declare(`declare ptr @scr_jb_finish_join(ptr)`);
     host.declare(`declare double @scr_arr_len(ptr)`);
     host.declare(`declare double @scr_arr_state(ptr, double)`);
     host.declare(`declare ptr @scr_arr_peek_ref(ptr, double) memory(read)`);
@@ -980,6 +1042,7 @@ export class LlWalkers {
     const buf = "%jb";
     B.entryAllocas.push(`${buf} = alloca %ScrJsonBuf`);
     B.line(`call void @scr_jb_init(ptr ${buf})`);
+    B.line(`call void @scr_jb_limit_units(ptr ${buf})`);
     const len = B.tmp();
     B.line(`${len} = call double @scr_arr_len(ptr %a)`);
     B.countedLoop(len, (i, next) => {
@@ -1076,7 +1139,11 @@ export class LlWalkers {
             break;
           }
           default:
-            throw new LlvmUnsupportedError(`unionJoin:${arm.kind}`);
+            throw new LlvmUnsupportedError(
+              `unionJoin:${arm.kind}`,
+              undefined,
+              `Array.prototype.join over a union with an arm of type ${typeKey(arm)}`,
+            );
         }
         B.br(written);
       });
@@ -1087,10 +1154,10 @@ export class LlWalkers {
       B.startBlock(written);
     });
     const r = B.tmp();
-    B.line(`${r} = call ptr @scr_jb_finish(ptr ${buf})`);
+    B.line(`${r} = call ptr @scr_jb_finish_join(ptr ${buf})`);
     B.terminate(`ret ptr ${r}`);
     this.defs.push(
-      `define internal ptr @${name}(ptr %a, ptr %sep) ${FN_ATTRS} { ; Array#join over ${unionId}: nullish arms print empty`,
+      `define internal ptr @${name}(ptr %a, ptr %sep) ${FN_ATTRS} { ; Array#join over ${llvmCommentText(unionId)}: nullish arms print empty`,
       B.render(),
       `}`,
       ``,

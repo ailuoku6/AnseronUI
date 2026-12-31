@@ -11,7 +11,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { USES_TIMERS_LIB_FNS } from "../backend/llvm/lib-shared.js";
-import { libnodeCacheKey, libnodeRecord, libnodeTarget, NODE_BRIDGE_ABI } from "./libnode.js";
+import {
+  libnodeCacheKey,
+  libnodeRecord,
+  libnodeRecordFor,
+  libnodeTarget,
+  NODE_BRIDGE_ABI,
+  nodeIslandPackHint,
+} from "./libnode.js";
 import { libnodePackPackage } from "./libnode-pack.js";
 import { findInstalledLibnodePack, hostLibnodeTarget } from "./libnode-pack.js";
 
@@ -191,6 +198,18 @@ describe("the libnode pack identity a cached build keeps", () => {
     withoutProjectPack(libnodeCacheKey(undefined, {}, project));
   });
 
+  test("names a pack installed beside the compiler where the caller finds it", () => {
+    const name = libnodePackPackage(libnodeTarget({}));
+    if (name === null) return;
+    const project = mkdtempSync(join(tmpdir(), "scriptc-libnode-project-"));
+    const beside = pack("24.22.0");
+    const key = libnodeCacheKey(undefined, {}, project, (n) => (n === name ? beside : null));
+    expect(key).toContain(`|${beside}|`);
+    // A package without a manifest (an unbuilt workspace pack) is no pack.
+    const unbuilt = mkdtempSync(join(tmpdir(), "scriptc-libnode-unbuilt-"));
+    withoutProjectPack(libnodeCacheKey(undefined, {}, project, () => unbuilt));
+  });
+
   test("changes when the pack in the same directory is upgraded", () => {
     const dir = pack("24.22.0");
     const before = libnodeCacheKey(dir, {});
@@ -216,4 +235,49 @@ test("calls into Node keep the program's event loop running", () => {
   // Node's ref'd timers and I/O run on the program's loop (scr_node_island.c).
   expect(USES_TIMERS_LIB_FNS.has("nodeIsland.call")).toBe(true);
   expect(USES_TIMERS_LIB_FNS.has("nodeIsland.callSync")).toBe(true);
+});
+
+describe("SC8005's hint", () => {
+  const use = { file: "/project/main.ts", api: "callSync (@scriptc/node)" };
+
+  test("names the use and this host's install line", () => {
+    const hint = nodeIslandPackHint(use, { SCRIPTC_TARGET: "x86_64-linux-gnu" });
+    expect(hint).toContain("/project/main.ts uses callSync (@scriptc/node)");
+    expect(hint).toContain("npm i @scriptc/libnode-linux-x64-gnu@");
+    expect(hint).toContain("Node.js >=24.13.1");
+  });
+
+  test("says the Windows pack is not published instead of offering an install", () => {
+    // Its package is private and excluded from the release until the pack
+    // build ships: `npm i` would 404.
+    const hint = nodeIslandPackHint(use, { SCRIPTC_TARGET: "x86_64-windows-gnu" });
+    expect(hint).not.toContain("npm i @scriptc/libnode-");
+    expect(hint).toContain("@scriptc/libnode-win32-x64");
+    expect(hint).toContain("is not published yet");
+    expect(hint).toContain("packages/libnode-common/build-pack.mjs");
+  });
+
+  test("names the self-build route for an unpublished pack, not an install", () => {
+    // The Windows package is private until its pack build and release wiring
+    // ship: telling a reader to install it would send them to an unpublished
+    // package.
+    const message = libnodeRecordFor("windows-x64-msvc", undefined, "/out/app", {}, "/nonexistent");
+    expect(message).toContain("@scriptc/libnode-win32-x64");
+    expect(message).toContain("is not published yet");
+    expect(message).not.toContain("install @scriptc/libnode-win32-x64,");
+  });
+
+  test("keeps the self-build route where no pack is published", () => {
+    for (const target of ["x86_64-linux-musl", "wasm32-wasi"]) {
+      const hint = nodeIslandPackHint(use, { SCRIPTC_TARGET: target });
+      expect(hint).not.toContain("npm i @scriptc/libnode-");
+      expect(hint).toContain("packages/libnode-common/build-pack.mjs");
+    }
+  });
+
+  test("still says what to install when lowering recorded no use site", () => {
+    const hint = nodeIslandPackHint(undefined, { SCRIPTC_TARGET: "x86_64-linux-gnu" });
+    expect(hint).toContain("runs code in Node.js (@scriptc/node)");
+    expect(hint).toContain("npm i @scriptc/libnode-linux-x64-gnu@");
+  });
 });

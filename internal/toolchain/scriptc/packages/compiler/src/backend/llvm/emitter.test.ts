@@ -1,3 +1,4 @@
+import { textOfPart } from "../../text-parts.js";
 import { expect, test } from "vitest";
 import {
   BOOL,
@@ -7,12 +8,19 @@ import {
   VOID,
   type IrExpr,
   type IrFunction,
+  type IrLocal,
   type IrModule,
   type IrStmt,
   type IrType,
 } from "../../ir/ir.js";
-import { emitLlvmModule, emitLlvmModuleSource, LlEmitter } from "./emitter.js";
+import {
+  emitLlvmModule,
+  emitLlvmModuleSource,
+  LlEmitter,
+  UNWIND_CHAIN_MIN_VALUES,
+} from "./emitter.js";
 import { INLINE_STR_RELEASES_PER_FUNCTION } from "./shapes.js";
+import { moduleRuntimeFeatures, type RuntimeFeatures } from "../../ir/runtime-features.js";
 
 /** A pending-exception check: the inline active-cell test or a runtime call. */
 const PENDING_CHECK = /@scr_exc_(?:active|pending)\b/;
@@ -99,10 +107,14 @@ test("separate LLVM parts preserve complete module bytes in native, WASI, and de
     {},
     { wasi: true, pointerBits: 32 as const },
     { debugSources: new Map([[loc.file, "function main() {}"]]) },
+    // Every function's text as bytes, off the V8 heap.
+    { offHeapTextChars: 0 },
   ]) {
     const expected = emitLlvmModule(module, options);
-    expect(new LlEmitter(module, options).emitParts().join("\n")).toBe(expected);
-    expect(emitLlvmModuleSource(module, options)).toBe(expected);
+    expect(new LlEmitter(module, options).emitParts().map(textOfPart).join("\n")).toBe(expected);
+    const source = emitLlvmModuleSource(module, options);
+    // A parts array carries its own separators (the writer concatenates).
+    expect(typeof source === "string" ? source : source.map(textOfPart).join("")).toBe(expected);
   }
 });
 
@@ -122,15 +134,16 @@ test("the shared indexed-read helpers carry an inline hint", () => {
   });
   const define = (name: string): string =>
     llvm.split("\n").find((line) => line.startsWith("define") && line.endsWith(`{ ; ${name}`))!;
-  expect(define("%arr.idxOr.0")).toMatch(/\) inlinehint #0 \{/);
+  expect(define("%arr.idxOr.0")).toMatch(/\) align 64 inlinehint #0 \{/);
   expect(define("plain")).not.toContain("inlinehint");
 });
 
 test("bodies holding thousands of capture boxes compile unoptimized with boxes in memory", () => {
   const number = (value: number): IrExpr => ({ kind: "numLit", value, type: F64, loc });
   const read = (localId: string): IrExpr => ({ kind: "varRef", localId, type: F64, loc });
-  // A declaring body with `count` boxed bindings, and a closure body that
-  // receives `count` of them through its environment.
+  // A declaring body with `count` boxed bindings, each rebound so that it
+  // keeps its box, and a closure body that receives `count` of them
+  // through its environment.
   const declaring = (name: string, count: number): IrFunction => {
     const ids = Array.from({ length: count }, (_, i) => `${name}${i}`);
     return {
@@ -140,6 +153,7 @@ test("bodies holding thousands of capture boxes compile unoptimized with boxes i
       locals: ids.map((id) => ({ id, name: id, type: F64, mutable: true, boxed: true as const })),
       body: [
         ...ids.map((id, i): IrStmt => ({ kind: "varDecl", localId: id, init: number(i), loc })),
+        ...ids.map((id, i): IrStmt => ({ kind: "assign", localId: id, value: number(i), loc })),
         { kind: "return", value: read(ids[count - 1]!), loc },
       ],
       loc,
@@ -172,10 +186,10 @@ test("bodies holding thousands of capture boxes compile unoptimized with boxes i
     const lines = llvm.split("\n").slice(start);
     return lines.slice(0, lines.indexOf("}")).join("\n");
   };
-  expect(body("wide")).toMatch(/\) noinline optnone #0 \{/);
+  expect(body("wide")).toMatch(/\) align 64 noinline optnone #0 \{/);
   expect(body("wide")).toMatch(/store volatile ptr %[st]\d+, ptr %sc_l_wide0\b/);
   expect(body("wide")).toMatch(/= load volatile ptr, ptr %sc_l_wide511\b/);
-  expect(body("env")).toMatch(/\) noinline optnone #0 \{/);
+  expect(body("env")).toMatch(/\) align 64 noinline optnone #0 \{/);
   expect(body("env")).toMatch(/store volatile ptr %t\d+, ptr %sc_l_env0 ; captured env0/);
   expect(body("narrow")).not.toContain("optnone");
   expect(body("narrow")).not.toContain("volatile");
@@ -189,6 +203,115 @@ test("throwing-call count does not multiply identical scope cleanup", () => {
     expect(small.match(release)?.length).toBeGreaterThan(0);
     expect(large.match(release)?.length).toBe(small.match(release)?.length);
   }
+});
+
+/** `work` assigns the concatenation of `terms` calls of a function that can
+ * throw and returns a string: each call is a throw site, and each result
+ * stays alive until the statement ends. */
+function concatenationModule(terms: number): IrModule {
+  const made = (): IrExpr => ({ kind: "call", callee: "made", args: [], type: STRING, loc });
+  let sum = made();
+  for (let i = 1; i < terms; i++)
+    sum = { kind: "strConcat", left: sum, right: made(), type: STRING, loc };
+  const module = moduleFor([{ kind: "assign", localId: "later", value: sum, loc }]);
+  return {
+    ...module,
+    functions: [
+      ...module.functions,
+      {
+        name: "made",
+        params: [],
+        returnType: STRING,
+        locals: [],
+        body: [{ kind: "throw", value: literal("oops"), loc }],
+        loc,
+      },
+    ],
+  };
+}
+function workBody(llvm: string): string {
+  const start = llvm.split("\n").findIndex((line) => /^define .*\{ ; work$/.test(line));
+  const lines = llvm.split("\n").slice(start);
+  return lines.slice(0, lines.indexOf("}") + 1).join("\n");
+}
+const stringReleases = (body: string): number =>
+  body.match(/call void @scr_str_release\(ptr/g)?.length ?? 0;
+
+test("a statement's throw sites share the releases of the values it holds", () => {
+  // Under the limit every throw site releases its values in its own block.
+  const few = workBody(emitLlvmModule(concatenationModule(UNWIND_CHAIN_MIN_VALUES / 2)));
+  expect(few).not.toMatch(/^exc\.release\d+:$/m);
+  // Past it, a site that holds one more value adds one block that releases
+  // that value and continues with the blocks of the values before it.
+  const sizes = [2, 4, 8].map((factor) => factor * UNWIND_CHAIN_MIN_VALUES);
+  const [small, medium, large] = sizes.map((terms) =>
+    workBody(emitLlvmModule(concatenationModule(terms))),
+  );
+  const blocks = [...large!.matchAll(/^exc\.release\d+:\n((?:  [^\n]*\n)+)/gm)];
+  expect(blocks.length).toBeGreaterThan(sizes[2]! - UNWIND_CHAIN_MIN_VALUES - 2);
+  for (const block of blocks) {
+    const lines = block[1]!.trimEnd().split("\n");
+    expect(stringReleases(block[1]!)).toBe(1);
+    // LLVM must not merge the call with the ordinary path's releases.
+    expect(block[1]!).toMatch(/call void @scr_str_release\(ptr %t\d+\)(?: nounwind)? nomerge\n/);
+    expect(lines.at(-1)).toMatch(/^  br label %exc\.(?:release|cleanup)\d+$/);
+  }
+  // The releases grow with the values held, not with their square: twice
+  // the values add about twice the releases (written out at every site,
+  // they added four times as many, thousands here).
+  const growth = stringReleases(large!) - stringReleases(medium!);
+  expect(growth).toBeGreaterThan(0);
+  expect(growth).toBeLessThan(3 * (stringReleases(medium!) - stringReleases(small!)));
+});
+
+/** `n` owned string bindings, each followed by a may-throw call: every call
+ * site sees one more live binding than the previous site, the shape of a
+ * factory that declares a binding between two concatenations. */
+function wideModule(n: number): IrModule {
+  const module = moduleFor([]);
+  const work = module.functions[1]!;
+  const locals: IrLocal[] = [];
+  const body: IrStmt[] = [];
+  for (let i = 0; i < n; i++) {
+    locals.push({ id: `w${i}`, name: `w${i}`, type: STRING, mutable: true });
+    const owned: IrExpr = {
+      kind: "strConcat",
+      left: literal("x"),
+      right: literal("y"),
+      type: STRING,
+      loc,
+    };
+    body.push({ kind: "varDecl", localId: `w${i}`, init: owned, loc });
+    body.push(call());
+  }
+  work.locals = [...work.locals, ...locals];
+  // The param rebinds moduleFor appends stay: they make the parameters owned.
+  work.body = [...body, ...work.body];
+  return module;
+}
+
+test("throw sites with many live bindings release from a shared chain", () => {
+  // Few live bindings keep one cleanup block per site.
+  const few = workBody(emitLlvmModule(wideModule(8)));
+  expect(few).not.toMatch(/^exc\.release\d+:$/m);
+  const releases = (n: number) => stringReleases(workBody(emitLlvmModule(wideModule(n))));
+  // Each site adds one binding and continues into the previous site's
+  // releases: the calls grow with the bindings, not with their square.
+  const small = releases(100);
+  const medium = releases(200);
+  const large = releases(400);
+  expect(medium - small).toBeGreaterThan(0);
+  expect(large - medium).toBeLessThan(2.5 * (medium - small));
+  // Whichever statement values each site also holds add a few per site; the
+  // bindings alone would be one per site. The old emission wrote the whole
+  // live list at every site: quadratic, about 20,000 calls at 200 bindings.
+  expect(large).toBeLessThan(6 * 400);
+  // The chain keeps every release in its own block with the no-merge mark.
+  const blocks = [
+    ...workBody(emitLlvmModule(wideModule(200))).matchAll(/^exc\.release\d+:\n((?:  [^\n]*\n)+)/gm),
+  ];
+  expect(blocks.length).toBeGreaterThan(0);
+  for (const block of blocks) expect(block[1]!).toMatch(/br label %exc\.(?:release|cleanup)\d+\n$/);
 });
 
 test("detached exit defines the runtime opt-in symbol only when requested", () => {
@@ -545,6 +668,30 @@ test("class constructor probes test the function tag and borrow across a literal
   expect(computed).toContain("call zeroext i1 @scr_dyn_class_is_key(");
 });
 
+test("a class-value table's index folds the function's signature key inline", () => {
+  const dyn: IrType = { kind: "dyn" };
+  const index: IrExpr = {
+    kind: "libCall",
+    fn: "dyn.classValueHash",
+    args: [ref(dyn), { kind: "numLit", value: 5, type: { kind: "f64" }, loc: receiverLoc }],
+    type: { kind: "f64" },
+    loc: receiverLoc,
+  };
+  const text = work(index, dyn);
+  // The receiver is borrowed, only a function value is inspected, and the
+  // key is the signature literal: its length and last four bytes.
+  expect(text).not.toContain("call ptr @scr_dyn_retain_v(");
+  expect(text).toMatch(/icmp eq i32 %t\d+, 8\b/);
+  expect(text).toContain("; ->v.fn.sig");
+  expect(text).toContain("@strlen(ptr");
+  expect(text).toMatch(/mul i32 %t\d+, -1640531535\b/);
+  // The slot: the folded word's high five bits after the second multiply.
+  expect(text).toMatch(/mul i32 %t\d+, -2048144789\b/);
+  expect(text).toMatch(/lshr i32 %t\d+, 27\b/);
+  expect(text).toContain("store i32 -1, ptr");
+  expect(text).not.toContain("@scr_dyn_class_is_key(");
+});
+
 test("class brand probes compare the program's key constant before the key text", () => {
   const dyn: IrType = { kind: "dyn" };
   const key: IrExpr = { kind: "strLit", value: "object:Example", type: STRING, loc: receiverLoc };
@@ -806,4 +953,90 @@ test("synchronous bodies load the active exception cell once for all pending che
   const looped = body(emitLlvmModule({ ...moduleFor([spin]), workers: true }, elf), "sc_f_work");
   expect(looped.match(/= load atomic i32, ptr @scr_exc_flag monotonic/g)).toHaveLength(1);
   expect(looped).not.toContain("unordered");
+});
+
+test("console.trace tests the pending exception after its write; console.log does not", () => {
+  // console.trace formats an Error stack, and a program's own
+  // Error.prepareStackTrace refuses that format with the named Error, so the
+  // intrinsic leaves an exception pending and the emitter unwinds on it
+  // right after the call (may-throw.ts seeds the same intrinsic).
+  const intrinsic = (name: "console.log" | "console.trace", fnName: string): IrFunction => ({
+    name: fnName,
+    params: [],
+    returnType: VOID,
+    locals: [],
+    body: [{ kind: "exprStmt", expr: { kind: "intrinsic", name, args: [], type: VOID, loc }, loc }],
+    loc,
+  });
+  const base = moduleFor([]);
+  const llvm = emitLlvmModule({
+    ...base,
+    functions: [
+      ...base.functions,
+      intrinsic("console.trace", "traces"),
+      intrinsic("console.log", "logs"),
+    ],
+  });
+  const bodyOf = (name: string): string => {
+    const lines = llvm.split("\n");
+    const start = lines.findIndex((line) => line.endsWith(`{ ; ${name}`));
+    expect(start).toBeGreaterThanOrEqual(0);
+    return lines.slice(start, lines.indexOf("}", start)).join("\n");
+  };
+  expect(bodyOf("traces")).toContain("call void @scr_console_trace");
+  expect(bodyOf("traces")).toMatch(PENDING_CHECK);
+  expect(bodyOf("logs")).toContain("call void @scr_console_log");
+  expect(bodyOf("logs")).not.toMatch(PENDING_CHECK);
+});
+
+test("workerThreads decides the program's own storage, not the runtime units", () => {
+  // A function used as a value and a module variable are program storage.
+  const value: IrStmt = {
+    kind: "exprStmt",
+    expr: {
+      kind: "closure",
+      fnName: "work",
+      captures: [],
+      type: { kind: "func", params: [], ret: VOID },
+      loc,
+    },
+    loc,
+  };
+  const mod = moduleFor([value]);
+  const withGlobal: IrModule = {
+    ...mod,
+    // A declared function has no captures, so a value of it is the interned
+    // closure global.
+    functions: mod.functions.map(({ captures: _captures, ...fn }) => fn),
+    globals: [{ id: "%g.main.count", name: "count", type: F64, mutable: true }],
+  };
+  const options = { targetTriple: "x86_64-unknown-linux-gnu" };
+
+  // MessageChannel only: the worker-mode runtime units are linked, but
+  // compiled code runs on one thread, so its storage stays ordinary.
+  const units = emitLlvmModule({ ...withGlobal, workers: true, workerThreads: false }, options);
+  expect(units).toMatch(/@sc_fc_work = internal global %ScrClosure/);
+  expect(units).toMatch(/@sc_g_main_count = internal global double/);
+
+  // A Worker can run compiled code on another thread: the same storage is
+  // thread-local, and so is the runtime's (its units are worker-mode).
+  const threaded = emitLlvmModule({ ...withGlobal, workers: true, workerThreads: true }, options);
+  // ELF executables use the local-exec TLS model.
+  expect(threaded).toMatch(
+    /@sc_fc_work = internal thread_local(?:\(localexec\))? global %ScrClosure/,
+  );
+  expect(threaded).toMatch(
+    /@sc_g_main_count = internal thread_local(?:\(localexec\))? global double/,
+  );
+  const errorVts = /@scr_error_vts = external thread_local(?:\(localexec\))? global/;
+  expect(units).toMatch(errorVts);
+  expect(threaded).toMatch(errorVts);
+});
+
+test("emission reports the module's runtime features it computed", () => {
+  const mod = moduleFor([call()]);
+  const out: { runtimeFeatures?: RuntimeFeatures } = {};
+  emitLlvmModuleSource(mod, { runtimeFeaturesOut: out });
+  expect(out.runtimeFeatures).toBeDefined();
+  expect(out.runtimeFeatures).toEqual(moduleRuntimeFeatures(mod));
 });

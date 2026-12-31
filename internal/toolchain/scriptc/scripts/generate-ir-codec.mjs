@@ -1,6 +1,6 @@
-import * as ts from "./typescript.mjs";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,11 +12,13 @@ import { fileURLToPath } from "node:url";
 // index of the arm a runtime test picks. The byte format is in codec.ts.
 // `--check` fails when the file is stale.
 const root = fileURLToPath(new URL("..", import.meta.url));
+const require = createRequire(join(root, "package.json"));
+const ts = require("typescript5");
 const irPath = join(root, "packages/compiler/src/ir/ir.ts");
 const target = join(root, "packages/compiler/src/ir/codec.generated.ts");
 
-const { program, checker, close } = ts.openProject([irPath], { strict: true, target: "es2022" });
-try {
+const program = ts.createProgram([irPath], { strict: true, target: ts.ScriptTarget.ES2022 });
+const checker = program.getTypeChecker();
 const source = program.getSourceFile(irPath);
 
 /** Exported type names of ir.ts, by the type they declare. */
@@ -36,7 +38,7 @@ ts.forEachChild(source, (node) => {
  * IrExpr's coder. */
 const exportedBy = new Map();
 for (const [type, name] of exported) {
-  const parts = ts.isUnionType(type) ? type.getTypes() : [type];
+  const parts = type.isUnion() ? type.types : [type];
   const key = parts
     .map((p) => p.id)
     .sort((a, b) => a - b)
@@ -61,13 +63,13 @@ const BOOLEAN = F.BooleanLike;
 /** An intersection no value has: `IrType & { kind: "record" }` distributes
  * over IrType's members, and all but one give `kind` two literal types. */
 function impossible(type) {
-  return ts.isIntersectionType(type) && checker.typeToString(type) === "never";
+  return type.isIntersection() && checker.typeToString(type) === "never";
 }
 
 /** The parts of `type` that are not null or undefined, and which of the two
  * it allows. */
 function split(type) {
-  const parts = ts.isUnionType(type) ? type.getTypes() : [type];
+  const parts = type.isUnion() ? type.types : [type];
   return {
     present: parts.filter((part) => (part.flags & (NULLISH | F.Never)) === 0 && !impossible(part)),
     nullable: parts.some((part) => (part.flags & F.Null) !== 0),
@@ -80,7 +82,7 @@ function kindOf(type) {
   const kind = checker.getPropertyOfType(type, "kind");
   if (kind === undefined) return null;
   const kindType = checker.getTypeOfSymbol(kind);
-  return ts.isStringLiteralType(kindType) ? kindType.value : null;
+  return kindType.isStringLiteral() ? kindType.value : null;
 }
 
 /** How a value of the non-nullish `parts` is coded. */
@@ -245,11 +247,46 @@ function decodeValue(type, typeExpr, where, optional) {
   return `r.tag(2, "${where}") === 0 ? ${nullable ? "null" : "undefined"} : ${read}`;
 }
 
+/** The literal values a scalar union declares, or undefined when an arm
+ * is not a literal. */
+function literalDomain(parts) {
+  const values = [];
+  for (const part of parts) {
+    if (part.isStringLiteral()) values.push(part.value);
+    else if (part.isNumberLiteral()) values.push(part.value);
+    else return undefined;
+  }
+  return values;
+}
+
+/** The schema descriptor of a field or array element (schema.ts). `k`
+ * names a scalar; `r` names the table entry of an object, array or union.
+ * `u`/`n` record that the declaration admits undefined or null. */
+function describeParts(parts, typeExpr, where) {
+  const coder = coderFor(parts, presentExpr(typeExpr), where);
+  if (coder.code === "string" || coder.code === "number" || coder.code === "bool") {
+    const descriptor = { k: coder.code === "bool" ? "boolean" : coder.code };
+    const literals = coder.code === "bool" ? undefined : literalDomain(parts);
+    if (literals !== undefined) descriptor.e = literals;
+    return descriptor;
+  }
+  return { r: coder.name };
+}
+
+function describeValue(type, typeExpr, where, optional) {
+  const { present, nullable, undefinable } = split(type);
+  const descriptor = describeParts(present, typeExpr, where);
+  if (optional || undefinable) descriptor.u = true;
+  if (nullable) descriptor.n = true;
+  return descriptor;
+}
+
 /** Field reads and writes of one object type. */
 function objectLines(type, typeExpr, where, kind) {
   const enc = [];
   const dec = [];
   const fields = [];
+  const declaredFields = [];
   let index = 0;
   for (const property of checker.getPropertiesOfType(type)) {
     if (property.name === "kind" && kind !== null) continue;
@@ -264,6 +301,11 @@ function objectLines(type, typeExpr, where, kind) {
     const local = `f${index++}`;
     dec.push(`const ${local} = ${decodeValue(fieldType, fieldExpr, at, optional)};`);
     fields.push({ name: property.name, local, optional });
+    declaredFields.push({
+      n: property.name,
+      ...(optional ? { o: true } : {}),
+      d: describeValue(fieldType, fieldExpr, at, optional),
+    });
   }
   // The object is built with its fields in declaration order, an absent
   // optional field left out where it would stand: an object whose keys
@@ -283,17 +325,23 @@ function objectLines(type, typeExpr, where, kind) {
     `const ${declared}: readonly string[] = ${JSON.stringify([...(kind === null ? [] : ["kind"]), ...fields.map((f) => f.name)])};`,
   );
   enc.unshift(`w.keys(Object.keys(v), ${declared});`);
-  return { enc, dec };
+  return { enc, dec, declaredFields };
 }
 
 /** The declared field names of each object type, for IrWriter.keys. */
 const keyLists = [];
 
+/** The generated shape table the external IR validator walks (schema.ts),
+ * by coder name. Emitted as JSON; a change to ir.ts regenerates it with
+ * the coders. */
+const schema = new Map();
+
 const body = [];
 function emit(coder) {
   const { name, typeExpr } = coder;
   if (coder.code === "object") {
-    const { enc, dec } = objectLines(coder.type, typeExpr, coder.where, null);
+    const { enc, dec, declaredFields } = objectLines(coder.type, typeExpr, coder.where, null);
+    schema.set(name, { t: "object", f: declaredFields });
     body.push(
       `function enc${name}(w: IrWriter, v: ${typeExpr}): void {`,
       ...enc.map((l) => `  ${l}`),
@@ -307,6 +355,7 @@ function emit(coder) {
     const item = checker.getTypeArguments(coder.item)[0];
     const itemExpr = `${typeExpr}[number]`;
     const at = `${coder.where}[]`;
+    schema.set(name, { t: "array", i: describeValue(item, itemExpr, at, false) });
     const enc = encodeValue("item", item, itemExpr, at, false);
     const dec = decodeValue(item, itemExpr, at, false);
     body.push(
@@ -326,12 +375,15 @@ function emit(coder) {
     );
   } else if (coder.code === "kinds") {
     const members = [...coder.members].sort((a, b) => (kindOf(a) < kindOf(b) ? -1 : 1));
+    let kinds = schema.get(name);
+    if (kinds === undefined) schema.set(name, (kinds = { t: "kinds", m: [] }));
     const enc = [`function enc${name}(w: IrWriter, v: ${typeExpr}): void {`, "  switch (v.kind) {"];
     const dec = [`function dec${name}(r: IrReader): ${typeExpr} {`, `  switch (r.length()) {`];
     members.forEach((member, index) => {
       const kind = kindOf(member);
       const memberExpr = `Extract<${typeExpr}, { kind: ${JSON.stringify(kind)} }>`;
       const lines = objectLines(member, memberExpr, `${coder.where}<${kind}>`, kind);
+      kinds.m.push({ k: kind, f: lines.declaredFields });
       enc.push(
         `    case ${JSON.stringify(kind)}: {`,
         `      w.length(${index});`,
@@ -390,6 +442,13 @@ function emit(coder) {
       enc.push(`  if (${test}) {`, `    w.length(${index});`, `    ${write}`, "    return;", "  }");
       dec.push(`    case ${index}:`, `      return ${read} as ${typeExpr};`);
     });
+    schema.set(name, {
+      t: "arms",
+      a: coder.arms.map((arm, index) => ({
+        t: arm.test,
+        d: describeParts(arm.parts, typeExpr, `${coder.where}|${index}`),
+      })),
+    });
     enc.push(`  throw new Error("IR codec: no arm of ${name} matches");`, "}");
     dec.push("  }", `  throw new Error("IR codec: invalid ${name} arm");`, "}", "");
     body.push(...enc, ...dec);
@@ -405,6 +464,7 @@ const lines = [
   "// Run `pnpm generate:ir-codec` after changing the IR's types.",
   `import type { ${[...used].sort().join(", ")} } from "./ir.js";`,
   'import type { IrReader, IrWriter } from "./codec.js";',
+  'import type { IrSchemaTable } from "./schema.js";',
   "",
   "/** A digest of the coders below: an encoding written with other coders is",
   " * refused instead of misread, also after a change that keeps IR_VERSION. */",
@@ -429,6 +489,10 @@ const lines = [
   "",
   ...keyLists,
   "",
+  "/** The declared fields of every record and `kind` union, for the external",
+  " * IR validator (schema.ts). */",
+  `export const IR_SCHEMA: IrSchemaTable = ${JSON.stringify(Object.fromEntries(schema))};`,
+  "",
   ...body,
 ];
 const text = lines.join("\n");
@@ -436,5 +500,3 @@ if (process.argv.includes("--check")) {
   if (readFileSync(target, "utf8") !== text)
     throw new Error("codec.generated.ts is stale; run node scripts/generate-ir-codec.mjs");
 } else writeFileSync(target, text);
-
-} finally { close(); }

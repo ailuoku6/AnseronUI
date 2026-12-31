@@ -10,7 +10,7 @@ import { moduleUsesDynTier } from "../src/ir/runtime-features.js";
 function body(llvm: string, name: string): string {
   const match = llvm.match(
     new RegExp(
-      `define internal [^\\n]+ @sc_(?:b)?f_${name}(?:\\.i32)?\\([^\\n]*\\) #0 \\{([\\s\\S]*?)\\n\\}`,
+      `define internal [^\\n]+ @sc_(?:b)?f_${name}(?:\\.i32)?\\([^\\n]*\\) align 64 #0 \\{([\\s\\S]*?)\\n\\}`,
     ),
   );
   expect(match, `${name} LLVM function`).not.toBeNull();
@@ -44,24 +44,28 @@ console.log(read(o), at(dyn([5, 6]), 1), call(o), o.n);
     expect(validateModule(mod)).toEqual([]);
     expect(moduleUsesDynTier(mod)).toBe(true);
     const llvm = emitLlvmModule(mod);
-    // Each site owns a zeroed thread-local cache record.
+    // Each site owns a zeroed thread-local cache record, named by the
+    // function that holds the site and its place in it.
     expect(llvm).toMatch(
-      /@sc_js_ic_0 = internal (thread_local )?global \[21 x i64\] zeroinitializer/,
+      /@sc_js_ic\.sc_f_read\.0 = internal (thread_local )?global \[21 x i64\] zeroinitializer/,
     );
+    expect(llvm).not.toMatch(/@sc_js_ic_\d/);
     expect(body(llvm, "read")).toContain("@scr_js_get_probe(");
     expect(body(llvm, "write")).toContain("@scr_js_store_probe(");
     // Reads and writes test the first two entries inline: the second
     // starts 40 bytes into the record.
     for (const site of ["read", "write"])
-      expect(body(llvm, site)).toMatch(/getelementptr inbounds i8, ptr @sc_js_ic_\d+, i64 40$/m);
+      expect(body(llvm, site)).toMatch(
+        /getelementptr inbounds i8, ptr @sc_js_ic\.[\w.$]+, i64 40$/m,
+      );
     expect(body(llvm, "at")).toContain("@scr_js_keyed_probe(");
     expect(body(llvm, "call")).toContain("@scr_js_load_probe(");
-    // A compound assignment stores its number result from the jsval: an
-    // unshared number cell is updated in place.
-    expect(body(llvm, "bump")).toMatch(/store double %t\d+, ptr %t\d+/);
+    // A compound assignment stores its result's jsval word in the slot: the
+    // old word is loaded, the new one stored, and an old cell released.
+    expect(body(llvm, "bump")).toMatch(/store ptr %t\d+, ptr %t\d+/);
     // The helper stays the out-of-line slow path of every site.
     expect(body(llvm, "read")).toMatch(
-      /@sc_bf__x25_dyn_class_property_\d+\(ptr %t\d+\) noinline cold/,
+      /@sc_bf__x25_dyn_class_property_[0-9a-f]+\(ptr %t\d+\) noinline cold/,
     );
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -133,7 +137,7 @@ console.log(JSON.stringify(make(1, "c")), top.t);
     // Zero ways: no cache entry is tested inline, so the site branches to
     // the probe without loading an entry.
     expect(body(llvm, "read")).not.toMatch(
-      /getelementptr inbounds i8, ptr @sc_js_ic_\d+, i64 \d+$/m,
+      /getelementptr inbounds i8, ptr @sc_js_ic[._][\w.$]+, i64 \d+$/m,
     );
   } finally {
     delete process.env["SCRIPTC_DEBUG_JS_IC_WAYS"];
@@ -223,8 +227,39 @@ console.log(read(p), read(t), read(dyn(new Gauge())), read({ x: 1 }), tag(t));
     // the helper.
     expect(read.match(/^icc\.m\d+:/gm)).toHaveLength(2);
     expect(read).toContain("@scr_js_get_probe(");
-    expect(read).toMatch(/@sc_b?f__x25_dyn_class_property_\d+\(ptr %t\d+\) noinline cold/);
+    expect(read).toMatch(/@sc_b?f__x25_dyn_class_property_[0-9a-f]+\(ptr %t\d+\) noinline cold/);
     expect(body(llvm, "tag").match(/^icc\.m\d+:/gm)).toHaveLength(1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("property reads answer the fields of a class-case table's classes inline", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-js-ic-capsule-case-"));
+  try {
+    const entry = join(dir, "main.js");
+    const outPath = join(dir, "main.ir.json");
+    const classes = Array.from({ length: 12 }, (_, i) => `C${i}`);
+    await writeFile(
+      entry,
+      [
+        ...classes.map((name) => `class ${name} {\n  constructor(x) { this.x = x; }\n}`),
+        "function dyn(v) { return v; }",
+        "function read(o) { return o.x; }",
+        ...classes.map((name, i) => `var p${i} = dyn(new ${name}(${i}));`),
+        `console.log(${classes.map((_, i) => `read(p${i})`).join(", ")}, read({ x: 1 }));`,
+      ].join("\n"),
+    );
+    const result = await compile(entry, { outDir: dir, outPath, outputKind: "ir" });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    const mod = deserializeModule(await readFile(outPath, "utf8"));
+    expect(validateModule(mod)).toEqual([]);
+    const llvm = emitLlvmModule(mod);
+    // The helper selects most of the classes from a table; the site still
+    // loads each class's field after its own key compare.
+    expect(llvm).toMatch(/^class\.case\.hashed\d*:/m);
+    expect(body(llvm, "read").match(/^icc\.m\d+:/gm)).toHaveLength(classes.length);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
@@ -279,8 +314,8 @@ console.log(list[2].sum(5));
     const move = body(llvm, "move");
     expect(inline(move)).toBe(1);
     expect(move).toContain("@sc_bf__x25_dyn_class_receiver_x3a_Fast_step(");
-    expect(move).toMatch(/@sc_b?f__x25_dyn_class_callback_\d+\([^)]*\) noinline cold/);
-    expect(move).toMatch(/@sc_b?f__x25_dyn_class_call_\d+\([^)]*\) noinline cold/);
+    expect(move).toMatch(/@sc_b?f__x25_dyn_class_callback_[0-9a-f]+\([^)]*\) noinline cold/);
+    expect(move).toMatch(/@sc_b?f__x25_dyn_class_call_[0-9a-f]+\([^)]*\) noinline cold/);
     const total = body(llvm, "total");
     expect(inline(total)).toBe(3);
     expect(total).toMatch(/switch i32 %t\d+, label %iccall\.slow\d+ \[/);
@@ -314,9 +349,75 @@ console.log(len2({ x: 3, y: 4 }), typeof parsed);
     const mod = deserializeModule(await readFile(outPath, "utf8"));
     expect(moduleUsesDynTier(mod)).toBe(false);
     const llvm = emitLlvmModule(mod);
-    expect(llvm).not.toContain("@sc_js_ic_");
+    expect(llvm).not.toMatch(/@sc_js_ic[._]/);
     expect(llvm).not.toContain("@scr_js_");
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("computed sites get element arms by default and the key path on opt-out", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scriptc-js-ic-index-"));
+  const source = `
+function dyn(v) { return v; }
+function at(xs, i) { return xs[i]; }
+function put(xs, i, v) { xs[i] = v; }
+var bytes = dyn(new Uint8Array(4));
+var text = dyn("abcd");
+var list = dyn([1, 2, 3]);
+put(bytes, 0, 7);
+put(list, 0, 8);
+put({ k: 1 }, "k", 2);
+console.log(at(bytes, 1), at(text, 2), at(list, 1), at({ k: 9 }, "k"));
+console.log(bytes[0], list[0], text[0]);
+`;
+  const compileWith = async (value: string | undefined): Promise<string> => {
+    // The flag is a load-time constant, so each build compiles against a
+    // fresh module graph in which it is set.
+    if (value === undefined) delete process.env["SCRIPTC_DYN_INDEX_FASTPATH"];
+    else process.env["SCRIPTC_DYN_INDEX_FASTPATH"] = value;
+    vi.resetModules();
+    const fresh = await import("../src/index.js");
+    const { emitLlvmModule: emit } = await import("../src/backend/llvm/emitter.js");
+    const name = value === undefined ? "default" : value;
+    const entry = join(dir, `${name}.js`);
+    const outPath = join(dir, `${name}.ir.json`);
+    await writeFile(entry, source);
+    const result = await fresh.compile(entry, { outDir: dir, outPath, outputKind: "ir" });
+    if (!result.ok)
+      throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+    return emit(fresh.deserializeModule(await readFile(outPath, "utf8")));
+  };
+  try {
+    const off = await compileWith("0");
+    // With the opt-out the computed sites form the key string as before.
+    expect(body(off, "at")).not.toContain("@scr_dyn_bytes_index_get(");
+    expect(body(off, "at")).not.toContain("@scr_dyn_string_index_get(");
+    expect(body(off, "put")).not.toContain("@scr_dyn_index_set(");
+
+    for (const arms of [await compileWith(undefined), await compileWith("1")]) {
+      const at = body(arms, "at");
+      // A typed array and a string answer an integral index from the
+      // runtime's own element getters, in front of the keyed probe and the
+      // helper.
+      expect(at).toContain("@scr_dyn_bytes_index_get(");
+      expect(at).toContain("@scr_dyn_string_index_get(");
+      expect(at).toContain("@scr_js_keyed_probe(");
+      expect(at).toMatch(
+        /@sc_b?f__x25_dyn_class_computed_[0-9a-f]+\(ptr %t\d+, ptr %t\d+\) noinline cold/,
+      );
+      // A computed write stores a number key's element through the runtime
+      // and keeps its helper for every other receiver, key and rejected
+      // store.
+      const put = body(arms, "put");
+      expect(put).toContain("@scr_dyn_index_set(");
+      expect(put).toMatch(
+        /@sc_b?f__x25_dyn_class_computed_[0-9a-f]+\(ptr %t\d+, ptr %t\d+, ptr %t\d+\) noinline cold/,
+      );
+    }
+  } finally {
+    delete process.env["SCRIPTC_DYN_INDEX_FASTPATH"];
+    vi.resetModules();
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -384,16 +485,16 @@ console.log(sum(dyn(JSON.parse('{"a":1,"b":2,"c":3}'))), sum(dyn(JSON.parse('{"c
     // The group's record and its key list are private to the module: four
     // entries of a layout and a slot per key, and one pointer per key.
     expect(llvm).toMatch(
-      /@sc_js_group_0 = internal (thread_local )?global \[9 x i64\] zeroinitializer/,
+      /@sc_js_group\.sc_f_sum\.0 = internal (thread_local )?global \[9 x i64\] zeroinitializer/,
     );
-    expect(llvm).toMatch(/@sc_gkeys_0 = internal constant \[3 x ptr\]/);
+    expect(llvm).toMatch(/@sc_gkeys_\d+ = internal constant \[3 x ptr\]/);
     const sum = body(llvm, "sum");
     // One layout probe answers all three members, so none of them keeps
     // its own read site.
     expect(sum.match(/@scr_js_group_probe\(/g)).toHaveLength(1);
     expect(sum).not.toContain("@scr_js_get_probe(");
     // The guard compares the subject's layout against the record's ways.
-    expect(sum).toContain("load ptr, ptr @sc_js_group_0");
+    expect(sum).toContain("load ptr, ptr @sc_js_group.sc_f_sum.0");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

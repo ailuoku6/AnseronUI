@@ -15,13 +15,30 @@ import {
   runtimeForbiddenStrings,
 } from "./artifact-policy.mjs";
 import { createDeterministicArchive } from "./archive.mjs";
-import { buildRuntimeUnit, resolveRuntimeUnitHelper } from "./runtime-unit.mjs";
+import { buildRuntimeUnit, hostHelperPath, resolveRuntimeUnitHelper } from "./runtime-unit.mjs";
+import { probeHardeningSupport, runtimeHardeningFlags } from "./hardening.mjs";
 import { installRuntimePack, withBuildLock } from "./build-state.mjs";
 import { shareIdenticalArtifacts } from "./share-artifacts.mjs";
 import { parallelMap } from "./parallel-map.mjs";
+import { profileMatchSummary } from "./profile-match.mjs";
 import { zlibInputs } from "./zlib-inputs.mjs";
 import { zstdInputs } from "./zstd-inputs.mjs";
-import { ICU_DATA_FILE, ensurePackIcuData, ensureIcuSources, icuSourceList } from "./icu-data.mjs";
+import { sqliteInputs } from "./sqlite-inputs.mjs";
+import {
+  ICU_DATA_FILE,
+  ensurePackIcuData,
+  ensureDarwinPackIcuData,
+  ensureIcuSources,
+  icuSourceList,
+} from "./icu-data.mjs";
+import { unitVendorIncludes } from "./unit-includes.mjs";
+import { assertUnwindTails, moveUnwindTailLast, unwindTailCompileFlags } from "./unwind-tail.mjs";
+import {
+  keepsUnwindTable,
+  objectKeepsUnwindTable,
+  packStripsUnwindTables,
+} from "../unwind-units.mjs";
+import { assertPackIcu } from "./pack-icu-check.mjs";
 
 const run = promisify(execFile);
 
@@ -47,16 +64,22 @@ const vendorRoot = join(runtimeRoot, "vendor");
 const outputRoot = join(packageRoot, "artifacts");
 const manifestPath = join(packageRoot, "runtime-pack.json");
 // ICU (and so every ICU-answered Intl form) ships only in the packs that opt
-// in with `icu: true` — linux-x64-gnu in this slice, the one pack whose build
-// runs Zig's C++ driver for a glibc target. Every other pack omits the unit
-// and the archive, and the compiler refuses Intl there (SC3002).
+// in with `icu`. Two shapes:
+//   - `icu: true` builds the pinned ICU into the pack (libscriptc-icu.a via
+//     Zig's C++ driver for a glibc target): linux-x64-gnu.
+//   - `icu: "system"` links no ICU at all and calls the host's library
+//     through scr_intl_icu_system.c (macOS: /usr/lib/libicucore.A.dylib is
+//     the same ICU 78 C API with symbol renaming off), shipping only the
+//     data file so the formats match the Linux pack's.
+// Every other pack omits the unit, the archive and the data, and the
+// compiler refuses Intl there (SC3002).
+const icuBuiltIn = config.icu === true;
+const icuFromSystem = config.icu === "system";
+const hasIcu = icuBuiltIn || icuFromSystem;
 const matrix = createRuntimePackMatrix({
   ...config,
-  omitOptionalSources: [
-    ...(config.omitOptionalSources ?? []),
-    ...(config.icu === true ? [] : ["scr_intl.c"]),
-  ],
-  omitArchives: [...(config.omitArchives ?? []), ...(config.icu === true ? [] : ["icu"])],
+  omitOptionalSources: [...(config.omitOptionalSources ?? []), ...(hasIcu ? [] : ["scr_intl.c"])],
+  omitArchives: [...(config.omitArchives ?? []), ...(icuBuiltIn ? [] : ["icu"])],
 });
 
 async function build() {
@@ -77,6 +100,18 @@ async function build() {
   const compilerArgs = config.compilerArgs ?? [];
   const archiver = process.env.AR ?? config.archiver ?? "ar";
   const archiverArgs = config.archiverArgs ?? [];
+  const objcopy = process.env.OBJCOPY ?? config.objcopy ?? "llvm-objcopy";
+  // Zig's C driver emits .eh_frame even with -fno-asynchronous-unwind-tables
+  // (it keeps the CIE and FDEs for its own use), so release and speed ELF
+  // objects drop the table after the compile instead.
+  const stripUnwindTables = async (object) => {
+    await run(objcopy, ["--remove-section=.eh_frame", "--remove-section=.eh_frame_hdr", object]);
+  };
+  // Optional hardening flags follow what this compiler accepts.
+  const hardeningSupport = await probeHardeningSupport({
+    compiler,
+    args: [...compilerArgs, ...config.targetArgs, ...(config.compilerFlags ?? [])],
+  });
   const commonFlags = [
     ...config.targetArgs,
     ...(config.compilerFlags ?? []),
@@ -113,21 +148,33 @@ async function build() {
   const quickjs = join(vendorRoot, "quickjs-ng");
   const zlib = join(vendorRoot, "zlib");
   const mbedtls = join(vendorRoot, "mbedtls");
+  const mlkem = join(vendorRoot, "mlkem-native");
   const brotli = join(vendorRoot, "brotli", "c");
   const zstd = join(vendorRoot, "zstd", "lib");
+  const sqlite = join(vendorRoot, "sqlite");
   // ICU is fetched from its pinned release, not vendored (see icu-inputs.mjs),
   // and only a pack that ships it pays for the download.
   const icuSourceRoot = async () =>
     ensureIcuSources(join(repoRoot, "node_modules", ".cache", "scriptc-icu-sources"));
-  const qjsSources = ["dtoa.c", "libregexp.c", "libunicode.c", "quickjs.c"];
   const lreSources = ["libregexp.c", "libunicode.c"];
   const zlibBuild = zlibInputs(config.target.llvm_triple);
   const zstdBuild = zstdInputs(config.target.llvm_triple);
+  const sqliteBuild = sqliteInputs(config.target.llvm_triple);
   const sha256 = async (path) =>
     createHash("sha256")
       .update(await readFile(path))
       .digest("hex");
-  const compile = async (source, output, flags) => {
+  // Every ELF object of the pack ends its unwind table with the entry of a
+  // function no executable links (unwind-tail.mjs), so that an edit to one
+  // function of a unit leaves the unwind entries of the unit's other
+  // functions, and every executable that links only those, byte-identical.
+  const unwindTailFlags = unwindTailCompileFlags(matrix.target.object_format);
+  const endUnwindTable = async (object) => {
+    if (unwindTailFlags.length === 0) return;
+    const bytes = await readFile(object);
+    if (moveUnwindTailLast(bytes)) await writeFile(object, bytes);
+  };
+  const compile = async (source, output, flags, unwindTail = true) => {
     await mkdir(dirname(output), { recursive: true });
     // Zig emits DWARF by default even for optimized C. Packaged runtime
     // objects omit source debug payload, matching clang's default; the
@@ -135,6 +182,7 @@ async function build() {
     await run(compiler, [
       ...compilerArgs,
       ...sourcePathFlags,
+      ...(unwindTail ? unwindTailFlags : []),
       ...flags,
       "-g0",
       "-c",
@@ -142,6 +190,7 @@ async function build() {
       "-o",
       output,
     ]);
+    if (unwindTail) await endUnwindTable(output);
   };
   // Speed-flavor executable units are emitted through the host LLVM helper
   // (runtime-unit.mjs), which promotes their local symbols and applies the
@@ -337,6 +386,7 @@ async function build() {
       await run(cxx[0], [
         ...cxx.slice(1),
         ...sourcePathFlags,
+        ...unwindTailFlags,
         ...unit.flags,
         ...(unit.define === undefined ? [] : [`-D${unit.define}`]),
         "-g0",
@@ -345,6 +395,7 @@ async function build() {
         "-o",
         output,
       ]);
+      await endUnwindTable(output);
       return output;
     });
     const output = join(root, "libscriptc-icu.a");
@@ -383,6 +434,33 @@ async function build() {
     // The executable `speed` flavor (--optimization=speed) exists only when
     // it differs from release: its static units are emitted through the host
     // LLVM helper.
+    // Without that helper no build of the pack can link the flavor, and every
+    // --optimization=speed build of the pack silently links its release
+    // runtime units instead, which is slower at run time. Say why it is
+    // missing here, where the pack is made.
+    if ("release" in matrix.flavors && unitHelper === null) {
+      // The reason mirrors resolveRuntimeUnitHelper's own refusals, in its
+      // order.
+      const helper = process.env.SCRIPTC_LLVM_CODEGEN ?? hostHelperPath(repoRoot);
+      const reason =
+        process.env.SCRIPTC_RUNTIME_BITCODE === "0"
+          ? "runtime bitcode output is disabled (SCRIPTC_RUNTIME_BITCODE=0)"
+          : config.bitcode === false
+            ? "the pack's build configuration disables runtime bitcode"
+            : helper === null
+              ? "this host has no LLVM codegen helper package"
+              : `the LLVM codegen helper at ${helper} is not usable for ${matrix.target.llvm_triple}`;
+      process.stdout.write(
+        `skipping the speed runtime flavor of ${packageManifest.name}: ${reason}; ` +
+          "build the helper with scripts/build-llvm-dist.mjs, then rebuild the pack to include it. " +
+          "--optimization=speed builds of this pack will link the release runtime units\n",
+      );
+    }
+    // A system-ICU pack (darwin) takes Darwin's resource-type cut; the S
+    // opt-in (SCRIPTC_DARWIN_ICU_DATA=system) ships no data at all and
+    // compiles the runtime's system-data branch instead.
+    const darwinSystemPack = config.icu === "system";
+    const systemOnlyData = darwinSystemPack && process.env.SCRIPTC_DARWIN_ICU_DATA === "system";
     const flavorPlan = [
       ...Object.entries(matrix.flavors),
       ...("release" in matrix.flavors && unitHelper !== null
@@ -391,11 +469,26 @@ async function build() {
     ];
     for (const [flavor, flavorSpec] of flavorPlan) {
       process.stdout.write(`building ${packageManifest.name} ${flavor} runtime\n`);
+      // Release and speed x86-64 ELF runtime objects carry no asynchronous
+      // unwind tables: an Error's backtrace shows the program's own frames,
+      // which the program object describes, and the runtime frames below
+      // them are internal. Dropping the runtime FDEs removes .eh_frame and
+      // .eh_frame_hdr from every executable. Dev and library flavors keep
+      // the tables: a debugger and an app linking the archive may unwind
+      // through them. So does the exception ABI's own unwinder and the Node
+      // island diagnostic report's backtrace (unwind-units.mjs), on every
+      // flavor. Other Linux architectures keep the tables because their
+      // unwinder (libgcc's forced unwind) needs an FDE on every frame
+      // between a throw and its handler; the x86-64 custom unwinder walks
+      // past a frame without one.
+      const dropUnwindTables =
+        (flavor === "release" || flavor === "speed") && packStripsUnwindTables(matrix.target);
+      const unwindTables = !dropUnwindTables;
       // Zig emits DWARF by default, including descriptions of functions
       // removed by section GC. Release packs must opt out explicitly.
       // Zig keeps frame pointers by default; Linux release (and speed) units
-      // drop them (unwinding still uses .eh_frame), which measurably speeds
-      // the small hot runtime leaves. Dev flavors keep them.
+      // drop them, which measurably speeds the small hot runtime leaves.
+      // Dev flavors keep frame pointers.
       const debugFlags =
         flavor.endsWith("release") || flavor === "speed"
           ? [
@@ -412,8 +505,18 @@ async function build() {
           for (const baseVariant of unit.variants) {
             const variant = {
               ...baseVariant,
-              defines: [...(flavorSpec.defines ?? []), ...baseVariant.defines],
+              defines: [
+                ...(flavorSpec.defines ?? []),
+                ...(systemOnlyData ? ["SCR_INTL_SYSTEM_DATA"] : []),
+                ...baseVariant.defines,
+              ],
             };
+            // The exception ABI's unwinder and the island diagnostic
+            // report's backtrace keep their tables; every other runtime
+            // unit drops them in the release and speed flavors.
+            const unitKeepsUnwind = keepsUnwindTable(unit.source);
+            const unitUnwindTables = unwindTables || unitKeepsUnwind;
+            const unitDropUnwindTables = dropUnwindTables && !unitKeepsUnwind;
             const output = join(
               stagedOutputRoot,
               flavor,
@@ -421,34 +524,38 @@ async function build() {
               variant.id,
               unit.source.replace(/\.c$/, ".o"),
             );
-            const includeFlags = [
-              ...(unit.source === "scr_regex.c" ? ["-I", quickjs] : []),
-              ...(unit.source === "scr_tls.c" ||
-              unit.source === "scr_cipher.c" ||
-              unit.source === "scr_ecdh.c" ||
-              unit.source === "scr_dh.c" ||
-              unit.source === "scr_pki.c" ||
-              unit.source === "scr_webcrypto_aes.c"
-                ? ["-I", join(mbedtls, "include")]
-                : []),
-              ...(unit.source === "scr_zlib.c" || unit.source === "scr_fetch.c"
-                ? ["-I", zlib]
-                : []),
-              ...(unit.source === "scr_brotli.c" ? ["-I", join(brotli, "include")] : []),
-              ...(unit.source === "scr_zstd.c" ? ["-I", zstd] : []),
-              // scr_intl.c includes ICU's C API headers straight from the
-              // fetched release: the core ones in source/common/unicode/*.h,
-              // and the format ones (udat.h, unumberformatter.h) in
-              // source/i18n/unicode/*.h.
-              ...(unit.source === "scr_intl.c"
-                ? [
-                    "-I",
-                    join(await icuSourceRoot(), "source", "common"),
-                    "-I",
-                    join(await icuSourceRoot(), "source", "i18n"),
-                  ]
-                : []),
-            ];
+            // The vendor include roots each unit compiles against, from the
+            // table the relocated-header check reads too.
+            const includeFlags = [];
+            for (const key of unitVendorIncludes(unit.source)) {
+              const dirs =
+                key === "quickjs"
+                  ? [quickjs]
+                  : key === "mbedtls"
+                    ? [join(mbedtls, "include")]
+                    : key === "zlib"
+                      ? [zlib]
+                      : key === "brotli"
+                        ? [join(brotli, "include")]
+                        : key === "zstd"
+                          ? [zstd]
+                          : key === "sqlite"
+                            ? [sqlite]
+                            : key === "icu"
+                              ? [
+                                  // ICU's C API headers come straight from
+                                  // the fetched release: the core ones in
+                                  // source/common/unicode/*.h, the format
+                                  // ones (udat.h, unumberformatter.h) in
+                                  // source/i18n/unicode/*.h.
+                                  join(await icuSourceRoot(), "source", "common"),
+                                  join(await icuSourceRoot(), "source", "i18n"),
+                                ]
+                              : (() => {
+                                  throw new Error(`unknown vendor include root ${key}`);
+                                })();
+              for (const dir of dirs) includeFlags.push("-I", dir);
+            }
             // Worker variants link only into executables, whose own TLS block
             // holds every runtime thread-local: on ELF the initial-exec model
             // makes each access one %fs-relative load, where the default
@@ -464,8 +571,20 @@ async function build() {
               flavorSpec.optimization,
               ...debugFlags,
               ...variant.defines.map((define) => `-D${define}`),
+              // Debug flavors keep the process stack budget for their fibers.
+              // Their bodies are unoptimized, their frames larger, and every
+              // async body stays a fiber (a stackless body needs the
+              // optimized form), so a top-level-await module's synchronous
+              // import graph still evaluates on a fiber and needs the depth
+              // Node's main stack gives it.
+              ...(flavorSpec.optimization === "-O0" ? ["-DSCR_FIBER_STACK=(8*1024*1024)"] : []),
               ...tlsFlags,
               ...includeFlags,
+              // Zero-initialized small locals and, on Linux, stack-clash probes.
+              ...runtimeHardeningFlags(config, {
+                optimized: flavorSpec.optimization !== "-O0",
+                ...hardeningSupport,
+              }),
             ];
             if (flavor === "speed") await mkdir(dirname(output), { recursive: true });
             let unitBuild = false;
@@ -477,6 +596,7 @@ async function build() {
                   run(compiler, [
                     ...compilerArgs,
                     ...sourcePathFlags,
+                    ...(unitUnwindTables ? unwindTailFlags : []),
                     ...unitFlags,
                     "-g0",
                     ...(speedProfile === null ? [] : ["-Xclang", "-disable-llvm-passes"]),
@@ -499,10 +619,13 @@ async function build() {
                   ),
               }))
             ) {
+              if (unitUnwindTables) await endUnwindTable(output);
+              else await stripUnwindTables(output);
               if (unitBuild.profile !== undefined) profileMatches.push(unitBuild.profile);
               for (const name of unitBuild.functions ?? []) profiledFunctions.add(name);
             } else {
-              await compile(join(runtimeSrc, unit.source), output, unitFlags);
+              await compile(join(runtimeSrc, unit.source), output, unitFlags, unitUnwindTables);
+              if (unitDropUnwindTables) await stripUnwindTables(output);
             }
             const built = {
               id: variant.id,
@@ -524,14 +647,7 @@ async function build() {
         // (scripts/refresh-runtime-profile.mjs refreshes it).
         ...(profileMatches.length === 0
           ? {}
-          : {
-              runtime_profile: {
-                annotated: profileMatches.reduce((sum, match) => sum + match.annotated, 0),
-                mismatched: profileMatches.reduce((sum, match) => sum + match.mismatched, 0),
-                missing: profileMatches.reduce((sum, match) => sum + match.missing, 0),
-                ...profileWeights(profileMatches),
-              },
-            }),
+          : { runtime_profile: profileMatchSummary(profileMatches) }),
       };
     }
     const mbedtlsSources = (await readdir(join(mbedtls, "library")))
@@ -548,9 +664,9 @@ async function build() {
     )
       .flat()
       .sort();
-    // Vendored QuickJS reads `clock_gettime` for its monotonic clock. WASI
-    // exposes that declaration only when its process-clock emulation ABI is
-    // selected, so vendor sources inherit the target's runtime defines too.
+    // Vendor sources inherit the target's runtime defines too: WASI exposes
+    // some declarations (`clock_gettime` among them) only when its emulation
+    // ABIs are selected.
     const vendorTarget = [
       ...config.targetArgs,
       ...(config.compilerFlags ?? []),
@@ -559,27 +675,63 @@ async function build() {
       ...codeAlignment,
       ...(config.runtimeDefines ?? []).map((define) => `-D${define}`),
     ];
+    // ML-KEM (mlkem-native): the C backend compiled once per parameter
+    // set; the multilevel build keeps the shared code in the 768 object and
+    // prefixes the level-dependent symbols.
+    const mlkemArchive = async () => {
+      process.stdout.write(`building ${packageManifest.name} mlkem archive\n`);
+      const root = join(stagedOutputRoot, "vendor", "mlkem");
+      const objectRoot = join(root, "objects");
+      const flags = [
+        ...vendorTarget,
+        "-std=c11",
+        "-O2",
+        "-I",
+        mlkem,
+        "-I",
+        join(mlkem, "src"),
+        ...vendorHardening,
+      ];
+      const levels = [
+        { set: 512, name: "mlkem512", define: "MLK_CONFIG_MULTILEVEL_NO_SHARED" },
+        { set: 768, name: "mlkem768", define: "MLK_CONFIG_MULTILEVEL_WITH_SHARED" },
+        { set: 1024, name: "mlkem1024", define: "MLK_CONFIG_MULTILEVEL_NO_SHARED" },
+      ];
+      await parallel(levels, async (level) =>
+        compile(join(mlkem, "mlkem_native.c"), join(objectRoot, `${level.name}.o`), [
+          ...flags,
+          `-DMLK_CONFIG_PARAMETER_SET=${level.set}`,
+          "-DMLK_CONFIG_MULTILEVEL_BUILD",
+          `-D${level.define}`,
+        ]),
+      );
+      const output = join(root, "libscriptc-mlkem.a");
+      await createDeterministicArchive(
+        archiver,
+        output,
+        levels.map((level) => join(objectRoot, `${level.name}.o`)),
+        archiverArgs,
+      );
+      await rm(objectRoot, { recursive: true, force: true });
+      return {
+        id: "mlkem",
+        path: artifactPath(output),
+        sha256: await sha256(output),
+        size: (await stat(output)).size,
+      };
+    };
+    // zlib, brotli, zstd and mbedtls parse untrusted input and get every
+    // protection; libregexp keeps its flags (see hardening.mjs).
+    const vendorHardening = runtimeHardeningFlags(config, {
+      optimized: true,
+      vendor: true,
+      ...hardeningSupport,
+    });
     const requestedArchives = new Set(matrix.archives.map((entry) => entry.id));
     const archives =
       config.vendorArchives === false
         ? []
         : [
-            ...(requestedArchives.has("quickjs")
-              ? [
-                  await archive("quickjs", qjsSources, quickjs, [
-                    ...vendorTarget,
-                    "-std=gnu11",
-                    "-fvisibility=hidden",
-                    "-funsigned-char",
-                    "-DQUICKJS_NG_BUILD",
-                    "-D_GNU_SOURCE",
-                    "-DNDEBUG",
-                    "-Os",
-                    "-I",
-                    quickjs,
-                  ]),
-                ]
-              : []),
             ...(requestedArchives.has("libregexp")
               ? [
                   await archive("libregexp", lreSources, quickjs, [
@@ -590,6 +742,10 @@ async function build() {
                     ...matrix.executable_section_elimination.compile_flags,
                     "-std=c11",
                     "-Os",
+                    // scriptc's lre_check_timeout always answers 0, so the
+                    // per-opcode poll in lre_exec only costs a decrement.
+                    // The standalone harnesses keep it for their deadlines.
+                    "-DSCR_LRE_NO_TIMEOUT=1",
                     "-I",
                     quickjs,
                   ]),
@@ -604,6 +760,7 @@ async function build() {
                     ...zlibBuild.defines.map((define) => `-D${define}`),
                     "-I",
                     zlib,
+                    ...vendorHardening,
                   ]),
                 ]
               : []),
@@ -615,6 +772,7 @@ async function build() {
                     "-Os",
                     "-I",
                     join(brotli, "include"),
+                    ...vendorHardening,
                   ]),
                 ]
               : []),
@@ -626,13 +784,30 @@ async function build() {
                     "-O3",
                     ...zstdBuild.defines.map((define) => `-D${define}`),
                     ...zstdBuild.compileFlags,
+                    ...vendorHardening,
                     ...codeAlignment,
                     "-I",
                     zstd,
                   ]),
                 ]
               : []),
+            ...(requestedArchives.has("sqlite")
+              ? [
+                  await archive("sqlite", sqliteBuild.sources, sqlite, [
+                    ...vendorTarget,
+                    "-std=c11",
+                    // Node builds the amalgamation at -O2.
+                    "-O2",
+                    ...sqliteBuild.defines.map((define) => `-D${define}`),
+                    ...sqliteBuild.compileFlags,
+                    ...vendorHardening,
+                    "-I",
+                    sqlite,
+                  ]),
+                ]
+              : []),
             ...(requestedArchives.has("icu") ? [await icuArchive()] : []),
+            ...(requestedArchives.has("mlkem") ? [await mlkemArchive()] : []),
             ...(requestedArchives.has("mbedtls")
               ? [
                   await archive("mbedtls", mbedtlsSources, join(mbedtls, "library"), [
@@ -643,6 +818,7 @@ async function build() {
                     join(mbedtls, "include"),
                     "-I",
                     join(mbedtls, "library"),
+                    ...vendorHardening,
                   ]),
                 ]
               : []),
@@ -651,13 +827,18 @@ async function build() {
     // icudt78l.dat from beside itself (or ICU_DATA). `data` tells the
     // compiler where the pack keeps it, so every Intl build installs it
     // beside the binary it links. The pack's copy leaves out the categories
-    // no Intl form reads (ICU_DATA_DROPPED in icu-inputs.mjs).
+    // no Intl form reads (ICU_DATA_DROPPED in icu-inputs.mjs). A pack that
+    // takes ICU from the system ships it even though it links no ICU object:
+    // the library's own data is a different release.
     const data = [];
-    if (requestedArchives.has("icu")) {
+    // S mode ships no data: the manifest carries no data entry at all.
+    if (hasIcu && !systemOnlyData) {
       process.stdout.write(`building ${packageManifest.name} icu data\n`);
-      const source = await ensurePackIcuData(
-        join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
-      );
+      const source = darwinSystemPack
+        ? await ensureDarwinPackIcuData(
+            join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"),
+          )
+        : await ensurePackIcuData(join(repoRoot, "node_modules", ".cache", "scriptc-icu-data"));
       const destination = join(stagedOutputRoot, "icu", ICU_DATA_FILE);
       await mkdir(dirname(destination), { recursive: true });
       await copyFile(source, destination);
@@ -673,7 +854,7 @@ async function build() {
     // the ICU headers scr_intl.c includes, as the compiler's dependency scan
     // lists them, under one include root beside the archive.
     const headers = [];
-    if (requestedArchives.has("icu")) {
+    if (hasIcu) {
       const icu = join(await icuSourceRoot(), "source");
       const icuHeaderDirs = [join(icu, "common", "unicode"), join(icu, "i18n", "unicode")];
       const scan = await run(compiler, [
@@ -710,6 +891,18 @@ async function build() {
       stagedOutputRoot,
       runtimeForbiddenStrings(config.forbiddenArtifactStrings),
     );
+    if (unwindTailFlags.length > 0) {
+      for (const [flavor] of flavorPlan) {
+        // Release and speed drop the table everywhere except the units that
+        // unwind on purpose (unwind-units.mjs); dev and library keep it on
+        // every object.
+        const shouldCheck =
+          flavor === "release" || flavor === "speed"
+            ? (rel) => objectKeepsUnwindTable(rel)
+            : () => true;
+        await assertUnwindTails(join(stagedOutputRoot, flavor), shouldCheck);
+      }
+    }
     const archiveSpecs = new Map(matrix.archives.map((entry) => [entry.id, entry]));
     const licensed = [
       [join(runtimeRoot, "LICENSE"), "artifacts/licenses/scriptc-runtime.txt", "Apache-2.0"],
@@ -730,9 +923,11 @@ async function build() {
       [join(vendorRoot, "brotli", "LICENSE"), "artifacts/licenses/brotli.txt", "MIT"],
       [join(vendorRoot, "zstd", "LICENSE"), "artifacts/licenses/zstd.txt", "BSD-3-Clause"],
       [join(mbedtls, "LICENSE"), "artifacts/licenses/mbedtls.txt", "Apache-2.0"],
+      [join(mlkem, "LICENSE"), "artifacts/licenses/mlkem.txt", "Apache-2.0"],
+      [join(sqlite, "NOTICE"), "artifacts/licenses/sqlite.txt", "Public-Domain"],
       // ICU's terms cover both the sources and the data file it ships; only a
       // pack that ships them carries its license.
-      ...(requestedArchives.has("icu")
+      ...(hasIcu
         ? [[join(await icuSourceRoot(), "LICENSE"), "artifacts/licenses/icu.txt", "Unicode-3.0"]]
         : []),
     ];
@@ -755,7 +950,7 @@ async function build() {
       package: packageManifest.name,
       version: packageManifest.version,
       target: matrix.target,
-      runtime_abi: { version: 48, marker: "scr_runtime_abi_v48" },
+      runtime_abi: { version: 54, marker: "scr_runtime_abi_v54" },
       compiler: {
         command: compiler,
         identity: compilerVersion,
@@ -766,13 +961,16 @@ async function build() {
         executable: [
           "SCR_TEXT_DECODER_LEGACY",
           "SCR_WARNING_REPLACE",
-          "SCR_STDIO_EXTENDED",
           "SCR_STREAM_WRITE_ERRORS",
-          "SCR_STDIO_WRITE_SLOT",
-          "SCR_NATIVE_REACTIONS",
+          "SCR_FS_STREAM_SIGNAL",
           "SCR_HANDLE_CLASSES",
+          "SCR_WEB_BODIES",
           "SCR_YIN",
+          "SCR_CHILD_ERR_FIELDS",
+          "SCR_CHILD_STREAM_FLOW",
+          "SCR_TTY_COLORS",
           "SCR_NODE_ISLANDS",
+          "SCR_NODE_ISLAND_STDIO",
         ],
         excluded: ["SCR_RC_AUDIT", "SCR_ASAN_FIBERS"],
         sanitizer: "external-toolchain-required",
@@ -787,6 +985,13 @@ async function build() {
       system_libraries: matrix.system_libraries,
       licenses: licensed.map(([, path, license]) => ({ path, license })),
     };
+    assertPackIcu(packageManifest.name, {
+      config,
+      flavors,
+      archives: manifest.archives,
+      data: manifest.data ?? [],
+      systemOnlyData,
+    });
     await writeFile(stagedManifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
     const suffix = `${process.pid}-${Math.random().toString(36).slice(2)}`;
     await installRuntimePack({
@@ -813,32 +1018,3 @@ async function build() {
   }
 }
 await withBuildLock(join(packageRoot, ".runtime-pack-build.lock"), build);
-
-/** The profile's counters on the functions the speed units' annotation
- * matched (annotated_counts) and on the functions whose control flow changed
- * since the profile was collected (mismatched_counts), from helpers that
- * report them per function. A function the profile describes for one unit
- * variant (default or workers) only reads as mismatched in the other one, so
- * a name annotated in any unit counts as annotated. `stale` names the
- * mismatched functions with the most counts. */
-function profileWeights(matches) {
-  if (!matches.every((match) => match.annotated_counts !== undefined)) return {};
-  const annotated = new Map();
-  const mismatched = new Map();
-  for (const match of matches) {
-    for (const [name, counts] of Object.entries(match.annotated_counts))
-      annotated.set(name, counts);
-    for (const [name, counts] of Object.entries(match.mismatched_counts))
-      mismatched.set(name, counts);
-  }
-  for (const name of annotated.keys()) mismatched.delete(name);
-  const sum = (map) => [...map.values()].reduce((total, counts) => total + counts, 0);
-  return {
-    annotated_counts: sum(annotated),
-    mismatched_counts: sum(mismatched),
-    stale: [...mismatched]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 10)
-      .map(([name]) => name),
-  };
-}

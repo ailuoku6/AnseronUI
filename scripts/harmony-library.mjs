@@ -34,7 +34,7 @@ rmSync(runtime, { recursive: true, force: true });
 cpSync(runtimeSrcDir(), runtime, { recursive: true });
 cpSync(join(runtimeSrcDir(), '../vendor'), join(out, 'vendor'), { recursive: true });
 run('patch', ['--batch', '-p1', '-d', runtime, '-i', fileURLToPath(new URL('../internal/toolchain/harmony-api21.patch', import.meta.url))]);
-const ll = emitLlvmModule(prepared.mod, { sourceStackSources: prepared.sourceTexts, targetTriple: 'aarch64-linux-ohos', pointerBits: 64, objectAudit: false, inlineRc: 'release' });
+const ll = emitLlvmModule(prepared.mod, { positionSources: prepared.sourceTexts, targetTriple: 'aarch64-linux-ohos', pointerBits: 64, objectAudit: false, inlineRc: 'release' });
 writeFileSync(join(out, 'entry.ll'), ll);
 const flags = ['--target=aarch64-linux-ohos', `--sysroot=${join(sdk, 'sysroot')}`, '-O2', '-fPIC', '-ffunction-sections', '-fdata-sections', '-fno-strict-aliasing', '-fno-math-errno', '-Wno-deprecated-declarations', '-D_GNU_SOURCE', '-DSCR_LIB',
   ...(profile.asyncEmbedding ? ['-DSCR_ASYNC_EMBEDDING'] : []),
@@ -43,7 +43,12 @@ const sources = [...LIB_RUNTIME_SOURCES,
   ...(profile.asyncEmbedding ? ['scr_async.c', 'scr_async_dyn.c'] : []),
   ...(f.declAdopt ? ['scr_decl_adopt.c'] : []),
   ...(f.regex ? ['scr_regex.c', 'scr_glob.c', 'scr_path_win32_relative.c'] : []),
-  ...(f.inspect ? ['scr_inspect.c', 'scr_console_native.c'] : []),
+  ...(f.inspect || f.assertIfErrorDyn ? ['scr_inspect.c', 'scr_console_native.c', 'scr_util_style.c'] : []),
+  ...(f.recordSourceGet ? ['scr_record_source_get.c'] : []),
+  ...(f.arrJoinStr ? ['scr_arr_join_str.c'] : []),
+  ...(f.hostAbsentGlobals ? ['scr_global_host_absent.c'] : []),
+  ...(f.classTestPrototype ? ['scr_dyn_class_test.c'] : []),
+  ...(f.assert && f.bigint ? ['scr_bigint_assert.c'] : []),
   ...(f.assert || f.symbol || f.regex ? ['scr_assert.c'] : []),
   ...(f.symbol ? ['scr_symbol.c'] : []),
   ...(f.emitter ? ['scr_events_emitter.c', 'scr_dyn_handle.c'] : []),
@@ -54,6 +59,9 @@ const sources = [...LIB_RUNTIME_SOURCES,
   ...(f.copying ? ['scr_copying.c'] : [])];
 if (f.zlib || f.x509 || f.legacyTextDecoder) throw new Error('This HarmonyOS backend does not yet support zlib, x509 or legacyTextDecoder; use host services');
 flags.push('-I', join(out, 'vendor/quickjs-ng'));
+if (f.fnMemberProps) flags.push('-DSCR_FN_MEMBER_PROPS');
+if (f.assertIfErrorDyn) flags.push('-DSCR_ASSERT_INSPECT_OPS');
+if (f.hostAbsentGlobals) flags.push('-DSCR_GLOBAL_HOST_ABSENT');
 if (f.bigintBytes || f.mutableBuffers) flags.push('-DSCR_JS_OBJECT_MODEL');
 const program = join(out, 'program.o');
 // SDK Clang 15 cannot parse memory(...) IR attributes, and the packaged

@@ -1,6 +1,6 @@
-import * as ts from "../../scripts/typescript.mjs";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import ts from "typescript5";
 import { expect, test } from "vitest";
 import { generateIrFields } from "../../scripts/generate-ir-fields.mjs";
 
@@ -19,9 +19,23 @@ function withArrayGetField(field: string): string {
 /** The type errors of `generated` as fields.generated.ts, with `ir` as ir.ts,
  * under the compiler package's options. */
 function generatedErrors(ir: string, generated: string): string[] {
-  return ts.diagnostics(ts.openProject([generatedPath], {
-    strict: true, target: "esnext", module: "nodenext", skipLibCheck: true,
-  }, { [irPath]: ir, [generatedPath]: generated }), generatedPath);
+  const parsed = ts.getParsedCommandLineOfConfigFile(
+    join(compilerDir, "tsconfig.json"),
+    { noEmit: true, incremental: false },
+    { ...ts.sys, onUnRecoverableConfigFileDiagnostic: () => {} },
+  )!;
+  const host = ts.createCompilerHost(parsed.options);
+  const readSourceFile = host.getSourceFile;
+  host.getSourceFile = (file, languageVersion, ...rest) =>
+    file === irPath
+      ? ts.createSourceFile(file, ir, languageVersion)
+      : file === generatedPath
+        ? ts.createSourceFile(file, generated, languageVersion)
+        : readSourceFile.call(host, file, languageVersion, ...rest);
+  const program = ts.createProgram([generatedPath], parsed.options, host);
+  return ts
+    .getPreEmitDiagnostics(program, program.getSourceFile(generatedPath))
+    .map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
 }
 
 test("a nested record of scalar fields passes the checks once the readers are regenerated", () => {

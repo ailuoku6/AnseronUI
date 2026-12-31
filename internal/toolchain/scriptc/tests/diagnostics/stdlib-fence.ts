@@ -17,11 +17,11 @@ const merged = Object.assign({}, { a: 1 }); // the empty-target literal-source s
 const aliasedAssign = Object.assign(merged, { b: 2 }); // aliased targets stay fenced (real mutation of a live object)
 const refl = Reflect.has({ a: 1 }, "a");
 const parsedMs = Date.parse;
-const fmt = new Intl.NumberFormat();
+const fmt = new Intl.PluralRules();
 
 // Constructors.
 const d = new Date(...([2024, 0] as const)); // spread field arguments stay fenced
-const wr = new WeakRef({});
+const wr = new BigInt64Array(8);
 const px = new Proxy({ a: 1 }, {});
 const buf = new ArrayBuffer(8);
 const st = new Set(new Set([1, 2])); // string and array seeds lower; Set-valued seeds stay fenced
@@ -38,7 +38,7 @@ const arrAt = [1, 2].at(0);
 const norm = "abc".normalize();
 const limited = "a,b,c".split(Math.random() ? "," : /,/, 2); // union separators stay fenced; limits lower
 const fixed = (1.5).toFixed(); // digit-free toFixed lowers now (the static ties-up integer)
-const localized = (1234.5).toLocaleString("de-DE");
+const localized = (1234.5).toLocaleString(["de-DE"]);
 // Unlowered call FORMS of lowered members. (push is fully variadic now —
 // no fenced form remains to pin.)
 const nums = [1, 2, 3];

@@ -18,6 +18,8 @@
     "tests/test262/**",
     "benchmarks/**",
     "examples/**",
+    "frontends/**",
+    "conformance/**",
   ],
   "rules": {
     // Sparse capacity and snapshot iteration are intentional; review these rewrites manually.
@@ -61,8 +63,8 @@
           {
             "patterns": [
               {
-                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
-                "message": "Use the pinned TypeScript 7 SDK.",
+                "group": ["typescript5", "typescript5/**"],
+                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
               },
             ],
           },
@@ -70,7 +72,75 @@
       },
     },
     {
+      // A value import of one lowering module reaches the lowering hub
+      // (lowerer.ts) and puts its whole module graph behind every program that
+      // loads program.ts (see #2628): the self-hosting fixtures lower about 4x
+      // as many statements. Type-only imports are erased and stay free.
+      // The allow-listed names are the leaf modules the loader, type mapper
+      // and declaration projection already call as values; each of those
+      // modules imports only the IR, the TS7 adapter and input tracking.
+      // pipeline.ts is the lowering driver and calls lowerToIr itself.
+      // The lowering directory has its own block below, since its modules call
+      // each other as values.
+      // `import { type T } from "m"` is not type-only: verbatimModuleSyntax
+      // emits it as `import {} from "m"`, which loads m, and a program scriptc
+      // compiles loads it as well. no-import-type-side-effects requires the
+      // erased form, `import type { T }`.
       "files": ["packages/compiler/src/frontend/**"],
+      "excludeFiles": ["packages/compiler/src/frontend/lowering/**"],
+      "rules": {
+        "typescript/no-import-type-side-effects": "error",
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/backend/*", "**/backend/**"],
+                "message": "frontend must not import backend; use the IR interface.",
+              },
+              {
+                "group": ["**/ir/validate", "**/ir/validate.*"],
+                "message": "frontend must not import IR validation; use the shared builtin and intrinsic signatures.",
+              },
+              {
+                "group": ["typescript5", "typescript5/**"],
+                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
+              },
+              {
+                "group": ["**/lowering/*", "**/lowering/**"],
+                "allowTypeImports": true,
+                "allowImportNames": [
+                  "declarationSelector",
+                  "originAt",
+                  "resetDeclOriginVersions",
+                  "keyedHelperName",
+                  "contentDigest",
+                  "lowerToIr",
+                  // The lowering driver selects the sharded build here
+                  // (lowering/sharded-build.ts); it is the same pipeline
+                  // entry the single-pass build calls.
+                  "lowerSharded",
+                  // The member census (builtin-module-members.ts) imports
+                  // only its generated table, never the lowering graph:
+                  // program.ts links a builtin's named imports against it.
+                  "builtinModuleHasMember",
+                  // The type mapper's crypto.constants record shape comes
+                  // from the same baked table the value lowering builds the
+                  // singleton from; crypto-tables.ts is data with no imports.
+                  "CRYPTO_CONSTANTS",
+                  // The same for perf_hooks.constants: perf-hooks-constants.ts
+                  // is the baked number table, data with no imports.
+                  "PERF_HOOKS_CONSTANTS",
+                ],
+                "message": "a frontend module outside lowering may import lowering only with `import type`; a value import pulls the lowering module graph into every program that loads program.ts.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      "files": ["packages/compiler/src/frontend/lowering/**"],
       "rules": {
         "no-restricted-imports": [
           "error",
@@ -85,8 +155,47 @@
                 "message": "frontend must not import IR validation; use the shared builtin and intrinsic signatures.",
               },
               {
-                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
-                "message": "Use the pinned TypeScript 7 SDK.",
+                "group": ["typescript5", "typescript5/**"],
+                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
+              },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      // The frontend outside lowering calls these modules as values (the allow
+      // list above names their exports), so they must stay leaves. A lowering
+      // module they load reaches the lowering hub for every program that loads
+      // program.ts, and the frontend block cannot see it: it checks direct
+      // imports only.
+      "files": [
+        "packages/compiler/src/frontend/lowering/decl-origin.ts",
+        "packages/compiler/src/frontend/lowering/stable-names.ts",
+        "packages/compiler/src/frontend/lowering/unit-journal.ts",
+      ],
+      "rules": {
+        "typescript/no-import-type-side-effects": "error",
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/backend/*", "**/backend/**"],
+                "message": "frontend must not import backend; use the IR interface.",
+              },
+              {
+                "group": ["**/ir/validate", "**/ir/validate.*"],
+                "message": "frontend must not import IR validation; use the shared builtin and intrinsic signatures.",
+              },
+              {
+                "group": ["typescript5", "typescript5/**"],
+                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
+              },
+              {
+                "group": ["./*", "./**", "**/lowering/*", "**/lowering/**"],
+                "allowTypeImports": true,
+                "message": "the frontend outside lowering calls this module as a value, so it may import other lowering modules only with `import type`; a value import pulls the lowering module graph into every program that loads program.ts.",
               },
             ],
           },
@@ -105,8 +214,8 @@
                 "message": "backend must not import frontend; use the IR interface.",
               },
               {
-                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
-                "message": "Use the pinned TypeScript 7 SDK.",
+                "group": ["typescript5", "typescript5/**"],
+                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
               },
             ],
           },
@@ -130,8 +239,8 @@
                 "message": "backend must not import frontend; use the IR interface.",
               },
               {
-                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
-                "message": "Use the pinned TypeScript 7 SDK.",
+                "group": ["typescript5", "typescript5/**"],
+                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
               },
             ],
           },
@@ -167,8 +276,8 @@
                 "message": "frontend must not import IR validation; use the shared builtin and intrinsic signatures.",
               },
               {
-                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
-                "message": "Use the pinned TypeScript 7 SDK.",
+                "group": ["typescript5", "typescript5/**"],
+                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
               },
             ],
           },
@@ -196,8 +305,8 @@
                 "message": "frontend must not import IR validation; use the shared builtin and intrinsic signatures.",
               },
               {
-                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
-                "message": "Use the pinned TypeScript 7 SDK.",
+                "group": ["typescript5", "typescript5/**"],
+                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
               },
             ],
           },
@@ -225,8 +334,8 @@
                 "message": "frontend must not import IR validation; use the shared builtin and intrinsic signatures.",
               },
               {
-                "group": ["typescript[0-9]*", "typescript[0-9]*/**"],
-                "message": "Use the pinned TypeScript 7 SDK.",
+                "group": ["typescript5", "typescript5/**"],
+                "message": "typescript5 is restricted to the explicit parser islands; TypeScript AST worlds must not mix.",
               },
             ],
           },
@@ -234,11 +343,11 @@
       },
     },
     {
-      // Only strings and offsets cross the SDK parser boundary.
+      // Only strings and offsets cross these TypeScript 5 parser islands. The
+      // lowering fence here is the frontend block's, without its allow list.
       "files": [
         "packages/compiler/src/frontend/npm.ts",
         "packages/compiler/src/frontend/cjs-lexer.ts",
-        "packages/compiler/src/frontend/comptime-node.ts",
         "packages/compiler/src/frontend/ts7/world-check.ts",
         "packages/compiler/src/frontend/ts7/source-parser.test.ts",
         "packages/compiler/src/frontend/jsx-source.test.ts",
@@ -246,8 +355,10 @@
         "packages/compiler/src/frontend/npm-static-bundled-cjs.ts",
         "packages/compiler/src/library/semantic-source.ts",
         "packages/compiler/src/node-islands/effect-gate.ts",
+        "packages/compiler/src/node-islands/tla-graph.ts",
       ],
       "rules": {
+        "typescript/no-import-type-side-effects": "error",
         "no-restricted-imports": [
           "error",
           {
@@ -260,6 +371,11 @@
                 "group": ["**/ir/validate", "**/ir/validate.*"],
                 "message": "frontend must not import IR validation; use the shared builtin and intrinsic signatures.",
               },
+              {
+                "group": ["**/lowering/*", "**/lowering/**"],
+                "allowTypeImports": true,
+                "message": "a frontend module outside lowering may import lowering only with `import type`; a value import pulls the lowering module graph into every program that loads program.ts.",
+              },
             ],
           },
         ],
@@ -271,6 +387,8 @@
         "packages/compiler/src/frontend/lowering/**",
         "packages/compiler/src/backend/llvm/**",
         "packages/compiler/src/backend/immutability.test.ts",
+        "packages/compiler/src/backend/lazy-initializers.test.ts",
+        "packages/compiler/src/backend/lazy-initializers.ts",
         "packages/compiler/src/backend/loop-polls.test.ts",
         "packages/compiler/src/backend/may-throw.test.ts",
         "packages/compiler/src/backend/stack-observations.test.ts",

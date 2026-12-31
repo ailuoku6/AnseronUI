@@ -1,5 +1,5 @@
-import * as ts from "./typescript.mjs";
 import { readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,15 +10,24 @@ import { fileURLToPath } from "node:url";
 // untyped object's keys through its dynamic representation, one conversion
 // per node. `--check` fails when the file is stale.
 const root = fileURLToPath(new URL("..", import.meta.url));
+const require = createRequire(join(root, "package.json"));
+const ts = require("typescript5");
 const irPath = join(root, "packages/compiler/src/ir/ir.ts");
 const target = join(root, "packages/compiler/src/ir/fields.generated.ts");
 const samePath = (a, b) => a.replace(/\\/g, "/") === b.replace(/\\/g, "/");
 
 /** The text of fields.generated.ts for `irText`, the source of ir.ts. */
 export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
-  const session = ts.openProject([irPath], { strict: true, target: "es2022" }, { [irPath]: irText });
-  try {
-  const { program, checker } = session;
+  const options = { strict: true, target: ts.ScriptTarget.ES2022 };
+  const host = ts.createCompilerHost(options);
+  const readSourceFile = host.getSourceFile;
+  // ir.ts is read from `irText`; the files it imports from disk.
+  host.getSourceFile = (file, languageVersion, ...rest) =>
+    samePath(file, irPath)
+      ? ts.createSourceFile(file, irText, languageVersion)
+      : readSourceFile.call(host, file, languageVersion, ...rest);
+  const program = ts.createProgram([irPath], options, host);
+  const checker = program.getTypeChecker();
   const source = program.getSourceFile(irPath);
   const aliases = new Map();
   ts.forEachChild(source, (node) => {
@@ -27,13 +36,13 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
 
   /** Whether a value of `type` can be a string. */
   function holdsString(type) {
-    if (ts.isUnionType(type)) return type.getTypes().some(holdsString);
+    if (type.isUnion()) return type.types.some(holdsString);
     return (type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
   }
 
   /** Whether every value of `type` is a string. */
   function onlyString(type) {
-    if (ts.isUnionType(type)) return type.getTypes().every(onlyString);
+    if (type.isUnion()) return type.types.every(onlyString);
     return (type.flags & ts.TypeFlags.StringLike) !== 0;
   }
 
@@ -43,12 +52,12 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
   for (const name of ["IrExpr", "IrStmt"]) {
     const alias = aliases.get(name);
     const union = checker.getTypeAtLocation(alias.name);
-    for (const member of ts.isUnionType(union) ? union.getTypes() : [union]) {
-      const kindSymbol = checker.getPropertyOfType(member, "kind");
+    for (const member of union.isUnion() ? union.types : [union]) {
+      const kindSymbol = member.getProperty("kind");
       const kindType = checker.getTypeOfSymbolAtLocation(kindSymbol, alias);
-      if (!ts.isStringLiteralType(kindType)) throw new Error(`${name} member without a literal kind`);
+      if (!kindType.isStringLiteral()) throw new Error(`${name} member without a literal kind`);
       const fields = kinds.get(kindType.value) ?? [];
-      for (const property of checker.getPropertiesOfType(member)) {
+      for (const property of member.getProperties()) {
         const type = checker.getTypeOfSymbolAtLocation(property, alias);
         if (!holdsString(type)) continue;
         const known = fields.find((field) => field.name === property.name);
@@ -93,7 +102,7 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
   const members = new Map();
   for (const name of ["IrExpr", "IrStmt", "IrType"]) {
     const union = checker.getTypeAtLocation(aliases.get(name).name);
-    members.set(name, new Set(ts.isUnionType(union) ? union.getTypes() : [union]));
+    members.set(name, new Set(union.isUnion() ? union.types : [union]));
   }
   const nullish = ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void;
   const scalar =
@@ -106,7 +115,7 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
    * or undefined. A record of such fields walks to nothing too, but it is an
    * object: its own fields are checked instead. */
   function onlyScalar(type) {
-    const parts = ts.isUnionType(type) ? type.getTypes() : [type];
+    const parts = type.isUnion() ? type.types : [type];
     return parts.every((part) => (part.flags & (scalar | nullish)) !== 0);
   }
 
@@ -135,7 +144,7 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
    * other objects by field. */
   function walkLines(expr, type, typeExpr, indent, depth) {
     if (depth > 12) throw new Error(`field type nests too deep at ${expr}`);
-    const parts = ts.isUnionType(type) ? type.getTypes() : [type];
+    const parts = type.isUnion() ? type.types : [type];
     const present = parts.filter((part) => (part.flags & nullish) === 0);
     const optional = present.length !== parts.length;
     const strings = present.filter((part) => (part.flags & ts.TypeFlags.StringLike) !== 0);
@@ -224,7 +233,7 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
     );
     const byKind = new Map();
     for (const member of members.get(name)) {
-      const kind = checker.getTypeOfSymbol(checker.getPropertyOfType(member, "kind")).value;
+      const kind = checker.getTypeOfSymbol(member.getProperty("kind")).value;
       if (byKind.has(kind)) throw new Error(`${name} kind ${kind} declared twice`);
       byKind.set(kind, member);
     }
@@ -232,7 +241,7 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
       lines.push(`    case ${JSON.stringify(kind)}: {`);
       const memberType = `Extract<${name}, { kind: ${JSON.stringify(kind)} }>`;
       const scalarNames = [];
-      for (const property of checker.getPropertiesOfType(member)) {
+      for (const property of member.getProperties()) {
         if (property.name === "loc") continue;
         const fieldType = checker.getTypeOfSymbol(property);
         const field = `node.${property.name}`;
@@ -245,7 +254,7 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
         else lines.push(...walk.map((l) => `      ${l}`));
       }
       lines.push("      return;", "    }");
-      noteFields(memberType, checker.getPropertiesOfType(member), scalarNames);
+      noteFields(memberType, member.getProperties(), scalarNames);
     }
     lines.push("  }", "}", "");
   }
@@ -257,7 +266,7 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
   const exprMembers = members.get("IrExpr");
   /** Whether `type` (or an element of it) can be an IrExpr. */
   function holdsExpr(type) {
-    const parts = ts.isUnionType(type) ? type.getTypes() : [type];
+    const parts = type.isUnion() ? type.types : [type];
     return parts.some((part) => exprMembers.has(part));
   }
   /** Lines that replace `from` with `to` where `expr` of `type` holds it:
@@ -265,7 +274,7 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
    * an array of them) that is not an IR node. */
   function replaceLines(expr, type, assignTarget, depth) {
     if (depth > 12) throw new Error(`field type nests too deep at ${expr}`);
-    const parts = ts.isUnionType(type) ? type.getTypes() : [type];
+    const parts = type.isUnion() ? type.types : [type];
     const present = parts.filter((part) => (part.flags & nullish) === 0);
     const optional = present.length !== parts.length;
     const objects = present.filter(
@@ -317,7 +326,7 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
   const byNodeKind = new Map();
   for (const name of ["IrExpr", "IrStmt"]) {
     for (const member of members.get(name)) {
-      const kind = checker.getTypeOfSymbol(checker.getPropertyOfType(member, "kind")).value;
+      const kind = checker.getTypeOfSymbol(member.getProperty("kind")).value;
       const list = byNodeKind.get(kind) ?? [];
       list.push(member);
       byNodeKind.set(kind, list);
@@ -326,7 +335,7 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
   for (const [kind, list] of [...byNodeKind].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     const body = [];
     for (const member of list) {
-      for (const property of checker.getPropertiesOfType(member)) {
+      for (const property of member.getProperties()) {
         if (property.name === "loc" || property.name === "type") continue;
         const fieldType = checker.getTypeOfSymbol(property);
         if (!holdsExpr(fieldType) && replaceLines("x", fieldType, "x", 0).length === 0) continue;
@@ -369,7 +378,6 @@ export function generateIrFields(irText = readFileSync(irPath, "utf8")) {
   }
   lines.push("];", "");
   return lines.join("\n");
-  } finally { session.close(); }
 }
 
 if (process.argv[1] !== undefined && samePath(process.argv[1], fileURLToPath(import.meta.url))) {

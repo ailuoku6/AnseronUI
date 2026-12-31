@@ -80,6 +80,19 @@ describe('Core transaction journal', () => {
     expect(third.frames).toEqual([]); expect(third.commands).toEqual([{ type: 'PatchProps', nodeId: 1, set: { opacity: 0.5 }, unset: [] }]);
     finish(core, 3); core.dispose();
   });
+  it('restores an unset style on abort and removes only that key on commit', () => {
+    const core = new LayoutKernel();
+    core.execute(begin(1, 0, [create(1), { type: 'Children', parentId: 0, children: [1] }]));
+    finish(core, 1);
+    const unset: NodeMutation = { type: 'Patch', nodeId: 1, propsSet: {}, propsUnset: [], styleSet: {}, styleUnset: ['width'] };
+    for (const id of [2, 3]) {
+      const result = core.execute(begin(id, 1, [unset])) as Prepared;
+      expect(result.frames[0].frame).toMatchObject({ width: 100, height: 10 });
+      finish(core, id, id === 2 ? 'AbortRender' : 'FinalizeRender');
+    }
+    expect(() => core.execute(begin(4, 3, [unset]))).toThrow('INVALID_STYLE_UNSET');
+    core.dispose();
+  });
   it('detaches a retained descendant before removing its old parent', () => {
     const core = new LayoutKernel();
     core.execute(begin(1, 0, [create(1), create(2), { type: 'Children', parentId: 1, children: [2] }, { type: 'Children', parentId: 0, children: [1] }])); finish(core, 1);

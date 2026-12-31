@@ -4,6 +4,10 @@ import { lowerEsmInitsWithParser, rewriteBundlerCjsWithParser } from "./npm-stat
 import { isBundlerCjsCandidate } from "./npm-static-rewrite-syntax.js";
 import { normalizeCjsFunctionExports } from "./npm-static-cjs-exports-alias.js";
 import {
+  mayHoldCjsExportsAccessor,
+  normalizeCjsExportsAccessor,
+} from "./npm-static-cjs-exports-accessor.js";
+import {
   mayBundleChunks,
   splitBundledChunks,
   type BundledChunkSplit,
@@ -18,11 +22,39 @@ import {
   mayHoldNamespaceDefault,
   rewriteNamespaceDefaults,
 } from "./npm-static-namespace-defaults.js";
+import {
+  castVoidInitializers,
+  mayHoldVoidInitializer,
+  type VoidInitializerCasts,
+} from "./js-void-initializers.js";
 import { mayHoldTscBuiltinImport, unwrapTscBuiltinImports } from "./npm-static-tsc-helpers.js";
 import { builtinPackageAliasFor } from "./package-shims.js";
 import * as syntax from "./npm-static-declaration-syntax.js";
 import { normalizeCjsExportsVar } from "./npm-static-cjs-exports-var.js";
+import { mayReadDefine, resolveDefinedBranches } from "./define-branches.js";
+import type { Defines } from "./defines.js";
 import type { SourceFile } from "./ts7/ast-types.js";
+import type { ComptimeLimits } from "./comptime.js";
+import type { Ladder } from "./npm-static-ladder.js";
+import { CHECKER_SERVER_LOAD_MEMORY } from "./ts7/checker-server.js";
+
+/** CHECKER_SERVER_LOAD_MEMORY, or SCRIPTC_CHECKER_LOAD_MEMORY for a local
+ * experiment (measurement builds only). */
+function checkerLoadMemoryMb(): number {
+  const override = Number(process.env["SCRIPTC_CHECKER_LOAD_MEMORY"]);
+  return Number.isFinite(override) && override > 0 ? override : CHECKER_SERVER_LOAD_MEMORY;
+}
+
+/** Whether a released program host keeps its checker connection for the next
+ * load: while these services are open, while the host has loads left, and while
+ * its server is still smaller than CHECKER_SERVER_LOAD_MEMORY. */
+export function keepsCheckerHost(
+  released: { loads: number; serverRssMb(): number },
+  closed: boolean,
+  hostLoads: number,
+): boolean {
+  return !closed && released.loads < hostLoads && released.serverRssMb() < checkerLoadMemoryMb();
+}
 
 /** Whether the source can contain `word` as a keyword or identifier: it
  * holds the word itself or a Unicode escape that might spell it. */
@@ -30,10 +62,16 @@ function spells(source: string, word: string): boolean {
   return source.includes(word) || source.includes("\\u");
 }
 
-/** Evaluate an isolated, self-contained TypeScript callback under a finite
- * budget. Hosts supply execution; shared lowering owns capture checks and
- * verifies the returned value before baking it into the program. */
-export type ComptimeEvaluator = (source: string, timeoutMs: number) => unknown;
+/** Evaluate an isolated, self-contained TypeScript callback within limits
+ * (createComptimeEvaluator; `siblings` are the other callbacks of its source
+ * file). Hosts supply the TypeScript and evaluator executables; shared
+ * lowering owns capture checks and verifies the returned value before baking
+ * it into the program. */
+export type ComptimeEvaluator = (
+  source: string,
+  limits: ComptimeLimits,
+  siblings?: readonly string[],
+) => unknown;
 
 /** A Node host keeps its process-specific resolver settings and hooks. Native
  * clients use the filesystem resolver when no host adapter is supplied. */
@@ -72,6 +110,13 @@ export class FrontendServices {
   private hostLoads = 1;
   /** Reusable program hosts that no load holds. */
   private readonly idleHosts: Ts7Host[] = [];
+  /** The npm-static ladder's rung answers for the loads this object serves.
+   * One build loads its frontend more than once (the island decision, each
+   * island round), and every reload re-walks rungs the previous one reached.
+   * The answers belong to the object that owns those loads, so a compiler
+   * cache needs no weak key to be released with the build (see
+   * `npm-static-ladder.ts`). */
+  readonly npmStaticLadder: Ladder = new Map();
 
   constructor(
     private readonly createApi: Ts7ApiFactory,
@@ -97,12 +142,12 @@ export class FrontendServices {
   parse(path: string, source: string, kind: Ts7SourceKind): SourceFile {
     return this.sourceParser().parse(path, source, kind);
   }
-  evaluateComptime(source: string, timeoutMs: number): unknown {
+  evaluateComptime(source: string, limits: ComptimeLimits, siblings?: readonly string[]): unknown {
     this.ensureOpen();
     const evaluate = this.comptimeEvaluator;
     if (evaluate === undefined)
       throw new Error("this compiler host does not provide compile-time evaluation");
-    return evaluate(source, timeoutMs);
+    return evaluate(source, limits, siblings);
   }
   /** Let every program host serve up to `loads` loads (reuseProgramHosts). */
   reuseProgramHosts(loads: number): void {
@@ -123,9 +168,10 @@ export class FrontendServices {
     }
     return new Ts7Host(this.createApi, { ...options, cwd }, (released) => {
       // The host's load closed it: keep its connection for the next load,
-      // unless it has served its share or these services are closed.
-      if (this.closed || released.loads >= this.hostLoads) released.closeConnection();
-      else this.idleHosts.push(released);
+      // unless it has served its share, these services are closed, or its
+      // checker server is large enough that the next load should start fresh.
+      if (keepsCheckerHost(released, this.closed, this.hostLoads)) this.idleHosts.push(released);
+      else released.closeConnection();
     });
   }
   rewriteCjs(
@@ -166,6 +212,14 @@ export class FrontendServices {
     if (!source.includes("module.exports")) return null;
     return normalizeCjsFunctionExports(this.parse(path, source, "js"));
   }
+  /** A CommonJS module that installs an accessor as its export object,
+   * respelled as the whole-export assignment of the getter's value (null:
+   * none). */
+  cjsExportsAccessor(source: string, path: string): string | null {
+    this.ensureOpen();
+    if (!mayHoldCjsExportsAccessor(source)) return null;
+    return normalizeCjsExportsAccessor(this.parse(path, source, "js"));
+  }
   /** A package module with tsc's interop bindings of builtin modules
    * unwrapped to plain requires (null: none). */
   tscBuiltinImports(source: string, path: string): string | null {
@@ -203,6 +257,21 @@ export class FrontendServices {
       builtinPackageAliasFor(path, specifier),
     );
   }
+  /** A JavaScript module with the `void <literal>` initializers of its
+   * unannotated `var` and `let` declarators served as casts to the open
+   * type, and the spans the casts inserted (null: none). */
+  voidInitializerCasts(source: string, path: string): VoidInitializerCasts | null {
+    this.ensureOpen();
+    if (!mayHoldVoidInitializer(source)) return null;
+    return castVoidInitializers(this.parse(path, source, path.endsWith("x") ? "jsx" : "js"));
+  }
+  /** A JavaScript module with the `if` statements `--define` decides
+   * resolved to their taken branches (null: none). */
+  definedBranches(source: string, path: string, defines: Defines): string | null {
+    this.ensureOpen();
+    if (!mayReadDefine(source, defines)) return null;
+    return resolveDefinedBranches(this.parse(path, source, "js"), defines);
+  }
   /** A CommonJS module that names its export object through a variable
    * (`var ip = exports`), its member accesses respelled through `exports`
    * (null: none). */
@@ -237,6 +306,25 @@ export class FrontendServices {
       this.parse(path, source, "js"),
       source,
       declarations,
+    );
+  }
+  declaredReturns(
+    path: string,
+    source: string,
+    declarationPath: string,
+    declarationText: string,
+    moduleSpecifier: string,
+  ): syntax.NpmStaticOverloadRewrite | null {
+    this.ensureOpen();
+    // A package function the declarations type: an object literal with a
+    // container inferred from `new Map()`/`new Set()` carries `any` members
+    // the author typed. Other bodies keep their inference untouched.
+    if (!/new\s+(?:Weak)?(?:Map|Set)\(/.test(source)) return null;
+    return syntax.applyNpmStaticDeclaredReturns(
+      this.parse(path, source, "js"),
+      source,
+      this.parse(declarationPath, declarationText, "ts"),
+      moduleSpecifier,
     );
   }
   declarationOverloads(

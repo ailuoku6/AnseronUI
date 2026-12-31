@@ -20,7 +20,8 @@ function annotate(target: Noted): void {
 }
 annotate(tagged);
 
-// The empty record type keeps no property, and no identity either.
+// The empty record type has no field to copy into: the binding holds the
+// object itself.
 const anything: {} = tagged;
 console.log(anything === tagged);
 
@@ -30,7 +31,8 @@ console.log(anything === tagged);
 const asserted = tagged as Labeled;
 asserted.label = "asserted";
 
-// So does a later assignment to a binding declared with that type.
+// So does a later assignment to a binding declared with that type: the
+// binding holds a view of `tagged`, so nothing is reported.
 let later: Labeled = { label: "later" };
 later = tagged;
 later.label = "assigned";

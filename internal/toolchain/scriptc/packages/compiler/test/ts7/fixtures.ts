@@ -123,13 +123,22 @@ export {};
 export interface Battery {
   name: string;
   sources: Record<string, string>;
-  /** Extra CommonJS diagnostics pinned by code and source offset. */
+  /** Diagnostics tsgo reports BEYOND 5.9.3's set, pinned exactly (code +
+   * start offset). The cjs battery carries the finding that tsgo models
+   * CommonJS JS modules more strictly: `module.exports = table` followed by
+   * member writes draws TS2309 on the assignment and TS2339 on the member —
+   * 5.9.3's expando-property synthesis accepted both. */
   extraDiags7: { code: number; start: number }[];
+  /** True to skip the generic type-string comparison — the cjs battery's
+   * finding again: 5.9.3 synthesizes expando members (helpers.last,
+   * module.exports.extra) into the object types; tsgo does not, so the CJS
+   * table types legitimately differ. Pinned by a dedicated test. */
+  skipTypeStrings: boolean;
 }
 
 export const ALL_BATTERIES: Battery[] = [
-  { name: "rich", sources: RICH_TS, extraDiags7: [] },
-  { name: "modules", sources: MODULES_TS, extraDiags7: [] },
+  { name: "rich", sources: RICH_TS, extraDiags7: [], skipTypeStrings: false },
+  { name: "modules", sources: MODULES_TS, extraDiags7: [], skipTypeStrings: false },
   {
     name: "cjs",
     sources: CJS_JS,
@@ -137,7 +146,8 @@ export const ALL_BATTERIES: Battery[] = [
       { code: 2309, start: CJS_JS["util.js"]!.indexOf("module.exports = helpers") },
       { code: 2339, start: CJS_JS["util.js"]!.indexOf("extra") },
     ],
+    skipTypeStrings: true,
   },
-  { name: "async", sources: ASYNC_TS, extraDiags7: [] },
-  { name: "errors", sources: ERRORS_TS, extraDiags7: [] },
+  { name: "async", sources: ASYNC_TS, extraDiags7: [], skipTypeStrings: false },
+  { name: "errors", sources: ERRORS_TS, extraDiags7: [], skipTypeStrings: false },
 ];

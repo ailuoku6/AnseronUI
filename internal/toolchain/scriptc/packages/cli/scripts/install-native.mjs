@@ -8,11 +8,12 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { linkNativeBin } from "./link-native-bin.mjs";
 
 export function nativeCliPackage(platform, architecture, libc) {
   const host = `${platform}-${architecture}`;
@@ -37,6 +38,27 @@ function hostLibc() {
   return existsSync(`/lib/ld-musl-${arch}.so.1`) ? "musl" : null;
 }
 
+/** The platform package this host's compiler comes from. */
+export function hostNativePackage() {
+  return nativeCliPackage(process.platform, process.arch, hostLibc());
+}
+
+/** The installed native command, or null when this installation has none yet
+ * or has a stale one from another scriptc version. */
+export function installedNativeCli(directory) {
+  directory = realpathSync(directory);
+  const command = join(directory, "bin", "scriptc.exe");
+  try {
+    const identity = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
+    const manifest = JSON.parse(readFileSync(command + ".json", "utf8"));
+    if (manifest.schema !== "scriptc.native-toolchain.v1") return null;
+    if (manifest.compiler_version !== identity.version) return null;
+    return statSync(command).size === 0 ? null : command;
+  } catch {
+    return null;
+  }
+}
+
 export function relocateToolchain(manifest, sourceDirectory, destinationDirectory) {
   const relocated = { ...manifest };
   const pathFrom = (value) => relative(destinationDirectory, resolve(sourceDirectory, value));
@@ -47,7 +69,6 @@ export function relocateToolchain(manifest, sourceDirectory, destinationDirector
     "runtime_pack",
     "runtime_sources",
     "declarations",
-    "comptime",
     "wasi_node_runner",
     "lib_diagnostics",
   ]) {
@@ -127,14 +148,15 @@ export function installNativeCli(
     for (const path of [
       manifest.ts7,
       ...(manifest.tsc_ts === undefined ? [] : [manifest.tsc_ts]),
-      manifest.comptime,
       join(manifest.llvm_package, "bin/scriptc-llvm-codegen"),
+      join(manifest.llvm_package, "bin/scriptc-comptime"),
     ]) {
       chmodSync(resolve(bin, path), 0o755);
     }
   }
   // The common filename lets npm's Windows shim invoke a native executable.
-  // POSIX bin links also execute this file directly, without a JS launcher.
+  // On POSIX, linkNativeBin points the package manager's bin entry here so
+  // later commands skip the Node launcher.
   const destination = join(bin, "scriptc.exe");
   const staged = destination + `.install-${process.pid}`;
   try {
@@ -147,21 +169,6 @@ export function installNativeCli(
     rmSync(staged, { force: true });
     rmSync(staged + ".json", { force: true });
   }
+  linkNativeBin(directory, destination);
   return destination;
-}
-
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    const directory = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-    const manifest = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
-    // A source checkout builds the native distribution separately. pnpm pack
-    // replaces workspace ranges with release versions before publication.
-    const workspace = Object.values(manifest.optionalDependencies ?? {}).some((value) =>
-      String(value).startsWith("workspace:"),
-    );
-    if (!workspace) installNativeCli(directory);
-  } catch (error) {
-    process.stderr.write(`scriptc: ${error instanceof Error ? error.message : String(error)}\n`);
-    process.exitCode = 1;
-  }
 }

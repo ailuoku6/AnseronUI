@@ -1,4 +1,5 @@
 import type { NativeOptimization } from "../backend/optimization.js";
+import { SANITIZER_FLAG } from "../backend/sanitizer-checks.js";
 import { compilationTiming } from "../timing.js";
 import {
   existsSync,
@@ -10,6 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { availableParallelism } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { writeTextPartsSync } from "./text-file.js";
 import type {
@@ -26,8 +28,10 @@ import { executableLinkInputs, systemLibraryLinkerArgs } from "../backend/link-p
 import { formatNativeLinkInfo } from "../backend/native-link-info-core.js";
 import {
   emitNativeObject,
+  partitionNativeObject,
   requireNativeArtifact,
   runNativeTool,
+  runNativeToolAsync,
   verifyNativeHelper,
   type NativeHelperVerification,
 } from "../backend/native-tools.js";
@@ -40,18 +44,22 @@ import {
   type RuntimePackStore,
 } from "../backend/runtime-pack-native.js";
 import { RuntimePackError } from "../backend/runtime-pack-core.js";
+import { codegenServerName } from "../backend/codegen-server.js";
 import {
+  failureText,
   NativeCodegenError,
   nativePartitionPaths,
   nativeProgramPartitions,
+  GENERATED_DISPATCH_OPT,
 } from "../backend/native-codegen-core.js";
-import { llvmRefusalDiag } from "../backend/target-diagnostics.js";
+import { llvmRefusalDiags } from "../backend/target-diagnostics.js";
 import { nativeCodegenDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import { loadFfiProfile, type FfiProfile } from "../ffi/ffi-manifest.js";
 import { analyzeWithFrontend } from "../frontend/analysis.js";
 import { analyzeWithVerdictCache } from "../coverage/verdict-cache.js";
 import type { FrontendFactory } from "../frontend/pipeline.js";
 import { runNativeFrontend } from "../frontend/pipeline-native.js";
+import type { FrontendInputSnapshot } from "../frontend/input-tracker.js";
 import { loadLibraryProfile } from "../library/library-profile.js";
 import {
   libraryLocalizeSymbols,
@@ -60,8 +68,9 @@ import {
 } from "../library/prepare.js";
 import { clearFenceEvalCaches } from "../library/fence-eval.js";
 import { archiveNativeLibrary, localizeNativeLibrary, linkNativeWasmLibrary } from "./library.js";
-import type { NativeToolchain } from "./toolchain.js";
-import { evaluateNativeComptime } from "./comptime.js";
+import { compilerInstalledPackage, type NativeToolchain } from "./toolchain.js";
+import { setIslandBuildHost } from "../node-islands/host.js";
+import { createComptimeEvaluator } from "../frontend/comptime.js";
 import { contentDigest, fileDigest, partsDigest, type NativeCache } from "./cache.js";
 import {
   nativeProfileKey,
@@ -75,8 +84,21 @@ import {
   type NativeProfileOptions,
 } from "../backend/native-profile.js";
 import { splitLlvmLibraryProgram } from "../backend/llvm/split.js";
-import { prepareNativeExecutable, prepareNativeLibrary } from "./prepare.js";
+import {
+  deferredFrontendCacheWrite,
+  nativeFrontendExclusions,
+  prepareNativeExecutable,
+  prepareNativeLibrary,
+} from "./prepare.js";
+import { unitsModeValue } from "../units/mode.js";
+import { usesLoweredProgram } from "../executable/lowered.js";
+import { readUnchangedBuild, recordUnchangedBuild, unchangedBuildKey } from "./unchanged.js";
 import { buildSanitizedRuntime, sanitizerDriver, sanitizerFlags } from "./sanitizer.js";
+import { resolvedTool } from "../backend/native/tool-identity.js";
+import {
+  toolchainEnvironmentCachePolicy,
+  toolchainEnvironmentFingerprint,
+} from "../backend/toolchain-environment.js";
 import { inputsWithoutLld, lldLinkerArgs } from "../backend/lld.js";
 import {
   hugeTextLinkerArgs,
@@ -103,6 +125,20 @@ function profileMatchCacheKey(key: string): string {
   return contentDigest(`${key}:profile-match`);
 }
 
+/** Remove a build's staging directory. A sync client (OneDrive and friends)
+ * can still hold a handle on a file the build just wrote, so `rmdir`
+ * answers EPERM/EBUSY on Windows; `rmSync` retries exactly those. A build
+ * whose artifact is already written must not fail because its scratch
+ * directory could not be removed, so a directory left behind is ignored. */
+function removeStagingDir(stage: string): void {
+  try {
+    rmSync(stage, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    // Best effort: the artifact is written; a leftover .scriptc-* directory
+    // is a warning the caller has no channel for, not a build failure.
+  }
+}
+
 /** A program's native objects, and how a --profile-use build's profile
  * matched its functions. */
 interface NativeObjects {
@@ -113,9 +149,7 @@ interface NativeObjects {
 function failure(error: unknown, entry: string, sources: Map<string, string>): CompileFailure {
   return {
     ok: false,
-    diagnostics: [
-      nativeCodegenDiag("SC3004", error instanceof Error ? error.message : String(error), entry),
-    ],
+    diagnostics: [nativeCodegenDiag("SC3004", failureText(error), entry)],
     sourceTexts: sources,
   };
 }
@@ -153,25 +187,58 @@ function nativeProfile(options: CompileRequestOptions): NativeProfileOptions | u
   };
 }
 
+/** What a build reports beside its result. */
+interface NativeCompileSink {
+  warnings: ScrDiagnostic[];
+  sources: Map<string, string>;
+  /** The Node islands the build ran (CompileWarnings.islands). */
+  islands?: { packages: string[]; modules: string[] };
+}
+
 /** Shared frontend semantics with native processes for code generation and linking. */
 export class NativeCompiler {
   private readonly frontend: FrontendFactory;
+  /** The shared code generation server this build's helper commands run on,
+   * or null when the build runs the helper as its own process. */
+  private readonly codegenServer: string | null;
 
   constructor(
     readonly toolchain: NativeToolchain,
     private readonly cache: NativeCache | null = null,
+    /** The compiler-level store: derivations of installed files that every
+     * build on this machine shares, even one whose build cache starts empty. */
+    private readonly state: NativeCache | null = null,
   ) {
+    this.codegenServer = codegenServerName(
+      toolchain.helperExecutable,
+      toolchain.compilerVersion,
+      toolchain.target.llvmTriple,
+    );
+    // Island builds (executable/islands.ts) find the libnode pack installed
+    // with this compiler and build their probe host from its runtime sources.
+    setIslandBuildHost({
+      compilerPackage: (name) => compilerInstalledPackage(toolchain, name),
+      runtimeSources: () =>
+        toolchain.runtimeSourceRoot === undefined ? null : join(toolchain.runtimeSourceRoot, "src"),
+    });
     const evaluator = toolchain.comptimeExecutable;
+    const evaluateComptime =
+      evaluator === undefined
+        ? undefined
+        : createComptimeEvaluator(toolchain.ts7Executable, () => {
+            if (!existsSync(evaluator))
+              throw new Error(
+                `the compile-time evaluator ${evaluator} is missing; reinstall scriptc`,
+              );
+            return evaluator;
+          });
     this.frontend = (entry, npmStatic, externalTypes, libraryNpmStatic, options) =>
       runNativeFrontend(
         entry,
         toolchain.ts7Executable,
         npmStatic,
         externalTypes,
-        evaluator === undefined
-          ? undefined
-          : (source, timeout) =>
-              evaluateNativeComptime(source, timeout, toolchain.ts7Executable, evaluator),
+        evaluateComptime,
         libraryNpmStatic,
         options,
       );
@@ -215,14 +282,16 @@ export class NativeCompiler {
     return result;
   }
 
-  /** Runtime pack selections and verified artifact identities, kept in the
-   * cache. */
+  /** Runtime pack selections and verified artifact identities: what selecting
+   * from a pack's files returned depends only on those files, so the
+   * compiler-level store holds it for every build on this machine. Without
+   * that store the build cache holds it, as before. */
   private runtimePackStore(): RuntimePackStore | undefined {
-    const cache = this.cache;
-    if (cache === null) return undefined;
+    const store = this.state ?? this.cache;
+    if (store === null) return undefined;
     return {
-      read: (key) => cache.read("runtime-pack", key)?.toString("utf8") ?? null,
-      write: (key, text) => cache.write("runtime-pack", key, text),
+      read: (key) => store.read("runtime-pack", key)?.toString("utf8") ?? null,
+      write: (key, text) => store.write("runtime-pack", key, text),
     };
   }
 
@@ -282,6 +351,7 @@ export class NativeCompiler {
       compilerVersion: toolchain.compilerVersion,
       target: toolchain.target,
       helper: toolchain.helper,
+      server: this.codegenServer,
       ...this.helperVerification(),
     };
     let key: string | null = null;
@@ -363,6 +433,7 @@ export class NativeCompiler {
       outputKind,
       partitions,
       ...(partitionCache === null ? {} : { partitionCache }),
+      ...(optimization === "release" ? { dispatchOpt: GENERATED_DISPATCH_OPT } : {}),
       ...(profile === undefined ? {} : { profile }),
     });
     if (this.cache !== null && key !== null) {
@@ -439,22 +510,138 @@ export class NativeCompiler {
     return { paths: [output] };
   }
 
-  compile(entry: string, options: CompileRequestOptions): CompileRequestResult {
-    const sink: { warnings: ScrDiagnostic[]; sources: Map<string, string> } = {
-      warnings: [],
-      sources: new Map(),
+  /** The program objects of a sanitized build. One clang on a large module
+   * idles the host's other cores (and, on the self-host lane, swaps the whole
+   * 348 MB translation unit); the helper's text partitioner divides the
+   * module into independently compilable partitions, which up to four clangs
+   * compile at once. Each object is keyed by its own partition text, so a
+   * small compiler edit recompiles only the partitions it changed. */
+  private async sanitizedProgramObjects(
+    input: string,
+    single: string,
+    optimization: NativeOptimization,
+    stage: string,
+  ): Promise<string[]> {
+    const toolchain = this.toolchain;
+    const driver = sanitizerDriver(toolchain);
+    const flags = sanitizerFlags(toolchain, optimization);
+    const compileSingle = async (): Promise<string[]> => {
+      await runNativeToolAsync(driver, [...flags, "-c", input, "-o", single]);
+      requireNativeArtifact(single);
+      return [single];
     };
-    const result = this.compileWithWarnings(entry, options, sink);
-    // Divergence warnings ride a successful result (never a failure).
-    if (!result.ok || sink.warnings.length === 0) return result;
-    return { ...result, warnings: sink.warnings, sourceTexts: sink.sources };
+    const partitions = nativeProgramPartitions(statSync(input).size, optimization === "dev");
+    if (partitions < 2) return compileSingle();
+    const directory = join(stage, "sanitize-partitions");
+    mkdirSync(directory, { recursive: true });
+    const stem = (index: number) => `partition-${index.toString().padStart(3, "0")}`;
+    const shards = Array.from({ length: partitions }, (_, index) =>
+      join(directory, stem(index) + ".ll"),
+    );
+    const objects = Array.from({ length: partitions }, (_, index) =>
+      join(directory, stem(index) + toolchain.target.outputSuffixes.obj),
+    );
+    let sizes: number[] | null;
+    try {
+      sizes = partitionNativeObject({
+        executable: toolchain.helperExecutable,
+        packageRoot: toolchain.helperPackageRoot,
+        compilerVersion: toolchain.compilerVersion,
+        target: toolchain.target,
+        helper: toolchain.helper,
+        server: this.codegenServer,
+        inputPath: input,
+        outputPaths: shards,
+        ...this.helperVerification(),
+      });
+    } catch {
+      // Partitioning is an optimization: a helper that cannot divide this
+      // module leaves the single translation unit the build used before.
+      return compileSingle();
+    }
+    if (sizes === null) return compileSingle();
+    let driverIdentity: string;
+    try {
+      driverIdentity = runNativeTool(driver, ["--version"]);
+    } catch {
+      driverIdentity = driver;
+    }
+    // Everything besides a partition's own bytes that decides its object:
+    // the driver's own bytes (a wrapper can change without its --version
+    // changing), every environment variable the driver reads, the flags and
+    // the target. A header, SDK or clang config file behind a stable path can
+    // still change an object in place, so the toolchain posture that disables
+    // other runtime-object reuse disables this cache too.
+    let driverPath = driver;
+    let driverContent: string | null = null;
+    try {
+      const resolved = await resolvedTool(driver);
+      if (resolved !== null) {
+        driverPath = resolved.canonicalPath;
+        driverContent = contentDigest(readFileSync(resolved.canonicalPath));
+      }
+    } catch {
+      // An unreadable driver still keys by its spelling and version.
+    }
+    const salt = contentDigest(
+      JSON.stringify({
+        schema: 2,
+        driver: { spelling: driver, path: driverPath, content: driverContent },
+        driverIdentity,
+        target: toolchain.target,
+        optimization,
+        flags,
+        environment: toolchainEnvironmentFingerprint(),
+      }),
+    );
+    const cache =
+      this.cache !== null && toolchainEnvironmentCachePolicy().runtimeObjects ? this.cache : null;
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const index = next++;
+        if (index >= shards.length) return;
+        const shard = shards[index]!;
+        const object = objects[index]!;
+        const key = contentDigest(
+          JSON.stringify({ salt, partition: contentDigest(readFileSync(shard)) }),
+        );
+        const cached = cache?.read("sanitizer-object", key) ?? null;
+        if (cached !== null && cached !== undefined) {
+          writeFileSync(object, cached);
+          continue;
+        }
+        await runNativeToolAsync(driver, [...flags, "-c", shard, "-o", object]);
+        requireNativeArtifact(object);
+        try {
+          cache?.write("sanitizer-object", key, readFileSync(object));
+        } catch {
+          /* An unavailable cache only prevents reuse. */
+        }
+      }
+    };
+    const workers = Math.min(4, availableParallelism(), shards.length);
+    await Promise.all(Array.from({ length: workers }, worker));
+    return objects;
   }
 
-  private compileWithWarnings(
+  async compile(entry: string, options: CompileRequestOptions): Promise<CompileRequestResult> {
+    const sink: NativeCompileSink = { warnings: [], sources: new Map() };
+    const result = await this.compileWithWarnings(entry, options, sink);
+    // Divergence warnings and the islands the build ran ride a successful
+    // result (never a failure).
+    if (!result.ok) return result;
+    const islands = sink.islands === undefined ? {} : { islands: sink.islands };
+    if (sink.warnings.length === 0)
+      return sink.islands === undefined ? result : { ...result, ...islands };
+    return { ...result, ...islands, warnings: sink.warnings, sourceTexts: sink.sources };
+  }
+
+  private async compileWithWarnings(
     entry: string,
     options: CompileRequestOptions,
-    sink: { warnings: ScrDiagnostic[]; sources: Map<string, string> },
-  ): CompileRequestResult {
+    sink: NativeCompileSink,
+  ): Promise<CompileRequestResult> {
     const timing = compilationTiming();
     const toolchain = this.toolchain;
     const target = toolchain.target;
@@ -462,6 +649,8 @@ export class NativeCompiler {
     const outputKind = options.outputKind ?? "exe";
     const optimization = options.optimization ?? "release";
     entry = resolve(entry);
+    const stem = basename(entry).replace(/\.(ts|mts|cts|js|mjs|cjs)$/, "");
+    const llvmPath = join(options.outDir, `${stem}.ll`);
     let sourceTexts = new Map<string, string>();
     let stage: string | null = null;
     try {
@@ -495,11 +684,55 @@ export class NativeCompiler {
       if (staticRefusal !== null) throw new NativeCodegenError("SC3002", staticRefusal);
       const profile = nativeProfile(options);
       let ffi: FfiProfile | null = null;
+      let ffiBytes: string | null = null;
       if (options.ffiProfilePath !== undefined) {
         const loaded = loadFfiProfile(resolve(options.ffiProfilePath));
         if (!loaded.ok) return { ok: false, diagnostics: loaded.diagnostics, sourceTexts };
         ffi = loaded.profile;
+        ffiBytes = contentDigest(loaded.profileBytes);
       }
+      const exclusions = nativeFrontendExclusions(entry, options);
+      // An unchanged build keeps what the last build of the same inputs left
+      // in place (native/unchanged.ts), before the frontend reads a source. A
+      // build that writes or reads a lowered program always runs.
+      // SCRIPTC_UNITS reports from a lowering: an unchanged build returns the
+      // kept executable without one, and would also skip the mode check.
+      const observingUnits = (unitsModeValue() ?? "") !== "";
+      const unchangedKey =
+        outputKind === "exe" && !usesLoweredProgram(options) && !observingUnits
+          ? unchangedBuildKey({
+              entry,
+              options,
+              ffi,
+              ffiBytes,
+              toolchain,
+              output,
+              translationUnitPath: llvmPath,
+            })
+          : null;
+      const unchanged =
+        unchangedKey === null ? null : readUnchangedBuild(this.cache, unchangedKey, exclusions);
+      if (unchanged !== null) {
+        timing("unchanged-build-hit");
+        return {
+          ok: true,
+          artifact: {
+            kind: "exe",
+            path: output,
+            translationUnitPath: llvmPath,
+            backend: "llvm",
+            ...(unchanged.profileMatch === undefined
+              ? {}
+              : { profileMatch: unchanged.profileMatch }),
+          },
+          binaryPath: output,
+          llvmPath,
+          backend: "llvm",
+          ...(unchanged.ir === null ? {} : { irPath: join(options.outDir, `${stem}.ir.json`) }),
+        };
+      }
+      // The probes of the lowered frontend, for the record of this build.
+      let probes: FrontendInputSnapshot | null = null;
       const prepared = prepareNativeExecutable(
         entry,
         options,
@@ -508,6 +741,9 @@ export class NativeCompiler {
         this.frontend,
         this.cache,
         timing,
+        (inputs) => {
+          probes = inputs;
+        },
       );
       if (!prepared.ok) return prepared;
       sourceTexts = new Map(prepared.sources);
@@ -515,17 +751,23 @@ export class NativeCompiler {
         sink.warnings = prepared.warnings;
         sink.sources = sourceTexts;
       }
+      if (prepared.islands !== undefined) sink.islands = prepared.islands;
       mkdirSync(dirname(output), { recursive: true });
       stage = mkdtempSync(join(dirname(output), ".scriptc-native-"));
       const stagedOutput = join(stage, basename(output));
-      const stem = basename(entry).replace(/\.(ts|mts|cts|js|mjs|cjs)$/, "");
-      const llvmPath = join(options.outDir, `${stem}.ll`);
       if (outputKind === "ir") {
         writeTextPartsSync(stagedOutput, prepared.ir!);
         renameSync(stagedOutput, output);
         return { ok: true, artifact: { kind: "ir", path: output } };
       }
       const { llvm, features } = prepared;
+      // The runtime pack's selection belongs to the link, not to the program:
+      // a static executable needs the os unit's /etc/passwd build
+      // (SCR_STATIC_PASSWD), and the executable cache keys the selection, so
+      // the static link names it here as the link plan does for the
+      // JavaScript compiler.
+      const linkFeatures =
+        options.staticLink === true ? { ...features, staticLink: true } : features;
       // The executable and object caches key the same LLVM text.
       let llvmDigest: string | undefined;
       const digestLlvm = (): string => (llvmDigest ??= prepared.llvmDigest ?? partsDigest(llvm));
@@ -549,7 +791,7 @@ export class NativeCompiler {
           toolchain.runtimePackRoot,
           target,
           toolchain.compilerVersion,
-          features,
+          linkFeatures,
           optimization,
           "executable",
           this.runtimePackStore(),
@@ -566,7 +808,7 @@ export class NativeCompiler {
               ffi,
               {
                 root: toolchain.runtimePackRoot,
-                features,
+                features: linkFeatures,
                 flavor: optimization,
                 select: selectPack,
               },
@@ -584,14 +826,12 @@ export class NativeCompiler {
         if (outputKind === "exe") selectPack();
         let programObjects = [object];
         if (options.sanitize) {
-          runNativeTool(sanitizerDriver(toolchain), [
-            ...sanitizerFlags(toolchain, optimization),
-            "-c",
+          programObjects = await this.sanitizedProgramObjects(
             llvmInput,
-            "-o",
             object,
-          ]);
-          requireNativeArtifact(object);
+            optimization,
+            stage,
+          );
         } else if (outputKind === "exe") {
           const objects = this.emitProgramObject(
             llvmInput,
@@ -621,7 +861,7 @@ export class NativeCompiler {
                   toolchain.runtimePackRoot,
                   target,
                   toolchain.compilerVersion,
-                  features,
+                  linkFeatures,
                   optimization,
                   "executable",
                   this.runtimePackStore(),
@@ -659,7 +899,7 @@ export class NativeCompiler {
         timing("runtime-stage");
         const plan = executableLinkInputs({
           target,
-          programObject: object,
+          programObject: programObjects[0] ?? object,
           programPartitions: programObjects.slice(1),
           ffiLibraries: ffi?.libraries ?? [],
           ffiSystemLibraries: ffi?.systemLibraries ?? [],
@@ -684,7 +924,7 @@ export class NativeCompiler {
         const linkMap = join(stage, "link.map");
         const mapArgs = staticLinkMapArgs(target, options.staticLink === true, linkMap);
         const linkArgsWith = (withLld: boolean): string[] => [
-          ...(options.sanitize ? ["-fsanitize=address"] : toolchain.linkerArgs),
+          ...(options.sanitize ? [SANITIZER_FLAG] : toolchain.linkerArgs),
           ...(withLld ? lld : []),
           ...hugeTextLinkerArgs(hugeText, (withLld && lld.length !== 0) || zig),
           ...plan.driverFlags,
@@ -695,8 +935,15 @@ export class NativeCompiler {
           stagedOutput,
         ];
         const linkArgs = linkArgsWith(lld.length !== 0);
-        // Host Linux links with lld run the linker job the driver would.
-        const jobs = LinkerJobs.open(this.cache, toolchain, lld, options.sanitize ?? false);
+        // Host Linux links with lld run the linker job the driver would. The
+        // job depends only on the driver and its environment, so the
+        // compiler-level store keeps it across builds.
+        const jobs = LinkerJobs.open(
+          this.state ?? this.cache,
+          toolchain,
+          lld,
+          options.sanitize ?? false,
+        );
         const job = jobs?.link(
           [...plan.inputs, stagedOutput, ...(mapArgs.length === 0 ? [] : [linkMap])],
           stage,
@@ -756,6 +1003,45 @@ export class NativeCompiler {
       if (features.intl === true) installNativeRuntimeData(selectPack(), output);
       if (target.platform === "darwin" && (optimization !== "dev" || options.strip))
         rmSync(output + ".dSYM", { recursive: true, force: true });
+      // A build that found divergence warnings lowers again (their sources
+      // are not part of the record), so it records nothing. Neither does a
+      // program that calls into Node: its libnode pack is not an input the
+      // record observes (the frontend cache entry checks it, prepare.ts).
+      if (
+        unchangedKey !== null &&
+        probes !== null &&
+        sink.warnings.length === 0 &&
+        features.nodeIsland !== true
+      ) {
+        // The pack's artifacts are this executable's link inputs and run-time
+        // data; a pack edited in place changes them, and only their
+        // identities tell.
+        const pack = selectPack();
+        const beside = [
+          ...(features.intl === true
+            ? (pack.selected.data ?? []).map((artifact) =>
+                join(dirname(output), basename(artifact.path)),
+              )
+            : []),
+          // Darwin keeps a dev build's debug information beside the executable.
+          ...(target.platform === "darwin" && optimization === "dev" && options.strip !== true
+            ? [output + ".dSYM"]
+            : []),
+        ];
+        recordUnchangedBuild(this.cache, unchangedKey, exclusions, {
+          probes,
+          output,
+          translationUnitPath: llvmPath,
+          irPath: irPath ?? null,
+          beside,
+          packInputs: [
+            ...pack.selected.runtime,
+            ...pack.selected.archives,
+            ...(features.intl === true ? (pack.selected.data ?? []) : []),
+          ].map((artifact) => join(pack.root, artifact.path)),
+          ...(profileMatch === undefined ? {} : { profileMatch }),
+        });
+      }
       return {
         ok: true,
         artifact: {
@@ -774,7 +1060,7 @@ export class NativeCompiler {
       // Keep subclass reads at the catch boundary, where the thrown object
       // retains its class identity and source location.
       if (error instanceof LlvmUnsupportedError)
-        return { ok: false, diagnostics: [llvmRefusalDiag(error, entry)], sourceTexts };
+        return { ok: false, diagnostics: llvmRefusalDiags(error, entry), sourceTexts };
       if (error instanceof NativeCodegenError)
         return {
           ok: false,
@@ -796,7 +1082,7 @@ export class NativeCompiler {
         };
       return failure(error, entry, sourceTexts);
     } finally {
-      if (stage !== null) rmSync(stage, { recursive: true, force: true });
+      if (stage !== null) removeStagingDir(stage);
       this.cache?.prune();
       timing("complete");
     }
@@ -808,6 +1094,7 @@ export class NativeCompiler {
     const toolchain = this.toolchain;
     let sourceTexts = new Map<string, string>();
     let stage: string | null = null;
+    let finishCacheWrite: (() => void) | null = null;
     try {
       const loaded = loadLibraryProfile(resolve(options.profilePath));
       if (!loaded.ok) return { ok: false, diagnostics: loaded.diagnostics, sourceTexts };
@@ -823,7 +1110,7 @@ export class NativeCompiler {
         options.outPath ?? join(options.outDir, `${stem}${wasm ? ".wasm" : ".lib.a"}`),
       );
       const llvmPath = join(options.outDir, `${stem}.lib.ll`);
-      const prepared = prepareNativeLibrary(
+      const preparation = prepareNativeLibrary(
         profile,
         options,
         archivePath,
@@ -832,7 +1119,8 @@ export class NativeCompiler {
         this.cache,
         timing,
       );
-      if (!prepared.ok) return prepared;
+      if (!preparation.ok) return preparation;
+      const prepared = preparation.input;
       sourceTexts = new Map(prepared.sources);
       if (archivePath === profile.entry)
         throw new Error("output path must differ from the entry source");
@@ -864,6 +1152,9 @@ export class NativeCompiler {
           )
         : stageNativeRuntimeSelection(pack, join(stage, "runtime"), this.runtimePackStore());
       timing("runtime-stage");
+      // The frontend cache entry writes in a forked process while the
+      // objects compile; the wait for it happens before the build returns.
+      finishCacheWrite = deferredFrontendCacheWrite(preparation.publish);
       const stagedArchive = join(stage, wasm ? "output.wasm" : "output.a");
       const localizeSymbols = libraryLocalizeSymbols(profile);
       const program = join(stage, "program" + toolchain.target.outputSuffixes.obj);
@@ -906,7 +1197,15 @@ export class NativeCompiler {
         });
       }
       timing("native-archive");
-      writeTextPartsSync(llvmPath, llvm);
+      // The helper's staged IR is the text beside the archive: move it
+      // rather than write the same text a second time. A build whose paths
+      // are on different filesystems writes it as before.
+      rmSync(llvmPath, { force: true });
+      try {
+        renameSync(llvmInput, llvmPath);
+      } catch {
+        writeTextPartsSync(llvmPath, llvm);
+      }
       let irPath: string | undefined;
       if (options.emitIr) {
         irPath = join(options.outDir, `${stem}.lib.ir.json`);
@@ -935,7 +1234,7 @@ export class NativeCompiler {
       if (error instanceof LlvmUnsupportedError)
         return {
           ok: false,
-          diagnostics: [llvmRefusalDiag(error, options.profilePath)],
+          diagnostics: llvmRefusalDiags(error, options.profilePath),
           sourceTexts,
         };
       if (error instanceof NativeCodegenError)
@@ -961,7 +1260,8 @@ export class NativeCompiler {
         };
       return failure(error, options.profilePath, sourceTexts);
     } finally {
-      if (stage !== null) rmSync(stage, { recursive: true, force: true });
+      if (finishCacheWrite !== null) finishCacheWrite();
+      if (stage !== null) removeStagingDir(stage);
       this.cache?.prune();
       timing("complete");
     }

@@ -1,3 +1,7 @@
+/*
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
+ */
 export const IPHONEOS_MIN_VERSION = "15.0";
 export const ANDROID_MIN_API = 26;
 

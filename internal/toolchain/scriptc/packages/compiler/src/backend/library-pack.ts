@@ -30,13 +30,33 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     zlib: options.zlib ?? false,
     assert: options.assert ?? false,
     inspect: options.inspect ?? false,
+    // assert.ifError's inspect table: the archive must carry the
+    // SCR_ASSERT_INSPECT_OPS build of scr_inspect.c, whose installer the
+    // library initializer calls.
+    ...(options.assertIfErrorDyn === true ? { assertIfErrorDyn: true } : {}),
     dynInvoke: options.dynInvoke ?? false,
     ...(options.dynBuffer === true ? { dynBuffer: true } : {}),
     ...(options.dynTier === true ? { dynTier: true } : {}),
+    // A computed global-object read names the host-absent unit and the
+    // SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit.
+    ...(options.hostAbsentGlobals === true ? { hostAbsentGlobals: true } : {}),
+    ...(options.recordSourceGet === true ? { recordSourceGet: true } : {}),
+    ...(options.arrJoinStr === true ? { arrJoinStr: true } : {}),
+    // A checked cast of a dynamic value adopts the object through
+    // scr_decl_adopt.c, and an instanceof on one walks the prototype through
+    // scr_dyn_class_test.c. Leaving either off drops the unit from the
+    // archive and the embedder's link fails on the entry point the program
+    // calls.
+    ...(options.declAdopt === true ? { declAdopt: true } : {}),
+    ...(options.classTestPrototype === true ? { classTestPrototype: true } : {}),
     // A program that resizes, grows or detaches a buffer names the views
     // registry's arming entry point, so the archive must carry the unit and
     // the JavaScript object model build it belongs to.
     ...(options.mutableBuffers === true ? { mutableBuffers: true } : {}),
+    // A function's inherited member shadowed by an own data property selects
+    // the SCR_FN_MEMBER_PROPS builds of scr_json.c and scr_dyn_invoke.c, the
+    // same pair the executable lane links.
+    ...(options.fnMemberProps === true ? { fnMemberProps: true } : {}),
     dc: false,
     dynAsync: false,
     events: false,
@@ -55,10 +75,12 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     http2: false,
     dgram: false,
     dnsPromises: false,
+    dnsResolve: false,
     dgramDyn: false,
     textCodecDyn: false,
     watch: false,
     watchFile: false,
+    watchEvents: false,
     foreignFfi: false,
     nodeTest: false,
     tls: false,
@@ -69,6 +91,8 @@ export function libraryArchiveFeatures(options: LibArchiveOptions): NativeLinkFe
     ed25519: false,
     x509: options.x509 ?? false,
     webcrypto: false,
+    argon2: false,
+    mlkem: false,
     perfLoop: false,
     tlsCa: false,
   };

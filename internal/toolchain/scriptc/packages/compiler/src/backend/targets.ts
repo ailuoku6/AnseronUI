@@ -1,3 +1,7 @@
+/*
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
+ */
 import type { NativeOptimization } from "./optimization.js";
 import { release } from "node:os";
 
@@ -67,12 +71,48 @@ export function windowsSubsystemLinkerArgs(
 /** Linker flags that belong to an optimization posture rather than the
  * target ABI. Zig's WASI runtime objects carry DWARF custom sections even
  * when compiled with -O2; release executables discard that non-runtime
- * payload, while dev executables retain it for inspection and debugging. */
+ * payload, while dev executables retain it for inspection and debugging.
+ *
+ * Windows needs the same request for a different reason: zig hands COFF
+ * links to lld-link with /DEBUG, which implies /OPT:NOREF and therefore
+ * disables the COMDAT elimination that keeps each executable to the runtime
+ * functions it reaches (the --gc-sections this compiler asks for is a
+ * GNU-flavor flag zig drops on that route). Asking for no debug info keeps
+ * zig off that route, so a release hello is the runtime it uses rather than
+ * the whole pack; dev keeps its debug info and the option to debug a build.
+ *
+ * musl executables link zig's own build of musl statically, and its objects
+ * carry DWARF that names the build host's zig installation and the link's
+ * temporary directory. None of it describes the program: the runtime pack
+ * has no debug info, and a release program object has none either. Dropping
+ * it takes a release hello from 1.8 MB to 87 KB; dev keeps it beside the
+ * program's own line tables. zig has one strip setting and passes lld
+ * `--strip-all` for it, so the executable's symbol table goes with the
+ * debug sections. */
 export function executableOptimizationLinkerArgs(
   platform: string,
   optimization: NativeOptimization,
+  musl = false,
 ): string[] {
-  return platform === "wasi" && optimization !== "dev" ? ["-Wl,--strip-debug"] : [];
+  const stripped = platform === "wasi" || platform === "win32" || (platform === "linux" && musl);
+  return stripped && optimization !== "dev" ? ["-Wl,--strip-debug"] : [];
+}
+
+/** Linker flags that harden an executable and cost nothing while it runs.
+ *
+ * A glibc executable resolves every imported function when it loads
+ * (`-z now`), after which the loader makes the tables that hold their
+ * addresses read-only (`-z relro`): a stray write can then no longer redirect
+ * a later libc call. Lazy binding would resolve each import on its first
+ * call instead, and leave the table writable for the life of the process.
+ * Resolving the imports a run never calls is the whole cost: nothing
+ * measurable in hello, and at most 18 microseconds of start-up (1%) in
+ * programs with 70 to 130 imports. Zig asks its linker for both by default,
+ * so glibc targets that zig links (cross-compiled ones) already have them;
+ * the host's clang does not. musl executables are static and import
+ * nothing. */
+export function executableHardeningLinkerArgs(platform: string, musl: boolean): string[] {
+  return platform === "linux" && !musl ? ["-Wl,-z,relro,-z,now"] : [];
 }
 
 /** Remove symbol/debug payload at link time so the executable cache stores
@@ -362,7 +402,13 @@ export const LINUX_X64_GNU_TARGET: NativeTargetSpec = {
   architecture: "x64",
   platform: "linux",
   outputSuffixes: { asm: ".s", obj: ".o", exe: "" },
-  executableLinkerArgs: ["-target", "x86_64-unknown-linux-gnu", "-pthread", "-Wl,--gc-sections"],
+  executableLinkerArgs: [
+    "-target",
+    "x86_64-unknown-linux-gnu",
+    "-pthread",
+    "-Wl,--gc-sections",
+    ...executableHardeningLinkerArgs("linux", false),
+  ],
   defaultLinker: "clang",
   defaultLinkerArgs: [],
   runtimeSystemLibraries: ["m"],
@@ -391,7 +437,13 @@ export const LINUX_ARM64_GNU_TARGET: NativeTargetSpec = {
   architecture: "arm64",
   platform: "linux",
   outputSuffixes: { asm: ".s", obj: ".o", exe: "" },
-  executableLinkerArgs: ["-target", "aarch64-unknown-linux-gnu", "-pthread", "-Wl,--gc-sections"],
+  executableLinkerArgs: [
+    "-target",
+    "aarch64-unknown-linux-gnu",
+    "-pthread",
+    "-Wl,--gc-sections",
+    ...executableHardeningLinkerArgs("linux", false),
+  ],
   defaultLinker: "clang",
   defaultLinkerArgs: [],
   runtimeSystemLibraries: ["m"],
@@ -649,6 +701,11 @@ function requestedTarget(
   hostPlatform: NodeJS.Platform,
 ): NativeTargetSpec | null {
   if (raw === "") return host;
+  // GNU libc triples may name the minimum glibc version, in either the
+  // short or the `unknown` spelling: `x86_64-linux-gnu`, `x86_64-linux-gnu.2.31`,
+  // `x86_64-unknown-linux-gnu.2.36`. The floor carries into the link triple.
+  const gnu = /^(x86_64|aarch64)-(?:unknown-)?linux-gnu(?:\.\d+\.\d+)?$/.exec(raw);
+  if (gnu) return gnu[1] === "x86_64" ? LINUX_X64_GNU_TARGET : LINUX_ARM64_GNU_TARGET;
   switch (raw) {
     case "arm64-apple-macosx14.0.0":
     case "aarch64-macos":
@@ -657,16 +714,6 @@ function requestedTarget(
     case "x86_64-apple-macos":
     case "x86_64-macos":
       return MACOS_X64_TARGET;
-    case "x86_64-unknown-linux-gnu":
-    case "x86_64-linux-gnu":
-    case "x86_64-linux-gnu.2.34":
-    case "x86_64-linux-gnu.2.36":
-      return LINUX_X64_GNU_TARGET;
-    case "aarch64-unknown-linux-gnu":
-    case "aarch64-linux-gnu":
-    case "aarch64-linux-gnu.2.34":
-    case "aarch64-linux-gnu.2.36":
-      return LINUX_ARM64_GNU_TARGET;
     case "x86_64-unknown-linux-musl":
     case "x86_64-linux-musl":
       return LINUX_X64_MUSL_TARGET;
@@ -700,18 +747,22 @@ export function selectNativeTarget(
 ): NativeTargetSpec | null {
   const target = requestedTarget(raw, host, hostPlatform as NodeJS.Platform);
   if (target === null) return null;
+  // A GNU triple may name its minimum glibc version; the link triple carries
+  // that exact floor in zig's spelling. Zig rejects a vendor component in a
+  // versioned GNU triple (`x86_64-unknown-linux-gnu.2.31` fails with
+  // UnknownOperatingSystem), so the vendor is dropped. Without a floor,
+  // cross links keep the default floor.
+  const gnuFloor = /-gnu\.(\d+\.\d+)$/.exec(raw)?.[1];
   if (
     target.platform === "linux" &&
     !target.name.startsWith("android-") &&
-    (target.name !== host.name || raw.endsWith("-gnu.2.34") || raw.endsWith("-gnu.2.36"))
+    (target.name !== host.name || gnuFloor !== undefined)
   ) {
     return {
       ...target,
       defaultLinker: "zig",
       defaultLinkerArgs: ["cc"],
-      linkerTargetTriple: raw.endsWith("-gnu.2.36")
-        ? raw
-        : `${target.architecture === "x64" ? "x86_64" : "aarch64"}-linux-${target.name.endsWith("musl") ? "musl" : "gnu.2.34"}`,
+      linkerTargetTriple: `${target.architecture === "x64" ? "x86_64" : "aarch64"}-linux-${target.name.endsWith("musl") ? "musl" : `gnu.${gnuFloor ?? "2.34"}`}`,
     };
   }
   if (target.platform === "darwin" && hostPlatform !== "darwin") {

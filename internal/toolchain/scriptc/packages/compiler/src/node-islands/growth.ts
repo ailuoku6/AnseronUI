@@ -17,12 +17,22 @@
  *  - the packages those islands drag along: a native ES module that imports
  *    an island CommonJS package (the ESM→CJS closure, graph-islands.ts).
  *
- * The caps are the retry budgets the build has always used: the lowering
- * rules grow a set of at most 16 islands, the fence rule one of at most 32. */
+ * No rule stops at a size: every retry adds packages that were never
+ * islanded, so growth is monotone and bounded by the project's package
+ * count, and the retry reaches a fixed point. A numeric cap only turned a
+ * refusal the automatic policy promised to island into a fatal SC2013.
+ *
+ * A build that grows both ways retries once with the union (foldFenceGrowth):
+ * the fence rule's growth is decided from the same lowering pass, narrowed to
+ * the packages the reload still compiles. A package the new islands reach
+ * only through themselves is in a Node island by association: its modules
+ * leave the compiled graph, so the next round no longer sees its fences. The
+ * rule folded is the one that reload would apply: the fence report when it
+ * still fails, the sure rule when the islands make it compile. */
 import type { ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import type { SrcLoc } from "../ir/ir.js";
 import { resolveBareModule } from "../frontend/resolve.js";
-import type { IslandPackage } from "./boundary.js";
+import type { IslandModule, IslandPackage } from "./boundary.js";
 import { classifyDiagnostic, isIslandReasonCode } from "./classify.js";
 import { growEsmImporters } from "./graph-islands.js";
 import { packageDirOf, packageVersionOf } from "./origin.js";
@@ -81,12 +91,6 @@ export interface IslandGrowth {
   sure?: Set<string>;
 }
 
-/** The retry budget of the lowering rules (an SC2013, a package's own
- * refusal): a set already larger than this grows no further. */
-const LOWERING_CAP = 16;
-/** The retry budget of the fence rule. */
-const FENCE_CAP = 32;
-
 /** The island set grown from what a lowering saw, or null when nothing
  * grows (`--node-islands=auto` only). `known` is the set the round started
  * from; the returned map is a copy of it with the growth added. */
@@ -98,11 +102,12 @@ export function growIslandSet(
   if (ctx.policy.mode !== "auto") return null;
   const grown = new Map(known);
   if (growth.preflight !== undefined && growth.preflight.length > 0)
-    growFromPreflight(ctx, known, grown, growth.preflight);
+    growFromPreflight(ctx, grown, growth.preflight);
   // Both rules run the ESM→CJS closure over the set as it stands, so they
   // run even when the lowering saw nothing (the closure grows an importer of
   // an island the set already holds).
-  if (growth.diagnostics !== undefined) growFromLowering(ctx, known, grown, growth.diagnostics);
+  if (growth.diagnostics !== undefined) growFromLowering(ctx, grown, growth.diagnostics);
+  if (growth.fences !== undefined) growFromUncompiledRequires(ctx, grown, growth.fences);
   if (growth.fences !== undefined)
     growFromFences(
       ctx,
@@ -132,11 +137,9 @@ const NO_EXPLICIT: ReadonlySet<string> = new Set();
  * package runs in a Node island instead. */
 function growFromPreflight(
   ctx: IslandGrowthContext,
-  known: ReadonlyMap<string, IslandPackage>,
   grown: Map<string, IslandPackage>,
   preflight: readonly ScrDiagnostic[],
 ): void {
-  if (known.size > LOWERING_CAP) return;
   const compiled = compiledPackages(ctx.npm, NO_EXPLICIT);
   if (compiled.size === 0) return;
   const texts = ctx.sourceTexts?.();
@@ -174,11 +177,9 @@ function growFromPreflight(
  * inside a compiled package's own module is that package's refusal. */
 function growFromLowering(
   ctx: IslandGrowthContext,
-  known: ReadonlyMap<string, IslandPackage>,
   grown: Map<string, IslandPackage>,
   diagnostics: readonly ScrDiagnostic[],
 ): void {
-  if (known.size > LOWERING_CAP) return;
   const compiled = compiledPackages(ctx.npm, NO_EXPLICIT);
   for (const d of diagnostics) {
     // A use of a package outside the compiled module graph (an import()
@@ -218,6 +219,46 @@ function growFromLowering(
   growEsmImporters(ctx.policy, compiled, ctx.scan.edges, grown);
 }
 
+/** The refusal of a `require("<package>")` that a compiled package's code
+ * reaches only when it runs (a call inside a function: `if (convert ===
+ * undefined) convert = require("color-convert")`) and that names a package
+ * the program does not compile (cjs-inline-require.ts,
+ * lowerUncompiledRequireCall). */
+const UNCOMPILED_REQUIRE =
+  /^require\(\) of the package '([^']+)' in an expression \(the package is not compiled into this program\)/;
+
+/** A compiled package requires, where its code runs, a package the program
+ * does not compile: that package runs in a Node island, which the call
+ * loads when it is reached (the requiring package stays native). The
+ * frontend sees such a package only through the refusal, because a
+ * `require()` inside a function loads nothing when its module evaluates. */
+function growFromUncompiledRequires(
+  ctx: IslandGrowthContext,
+  grown: Map<string, IslandPackage>,
+  fences: readonly ScrDiagnostic[],
+): void {
+  for (const d of fences) {
+    const named = UNCOMPILED_REQUIRE.exec(d.message);
+    if (named === null) continue;
+    const spec = named[1]!;
+    const name = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0]!;
+    if (grown.has(name) || ctx.policy.forcedNative.has(name) || ctx.policy.unloaded.has(name))
+      continue;
+    const js =
+      resolveBareModule(d.loc.file, spec, "js-only", "require") ??
+      resolveBareModule(d.loc.file, spec, "js-only");
+    const at = js === null ? null : packageDirOf(js.typesFile);
+    if (at === null || at.name !== name) continue;
+    grown.set(name, {
+      name,
+      version: packageVersionOf(at.dir),
+      dir: at.dir,
+      class: "packaging",
+      reason: `required where '${packageDirOf(d.loc.file)?.name ?? "the program"}' runs, and not compiled into the program`,
+    });
+  }
+}
+
 /** The packages compiled natively whose runtime fences should make them
  * islands instead. "sure": a fence in top-level module code (which runs
  * when the module evaluates), or one that itself needs the runtime (R1) — a
@@ -233,8 +274,6 @@ function growFromFences(
   mode: "sure" | "report",
   sure: Set<string> | null,
 ): void {
-  // A set already past the fence budget grows no further, closure included.
-  if (known.size > FENCE_CAP) return;
   // With the sure rule, a fence in top-level module code is the only growth;
   // no fence at all means nothing to grow (the report rule still runs: the
   // package's island class may explain a fence the lowering deferred).
@@ -297,4 +336,114 @@ function growFromFences(
     known,
     ...(sure !== null ? { sure } : {}),
   });
+}
+
+/** The package name an island set keys a file's package by: `@types/<name>`
+ * declarations type the package `<name>` (boundary.ts's
+ * islandPackageOfFile). Null for a user module. */
+function packageKeyOf(file: string): string | null {
+  const at = packageDirOf(file);
+  if (at === null) return null;
+  if (!at.name.startsWith("@types/")) return at.name;
+  const bare = at.name.slice("@types/".length);
+  return bare.includes("__") ? `@${bare.replace("__", "/")}` : bare;
+}
+
+/** Whether a file belongs to a package a reload with `islands` still
+ * compiles. A package that runs in a Node island is loaded for its
+ * declarations only: its modules, and the modules of every package that only
+ * its modules import, leave the compiled graph. A refusal or fence anchored
+ * in one of those is not a diagnostic that round's lowering can report. A
+ * user module is compiled, except an island module or one the
+ * drop-and-reload loop removed. */
+export function stillCompiled(
+  ctx: IslandGrowthContext,
+  islands: ReadonlyMap<string, IslandPackage>,
+  modules: ReadonlyMap<string, IslandModule>,
+): (file: string) => boolean {
+  const notCompiled = new Set<string>(modules.keys());
+  for (const m of ctx.scan.modules) if (m.dropped) notCompiled.add(m.file);
+  // The imports of each package, and of user code, so the walk visits every
+  // reachable package once. User code keeps its own list rather than a null
+  // key: a collection keyed by `string | null` would make that union a
+  // tagged box throughout the self-hosted compiler (nullable-unions.ts).
+  const imports = new Map<string, { to: string; fromFile: string }[]>();
+  const userImports: { to: string; fromFile: string }[] = [];
+  for (const edge of ctx.scan.edges) {
+    if (edge.shim || edge.toDir === null) continue;
+    const from = packageKeyOf(edge.fromFile);
+    const hop = { to: edge.to, fromFile: edge.fromFile };
+    if (from === null) {
+      userImports.push(hop);
+      continue;
+    }
+    const known = imports.get(from);
+    if (known === undefined) imports.set(from, [hop]);
+    else known.push(hop);
+  }
+  const compiled = new Set<string>();
+  const queue: string[] = [];
+  const visit = (name: string): void => {
+    if (islands.has(name) || compiled.has(name)) return;
+    compiled.add(name);
+    queue.push(name);
+  };
+  for (const hop of userImports) if (!notCompiled.has(hop.fromFile)) visit(hop.to);
+  while (queue.length > 0) {
+    const name = queue.pop()!;
+    for (const hop of imports.get(name) ?? []) if (!notCompiled.has(hop.fromFile)) visit(hop.to);
+  }
+  return (file: string): boolean => {
+    if (notCompiled.has(file)) return false;
+    const name = packageKeyOf(file);
+    return name === null || compiled.has(name);
+  };
+}
+
+/** The island set a prepared round retries with when both growth rules grew
+ * it: the lowering's growth plus the fence growth the *next* round would
+ * decide (D4, the pi build-speed plan's WP9). That round lowers with
+ * `islands` islanded, so it reads what its program still holds — the
+ * diagnostics and fences a reload can still report, and the scan modules and
+ * edges of the packages it still compiles. Null when the fence rule grows
+ * nothing further.
+ *
+ * Narrowing the scan matters as much as the diagnostics: the fence rule
+ * reads a package's island reasons from its markers, so a package the reload
+ * no longer compiles would be islanded on its markers alone — the plain
+ * union this filter exists to prevent.
+ *
+ * The rule the next round would apply depends on the failure it still has.
+ * Remaining diagnostics are a failed build, and the fence-report rule islands
+ * the package whose class accounts for that failure. No remaining diagnostic
+ * means the islands made the reload compile, and a compiling build keeps its
+ * conditional object-model dependencies native: only a fence that fires when
+ * the module evaluates turns a package into an island then (the sure rule the
+ * compiling build applies to itself). `sure` reports which rule was applied.
+ * The sure rule folds the fence retry a compiling build would ask for, and a
+ * build with that growth can fail where the compiling build without it does
+ * not, so a retry that carries it can still fall back to `islands`. */
+export function foldFenceGrowth(
+  ctx: IslandGrowthContext,
+  islands: ReadonlyMap<string, IslandPackage>,
+  modules: ReadonlyMap<string, IslandModule>,
+  growth: { diagnostics: readonly ScrDiagnostic[]; fences: readonly ScrDiagnostic[] },
+): { islands: Map<string, IslandPackage>; sure: boolean } | null {
+  const compiled = stillCompiled(ctx, islands, modules);
+  const narrowed: IslandGrowthContext = {
+    ...ctx,
+    scan: {
+      ...ctx.scan,
+      modules: ctx.scan.modules.filter((m) => compiled(m.file)),
+      edges: ctx.scan.edges.filter((e) => compiled(e.fromFile)),
+    },
+  };
+  const diagnostics = growth.diagnostics.filter((d) => compiled(d.loc.file));
+  const sure = diagnostics.length === 0;
+  const grown = growIslandSet(narrowed, islands, {
+    diagnostics,
+    fences: growth.fences.filter((d) => compiled(d.loc.file)),
+    fenceMode: sure ? "sure" : "report",
+  });
+  return grown === null ? null : { islands: grown, sure };
 }

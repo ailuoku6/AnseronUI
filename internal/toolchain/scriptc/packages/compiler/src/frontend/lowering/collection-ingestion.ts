@@ -8,6 +8,7 @@ import {
   CAUGHT,
   DYN,
   F64,
+  UNDEFINED_T,
   VOID,
   typeEquals,
   type IrExpr,
@@ -17,6 +18,12 @@ import {
   type SrcLoc,
 } from "../../ir/ir.js";
 import { arrayValueStore } from "./array-values.js";
+import { siteRunsBeforeWriteNodes } from "./builtin-member-readers.js";
+import {
+  builtinMemberMayBeWritten,
+  builtinUnknownKeyPrototypeWrites,
+} from "./builtin-member-writes.js";
+import { handleMemberGranted } from "./handle-properties.js";
 import { iteratorCanStep, iteratorValue } from "./iterator-consumption.js";
 import { newFnCtx, type Lowerer } from "./lowerer.js";
 
@@ -259,46 +266,8 @@ export function ingestCollection(
             loc,
           };
         else {
-          if (item.type.kind === "dyn") {
-            // Map discards the entry wrapper. Preserve its members, but do
-            // not require an ordinary checked pair to have a native tuple ABI.
-            const pair = lowerer.declareHiddenLocal("%entry", DYN);
-            const key = lowerer.declareHiddenLocal("%entryKey", DYN);
-            const value = lowerer.declareHiddenLocal("%entryValue", DYN);
-            const member = (field: string): IrExpr => ({
-              kind: "dynKeyGet",
-              value: varRef(pair.id, DYN, loc),
-              key: strLit(field, loc),
-              type: DYN,
-              loc,
-            });
-            const checked = (id: string, type: IrType): IrExpr =>
-              type.kind === "dyn"
-                ? varRef(id, DYN, loc)
-                : { kind: "dynCheck", value: varRef(id, DYN, loc), preserveRefs: true, type, loc };
-            return [
-              {
-                kind: "varDecl",
-                localId: pair.id,
-                init: { kind: "libCall", fn: "dyn.mapSeedEntry", args: [item], type: DYN, loc },
-                loc,
-              },
-              { kind: "varDecl", localId: key.id, init: member("0"), loc },
-              { kind: "varDecl", localId: value.id, init: member("1"), loc },
-              {
-                kind: "exprStmt",
-                expr: {
-                  kind: "mapIntrinsic",
-                  method: "set",
-                  receiver: out,
-                  args: [checked(key.id, destination.key), checked(value.id, destination.value)],
-                  type: VOID,
-                  loc,
-                },
-                loc,
-              },
-            ];
-          }
+          if (item.type.kind === "dyn")
+            return dynMapEntryStore(lowerer, out, item, destination, loc);
           if (item.type.kind !== "record")
             throw new InternalCompilerError("collection Map seed requires a tuple");
           const shapeId = item.type.shapeId;
@@ -385,6 +354,137 @@ export function ingestCollection(
   };
 }
 
+/** The `Map` seeding step for one checked-dynamic entry value. Node requires
+ * an entry OBJECT (`dyn.mapSeedEntry` throws its TypeError for a primitive),
+ * then reads "0" and "1" and converts both through the checked conversion.
+ * The entry wrapper never becomes a value of its own. */
+function dynMapEntryStore(
+  lowerer: Lowerer,
+  out: IrExpr,
+  item: IrExpr,
+  destination: IrType & { kind: "map" },
+  loc: SrcLoc,
+): IrStmt[] {
+  const pair = lowerer.declareHiddenLocal("%entry", DYN);
+  const key = lowerer.declareHiddenLocal("%entryKey", DYN);
+  const value = lowerer.declareHiddenLocal("%entryValue", DYN);
+  const member = (field: string): IrExpr => ({
+    kind: "dynKeyGet",
+    value: varRef(pair.id, DYN, loc),
+    key: strLit(field, loc),
+    type: DYN,
+    loc,
+  });
+  const checked = (id: string, type: IrType): IrExpr =>
+    type.kind === "dyn"
+      ? varRef(id, DYN, loc)
+      : { kind: "dynCheck", value: varRef(id, DYN, loc), preserveRefs: true, type, loc };
+  return [
+    {
+      kind: "varDecl",
+      localId: pair.id,
+      init: { kind: "libCall", fn: "dyn.mapSeedEntry", args: [item], type: DYN, loc },
+      loc,
+    },
+    { kind: "varDecl", localId: key.id, init: member("0"), loc },
+    { kind: "varDecl", localId: value.id, init: member("1"), loc },
+    {
+      kind: "exprStmt",
+      expr: {
+        kind: "mapIntrinsic",
+        method: "set",
+        receiver: out,
+        args: [checked(key.id, destination.key), checked(value.id, destination.value)],
+        type: VOID,
+        loc,
+      },
+      loc,
+    },
+  ];
+}
+
+/** `new Set<T>(source)` / `new Map<K, V>(source)` over a checked-dynamic
+ * value: acquire the dynamic iterator once and add every value into native
+ * storage, converting each Set element (and each Map entry's key and value)
+ * through the checked conversion. Node's constructor rules apply: a nullish
+ * source makes empty storage, a non-iterable throws V8's TypeError, a
+ * non-object Map entry throws its entry TypeError, and a conversion failure
+ * throws. Nothing is drained first, so an infinite iterator behaves as it
+ * does in Node. */
+export function dynCollectionSeed(
+  lowerer: Lowerer,
+  source: IrExpr,
+  destination: Collection,
+  loc: SrcLoc,
+): IrExpr {
+  const key = `dynSeed:${typeKey(destination)}`;
+  let name = lowerer.arrHofHelpers.get(key);
+  if (!name) {
+    name = keyedHelperName(lowerer, "%collection.dynSeed", key);
+    lowerer.arrHofHelpers.set(key, name);
+    const context = newFnCtx(false, null, null, destination);
+    lowerer.fnStack.push(context);
+    try {
+      const params = [{ localId: "source.0", name: "source", type: DYN }];
+      const sourceRef = varRef("source.0", DYN, loc);
+      const out = lowerer.declareHiddenLocal("%dynSeedStorage", destination);
+      const outRef = varRef(out.id, destination, loc);
+      const empty: IrExpr =
+        destination.kind === "map"
+          ? { kind: "mapNew", type: destination, loc }
+          : { kind: "setNew", type: destination, loc };
+      const append =
+        destination.kind === "set"
+          ? (value: IrExpr): IrStmt[] => [
+              {
+                kind: "exprStmt",
+                expr: {
+                  kind: "setIntrinsic",
+                  method: "add",
+                  receiver: outRef,
+                  args: [value],
+                  type: VOID,
+                  loc,
+                },
+                loc,
+              },
+            ]
+          : (value: IrExpr): IrStmt[] => dynMapEntryStore(lowerer, outRef, value, destination, loc);
+      const consumption = cursorConsumption(
+        lowerer,
+        sourceRef,
+        destination.kind === "map" ? DYN : destination.elem,
+        append,
+        true,
+        loc,
+        "",
+      );
+      lowerer.liftedFns.push({
+        name,
+        params,
+        returnType: destination,
+        locals: [{ id: "source.0", name: "source", type: DYN, mutable: false }, ...context.locals],
+        body: [
+          { kind: "varDecl", localId: out.id, init: empty, loc },
+          {
+            kind: "if",
+            cond: { kind: "dynTest", test: "nullish", value: sourceRef, type: BOOL, loc },
+            then: [{ kind: "return", value: outRef, loc }],
+            else_: null,
+            loc,
+          },
+          ...consumption,
+          { kind: "return", value: outRef, loc },
+        ],
+        loc,
+      });
+    } finally {
+      lowerer.fnStack.pop();
+    }
+  }
+  return { kind: "call", callee: name, args: [source], type: destination, loc };
+}
+
 function nativeConsumption(
   lowerer: Lowerer,
   input: CollectionInput,
@@ -469,6 +569,9 @@ function cursorConsumption(
   append: (value: IrExpr) => IrStmt[],
   requireIterable: boolean,
   loc: SrcLoc,
+  /** The TypeError text for a non-iterable source; the empty string uses
+   * V8's runtime kind wording (the collection constructors' message). */
+  iterableSpell = "Value is not iterable",
 ): IrStmt[] {
   const iterator = lowerer.declareHiddenLocal("%iterator", DYN);
   const next = lowerer.declareHiddenLocal("%next", DYN);
@@ -559,7 +662,7 @@ function cursorConsumption(
           {
             kind: "libCall",
             fn: requireIterable ? "dyn.iterator" : "dyn.arrayFromIterator",
-            args: requireIterable ? [source, strLit("Value is not iterable", loc)] : [source],
+            args: requireIterable ? [source, strLit(iterableSpell, loc)] : [source],
             type: DYN,
             loc,
           },
@@ -606,4 +709,166 @@ function cursorConsumption(
       loc,
     },
   ];
+}
+
+/** `map.keys().next().value` / `map.values().next().value` on a FRESH
+ * iterator: the first key (or value) in insertion order, or undefined for an
+ * empty map. The iterator itself is never materialized — a checked iterator
+ * needs the map boxed as a dynamic value (SC1101 when the map's value type has
+ * no dynamic representation, an opaque native handle), while the native
+ * iteration primitives walk it typed. Only the exact chain folds: a stored
+ * iterator, `.next()` anywhere else, or `entries()` keeps its own refusal; a
+ * member the program shadows on the map instance keeps the ordinary call, and
+ * so does a member it replaces on Map.prototype — through the prototype
+ * object, or under a computed key, where a chain that may run after the write
+ * is refused. Null for any other read. */
+export function lowerCollectionIteratorFirstValue(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+  loc: SrcLoc,
+): IrExpr | null {
+  if (expr.questionDotToken || expr.name.text !== "value") return null;
+  const step = expr.expression;
+  if (
+    !ts.isCallExpression(step) ||
+    step.questionDotToken ||
+    step.arguments.nodes.length !== 0 ||
+    !ts.isPropertyAccessExpression(step.expression) ||
+    step.expression.questionDotToken ||
+    step.expression.name.text !== "next"
+  )
+    return null;
+  const input = collectionInput(lowerer, step.expression.expression);
+  if (
+    input === null ||
+    input.collection === null ||
+    input.collection.kind !== "map" ||
+    (input.selection !== "keys" && input.selection !== "values")
+  )
+    return null;
+  // A map member the program's JavaScript installs on the instance (an own
+  // `values` written or defined through the handle's checked-dynamic box)
+  // is observable through the iterator call: the ordinary lowering reroutes
+  // such a member through that box, so the fold leaves the chain to the
+  // shadow-aware dispatch instead of reading native storage.
+  if (handleMemberGranted(lowerer, input.source, input.selection)) return null;
+  // A member the program replaces on Map.prototype is invisible to the native
+  // read below: the typed chain never reads the prototype object, and the
+  // checked-dynamic call reaches the map's own method. A named write is
+  // refused where the program also reads that member natively (SC1092), so
+  // the ordinary call is kept there; a write under a computed key names no
+  // member, so a chain that may run after it is refused at the chain.
+  if (builtinMemberMayBeWritten(lowerer, "Map.prototype", input.selection)) return null;
+  const prototypeWrites = builtinUnknownKeyPrototypeWrites(lowerer, "Map.prototype");
+  if (prototypeWrites.length > 0 && !siteRunsBeforeWriteNodes(expr, prototypeWrites))
+    lowerer.unsupported(
+      "SC1090",
+      expr,
+      `map.${input.selection}().next().value over a program that writes a member of 'Map.prototype' under a computed key, which may replace '${input.selection}'`,
+      undefined,
+      "compiled code does not read a built-in member from its object, so the read would not see the change (write the member under a literal key, which the build can check against the reads)",
+    );
+  const collection = input.collection;
+  const result = lowerer.mapTypeOf(lowerer.typeOf(expr));
+  if (result === null || result.kind !== "union") return null;
+  const undefinedTag = lowerer.armTag(result.unionId, UNDEFINED_T);
+  if (undefinedTag < 0) return null;
+  const source = lowerer.declareHiddenLocal("%mapIterSrc", collection);
+  const index = lowerer.declareHiddenLocal("%mapIterIx", F64);
+  index.mutable = true;
+  const first = lowerer.declareHiddenLocal("%mapIterFirst", result);
+  first.mutable = true;
+  const mapRef = (): IrExpr => varRef(source.id, collection, loc);
+  const ixRef = (): IrExpr => varRef(index.id, F64, loc);
+  const intrinsic = (
+    method: "iterCount" | "iterStart" | "iterLive" | "iterKey" | "iterValue",
+    type: IrType,
+    args: IrExpr[],
+  ): IrExpr => ({ kind: "mapIntrinsic", method, receiver: mapRef(), args, type, loc });
+  const read: IrExpr =
+    input.selection === "keys"
+      ? intrinsic("iterKey", collection.key, [ixRef()])
+      : intrinsic("iterValue", collection.value, [ixRef()]);
+  const stmts: IrStmt[] = [
+    {
+      kind: "varDecl",
+      localId: source.id,
+      /* The checker proved the receiver is a map (a guard narrowed it, or it
+       * is one statically), but an array element or a union-typed storage
+       * still lowers to the union value: narrow it to the map arm the
+       * checker's type names, the same read the member lowerings make. */
+      init: lowerer.coerceInto(input.source, lowerer.lowerExpr(input.source), collection),
+      loc,
+    },
+    {
+      kind: "varDecl",
+      localId: first.id,
+      init: {
+        kind: "unionWrap",
+        unionId: result.unionId,
+        tag: undefinedTag,
+        value: { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc },
+        type: result,
+        loc,
+      },
+      loc,
+    },
+    /* Start at the runtime's first live entry, not at index 0: the runtime
+     * keeps the deleted prefix's end in the map header (scr_map_iter_start,
+     * scr_map_iter_skip), so a map drained from the front — a FIFO queue or
+     * an LRU cache reading its first key after every delete — walks each
+     * tombstone once instead of rescanning the whole prefix per read. */
+    { kind: "varDecl", localId: index.id, init: intrinsic("iterStart", F64, []), loc },
+    {
+      kind: "while",
+      cond: {
+        kind: "bin",
+        op: "<",
+        left: ixRef(),
+        right: intrinsic("iterCount", F64, []),
+        type: BOOL,
+        loc,
+      },
+      body: [
+        {
+          kind: "if",
+          cond: intrinsic("iterLive", BOOL, [ixRef()]),
+          then: [
+            {
+              kind: "assign",
+              localId: first.id,
+              value: lowerer.coerceInto(expr, read, result),
+              loc,
+            },
+            /* the first live entry ends the scan: move the cursor past the
+             * bound instead of breaking out of the expression. */
+            {
+              kind: "assign",
+              localId: index.id,
+              value: intrinsic("iterCount", F64, []),
+              loc,
+            },
+          ],
+          else_: [
+            {
+              kind: "assign",
+              localId: index.id,
+              value: {
+                kind: "bin",
+                op: "+",
+                left: ixRef(),
+                right: numLit(1, loc),
+                type: F64,
+                loc,
+              },
+              loc,
+            },
+          ],
+          loc,
+        },
+      ],
+      loc,
+    },
+  ];
+  return { kind: "seqExpr", stmts, result: varRef(first.id, result, loc), type: result, loc };
 }

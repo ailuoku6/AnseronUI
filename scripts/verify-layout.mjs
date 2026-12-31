@@ -33,7 +33,7 @@ function record(name, expected) {
 }
 
 summary.compiler = run(cli, ["--version"]).stdout.toString().trim();
-if (summary.compiler !== "0.4.8") throw new Error("Expected locked scriptc 0.4.8, got " + summary.compiler);
+if (summary.compiler !== "0.6.0") throw new Error("Expected locked scriptc 0.6.0, got " + summary.compiler);
 run(join(root, "node_modules/.bin/tsc"), ["--noEmit", "-p", "packages/layout/tsconfig.json"]);
 
 // Keep the upstream reference history outside the ordinary workspace package.

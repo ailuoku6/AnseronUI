@@ -7,7 +7,7 @@ import {
   NATIVE_CODEGEN_LLVM_VERSION,
   NATIVE_CODEGEN_PROTOCOL_VERSION,
 } from "./native-codegen-core.js";
-import { verifyNativeHelper } from "./native-tools.js";
+import { emitNativeObject, verifyNativeHelper } from "./native-tools.js";
 import { LINUX_X64_GNU_TARGET } from "./targets.js";
 
 vi.mock("node:child_process", async (original) => ({
@@ -31,6 +31,8 @@ function helperOptions() {
     join(packageRoot, "package.json"),
     JSON.stringify({ name: helper.packageName, version: "1.2.3" }),
   );
+  const executable = join(packageRoot, "helper");
+  writeFileSync(executable, "fixture helper");
   vi.mocked(execFileSync).mockReturnValue(
     JSON.stringify({
       ok: true,
@@ -45,7 +47,7 @@ function helperOptions() {
     }),
   );
   return {
-    executable: join(packageRoot, "helper"),
+    executable,
     packageRoot,
     compilerVersion: "1.2.3",
     target,
@@ -77,6 +79,118 @@ test("a helper whose version answer is rejected is not recorded", () => {
   ).toThrow(/incompatible/);
   expect(remember).not.toHaveBeenCalled();
 });
+
+/** A complete version reply advertising `features`. */
+function versionReply(features: string[]): string {
+  const target = LINUX_X64_GNU_TARGET;
+  return JSON.stringify({
+    ok: true,
+    protocol_version: NATIVE_CODEGEN_PROTOCOL_VERSION,
+    scriptc_package_version: "1.2.3",
+    llvm_version: NATIVE_CODEGEN_LLVM_VERSION,
+    default_target: target.helper.defaultTarget,
+    data_layout: target.helper.defaultDataLayout,
+    targets: [target.llvmBackend],
+    supported_targets: [target.llvmTriple],
+    host_triple: target.llvmTriple,
+    features,
+  });
+}
+
+test("replacing the helper executable at the same path asks its version again", () => {
+  const options = helperOptions();
+  const inputPath = join(options.packageRoot, "program.ll");
+  const outputPath = join(options.packageRoot, "program.o");
+  writeFileSync(inputPath, "; module\n");
+  writeFileSync(outputPath, "object");
+  /** The emit arguments of one build, its version probe elided. */
+  const emitArgs = (): string[] => {
+    vi.mocked(execFileSync).mockClear();
+    emitNativeObject({
+      ...options,
+      dispatchOpt: "light",
+      verified: { known: () => false, remember: vi.fn() },
+      inputPath,
+      outputPath,
+      sourcePath: "program.ts",
+      optimization: "release",
+    });
+    const calls = vi.mocked(execFileSync).mock.calls.map((call) => call[1] as string[]);
+    return calls[calls.length - 1]!;
+  };
+
+  vi.mocked(execFileSync).mockReturnValue(versionReply(["dispatch-opt"]));
+  expect(emitArgs()).toContain("--dispatch-opt");
+
+  // The path now holds a different executable, an older helper whose protocol
+  // has no dispatch-opt feature: the cached reply must not be reused.
+  writeFileSync(options.executable, "replacement helper");
+  vi.mocked(execFileSync).mockReturnValue(versionReply([]));
+  expect(emitArgs()).not.toContain("--dispatch-opt");
+});
+
+/** The options of an emit whose helper the record already verified. */
+function emitOptions() {
+  const options = helperOptions();
+  return {
+    ...options,
+    verified: { known: () => true, remember: vi.fn() },
+    inputPath: join(options.packageRoot, "program.ll"),
+    outputPath: join(options.packageRoot, "program.o"),
+    sourcePath: "program.ts",
+    optimization: "release" as const,
+  };
+}
+
+test.skipIf(process.platform === "win32")(
+  "a helper killed without a diagnostic reports the signal that ended it",
+  () => {
+    const options = emitOptions();
+    vi.mocked(execFileSync).mockImplementation((() => {
+      throw Object.assign(new Error("Command failed: helper emit --input program.ll"), {
+        code: null,
+        signal: "SIGKILL",
+        stdout: "",
+        stderr: "",
+      });
+    }) as never);
+    expect(() => emitNativeObject(options)).toThrow(
+      /LLVM native helper failed: Command failed: helper emit --input program\.ll \(signal SIGKILL\)$/,
+    );
+  },
+);
+
+test("a helper's structured diagnostic reaches the build diagnostic", () => {
+  const options = emitOptions();
+  const stderr = '{"ok":false,"code":"verification_failed","message":"bad module"}';
+  vi.mocked(execFileSync).mockImplementation((() => {
+    throw Object.assign(new Error(`Command failed: helper emit --input program.ll\n${stderr}`), {
+      status: 1,
+      signal: null,
+      stdout: "",
+      stderr,
+    });
+  }) as never);
+  expect(() => emitNativeObject(options)).toThrow(
+    "LLVM native helper failed (verification_failed): bad module",
+  );
+});
+
+test.skipIf(process.platform === "win32")(
+  "a helper that exits without a diagnostic reports its exit status",
+  () => {
+    const options = emitOptions();
+    vi.mocked(execFileSync).mockImplementation((() => {
+      throw Object.assign(new Error("Command failed: helper emit --input program.ll\n"), {
+        status: 3,
+        signal: null,
+        stdout: "",
+        stderr: "",
+      });
+    }) as never);
+    expect(() => emitNativeObject(options)).toThrow(/\(exit status 3\)$/);
+  },
+);
 
 test("the package identity is checked even for a helper the record knows", () => {
   const options = helperOptions();

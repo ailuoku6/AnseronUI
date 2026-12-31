@@ -13,7 +13,7 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import {
   buildCacheRoot,
@@ -45,14 +45,20 @@ import {
   type NativeProfileMatch,
   type NativeProfileOptions,
 } from "./native-profile.js";
-import { writeTextParts } from "../text-parts.js";
+import { bytesOfPart, isFileTextPart, type TextPart, writeTextParts } from "../text-parts.js";
+import { ensureExecutable } from "../executable-mode.js";
 
 import {
   NativeCodegenError,
+  nativeCodegenJobs,
+  nativeHelperFailureMessage,
   nativePartitionPaths,
+  parseJsonObject,
   validateNativeCodegenVersion as validateHelperVersion,
   type NativeCodegenVersion,
   type NativeCodegenOutputKind,
+  type NativeDispatchOpt,
+  type NativeHelperFailure,
 } from "./native-codegen-core.js";
 export {
   NATIVE_CODEGEN_PROTOCOL_VERSION,
@@ -94,8 +100,9 @@ export interface LlvmFile {
   readonly bytes: number;
 }
 
-/** LLVM text as a string, as parts to concatenate, or as a file. */
-export type LlvmInput = string | readonly string[] | LlvmFile;
+/** LLVM text as a string, as parts to concatenate (each a string or its UTF-8
+ * bytes, which a large build keeps off the V8 heap), or as a file. */
+export type LlvmInput = string | readonly TextPart[] | LlvmFile;
 
 export function isLlvmFile(llvm: LlvmInput): llvm is LlvmFile {
   return typeof llvm === "object" && !Array.isArray(llvm);
@@ -105,7 +112,7 @@ export function isLlvmFile(llvm: LlvmInput): llvm is LlvmFile {
 export function llvmInputBytes(llvm: LlvmInput): number {
   if (isLlvmFile(llvm)) return llvm.bytes;
   return (typeof llvm === "string" ? [llvm] : llvm).reduce(
-    (bytes, part) => bytes + Buffer.byteLength(part),
+    (bytes, part) => bytes + (isFileTextPart(part) ? part.length : Buffer.byteLength(part)),
     0,
   );
 }
@@ -128,43 +135,26 @@ export interface NativeCodegenOptions {
   partitions?: number;
   /** Profile-guided optimization: instrumentation or an indexed profile. */
   profile?: NativeProfileOptions;
+  /** Level for the emitter's generated dynamic-dispatch helpers, chosen from
+   * the build's posture by generatedDispatchOptFor and sent only when the
+   * helper advertises `dispatch-opt`. */
+  dispatchOpt?: NativeDispatchOpt | undefined;
 }
 
 /** Writes LLVM text in large batches; see `writeTextParts`. */
 export async function writeLlvmSource(
   path: string,
-  llvm: string | readonly string[],
+  llvm: string | readonly TextPart[],
   mode = 0o666,
 ): Promise<void> {
   await writeTextParts(path, llvm, mode);
-}
-
-function parseJsonObject(text: string): Record<string, unknown> | null {
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function helperFailureMessage(
-  stderr: string,
-  fallback: string,
-): { code?: string; message: string } {
-  const parsed = parseJsonObject(stderr.trim());
-  return {
-    ...(typeof parsed?.["code"] === "string" ? { code: parsed["code"] } : {}),
-    message: typeof parsed?.["message"] === "string" ? parsed["message"] : fallback,
-  };
 }
 
 async function invoke(
   binaryPath: string,
   args: string[],
 ): Promise<{ stdout: string; stderr: string }> {
+  ensureExecutable(binaryPath);
   try {
     return await execFileAsync(binaryPath, args, {
       encoding: "utf8",
@@ -172,9 +162,7 @@ async function invoke(
       windowsHide: true,
     });
   } catch (error) {
-    const failure = error as NodeJS.ErrnoException & { stderr?: string; stdout?: string };
-    const stderr = typeof failure.stderr === "string" ? failure.stderr : "";
-    const parsed = helperFailureMessage(stderr, failure.message);
+    const parsed = nativeHelperFailureMessage(error as NativeHelperFailure);
     throw new NativeCodegenError(
       "SC3004",
       `LLVM native helper failed${parsed.code === undefined ? "" : ` (${parsed.code})`}: ${parsed.message}`,
@@ -232,6 +220,19 @@ async function resolveHelper(
       "missing_binary",
     );
   }
+  // A package manager that installs from a cache, or with lifecycle scripts
+  // disabled, can leave the helper at mode 0644 and its postinstall never
+  // repairs it: restore the execute bits before judging the file unusable.
+  try {
+    ensureExecutable(binaryPath);
+  } catch (error) {
+    throw new NativeCodegenError(
+      "SC3003",
+      `LLVM native helper package ${helper.packageName} cannot be executed: ${(error as Error).message}; reinstall scriptc or fix the file's permissions`,
+      "unusable_binary",
+    );
+  }
+  binaryStat = await stat(binaryPath);
   try {
     if (
       process.platform !== "win32" &&
@@ -360,23 +361,44 @@ function cacheKey(
   if (isLlvmFile(options.llvm)) updateHashFromFile(hash, options.llvm.file);
   else
     for (const part of typeof options.llvm === "string" ? [options.llvm] : options.llvm)
-      hash.update(part);
-  return hash
-    .update("\0")
-    .update(JSON.stringify(target))
-    .update("\0")
-    .update(JSON.stringify(helper))
-    .update("\0")
-    .update(options.optimization ?? "2")
-    .update("\0")
-    .update(options.sanitize === true ? "sanitize" : "plain")
-    .update("\0")
-    .update(options.outputKind)
-    .update("\0")
-    .update(options.sourcePath)
-    .update((options.partitions ?? 1) > 1 ? `\0partitions:${options.partitions}` : "")
-    .update(options.profile === undefined ? "" : `\0${nativeProfileKey(options.profile)}`)
-    .digest("hex");
+      hash.update(isFileTextPart(part) ? bytesOfPart(part) : part);
+  return (
+    hash
+      .update("\0")
+      .update(JSON.stringify(target))
+      .update("\0")
+      .update(JSON.stringify(helper))
+      .update("\0")
+      .update(options.optimization ?? "2")
+      .update("\0")
+      .update(options.sanitize === true ? "sanitize" : "plain")
+      .update("\0")
+      .update(options.dispatchOpt ?? "")
+      .update("\0")
+      .update(options.outputKind)
+      // The module source file name is part of the output (the source name
+      // and the local-function profile identities), so it keys the artifact.
+      // The directories holding the file do not: the same LLVM text from
+      // another app's copy of the code is the same artifact.
+      .update("\0")
+      .update(basename(options.sourcePath))
+      .update((options.partitions ?? 1) > 1 ? `\0partitions:${options.partitions}` : "")
+      .update(options.profile === undefined ? "" : `\0${nativeProfileKey(options.profile)}`)
+      .digest("hex")
+  );
+}
+
+/** The dispatch-helper level the caller chose, when this helper understands
+ * `--dispatch-opt`. The level is the build posture's decision
+ * (generatedDispatchOptFor), not the LLVM opt-level: a speed and a release
+ * build both pass `--opt-level 2` but differ in how much of the pipeline the
+ * large helpers get. */
+function dispatchOptFor(
+  options: NativeCodegenOptions,
+  helper: HelperIdentity,
+): NativeDispatchOpt | undefined {
+  if (helper.version.features?.includes("dispatch-opt") !== true) return undefined;
+  return options.dispatchOpt;
 }
 
 function artifactMode(): number {
@@ -422,6 +444,29 @@ export async function mergeNativeProfiles(
   ]);
 }
 
+/** The function names an indexed profile records: the functions a
+ * `--profile-use` build may copy for CPU dispatch. Null when the helper
+ * cannot report them (an older helper, an unreadable profile), and the
+ * build then copies every function whose loop x86-64-v3 widens. */
+export async function readProfileFunctionNames(profilePath: string): Promise<string[] | null> {
+  const target = nativeCodegenTarget();
+  if (target === null) return null;
+  try {
+    const helper = await resolveHelper(target);
+    const { stdout } = await invoke(helper.binaryPath, [
+      "profile-functions",
+      "--input",
+      profilePath,
+    ]);
+    const parsed = parseJsonObject(stdout.trim());
+    const functions = parsed?.["functions"];
+    if (parsed?.["ok"] !== true || !Array.isArray(functions)) return null;
+    return functions.filter((name): name is string => typeof name === "string");
+  } catch {
+    return null;
+  }
+}
+
 export async function emitNativeArtifact(
   options: NativeCodegenOptions,
 ): Promise<NativeCodegenArtifact> {
@@ -449,6 +494,16 @@ export async function emitNativeArtifact(
     );
   }
   const helper = await resolveHelper(target, options.resolvePackageJson, options.helperHost);
+  // The large-dispatch-helper tradeoff is a native build-time saving: the light
+  // pipeline leaves the generated dispatch helpers out of the full -O2 passes,
+  // and the edges those passes would prune stay in the module. On wasm that is
+  // not a few percent: the unpruned helpers keep the checked-dynamic units a
+  // program never reaches on its link line (001-hello: 80 KiB at full -O2,
+  // 290 KiB light), past the compact-release-wasm ceiling. Keep the full
+  // pipeline there; the wasm codegen is small enough that the build-time
+  // saving does not matter.
+  const dispatchOpt =
+    target.platform === "wasi" ? undefined : dispatchOptFor(options, helper.identity);
   // A build that records block counts runs the helper on every partition.
   const root = await prepareBuildCacheRoot(
     options.profile?.recordBlocks !== undefined
@@ -522,7 +577,20 @@ export async function emitNativeArtifact(
       "json",
       "--source-path",
       options.sourcePath,
+      // A divided module compiles its partitions concurrently; the helper
+      // runs as many lanes as the memory this build can give each one.
+      ...(outputs.length < 2
+        ? []
+        : [
+            "--jobs",
+            String(
+              nativeCodegenJobs(llvmInputBytes(options.llvm), outputs.length, {
+                unoptimized: options.optimization === "0",
+              }),
+            ),
+          ]),
       ...(partitionCache === null ? [] : ["--cache-dir", partitionCache]),
+      ...(dispatchOpt === undefined ? [] : ["--dispatch-opt", dispatchOpt]),
       ...nativeProfileHelperArgs(options.profile),
     ]);
     for (const stage of stages) {
@@ -571,6 +639,79 @@ export async function emitNativeArtifact(
       rm(matchStage, { force: true }).catch(() => undefined),
     ]);
   }
+}
+
+/** A request to divide one LLVM module into independently compilable text
+ * modules with the installed helper's text partitioner. */
+export interface NativePartitionOptions {
+  /** The LLVM module to divide. Read, never modified. */
+  inputPath: string;
+  /** One destination per partition, at least two. */
+  outputPaths: readonly string[];
+  /** With this path, the helper writes the definitions that were externally
+   * visible before partitioning, one per line and sorted. */
+  symbolsPath?: string;
+  target?: NativeTargetSpec;
+  /** Test seam for package selection on a simulated host. */
+  helperHost?: { platform: NodeJS.Platform; arch: string; linuxLibc?: "gnu" | "musl" };
+  /** Test seam: still resolves a package path, never searches PATH. */
+  resolvePackageJson?: (specifier: string) => string;
+}
+
+export interface NativePartitionArtifact {
+  /** The partition files, in the order the caller named them. */
+  outputPaths: string[];
+  /** The bytes of each partition module. */
+  bytes: number[];
+}
+
+/** Divides an LLVM module into the partitions a sanitizer driver compiles
+ * concurrently. A helper that predates the `partition` command, or a module
+ * outside the text partitioner's grammar, answers null so the caller keeps
+ * its single translation unit. */
+export async function partitionNativeProgram(
+  options: NativePartitionOptions,
+): Promise<NativePartitionArtifact | null> {
+  if (options.outputPaths.length < 2)
+    throw new NativeCodegenError("SC3004", "partitioning needs at least two output paths", "usage");
+  const target = options.target ?? nativeCodegenTarget();
+  if (target === null) return null;
+  const helper = await resolveHelper(target, options.resolvePackageJson, options.helperHost);
+  if (helper.identity.version.features?.includes("partition") !== true) return null;
+  let stdout: string;
+  try {
+    ({ stdout } = await invoke(helper.binaryPath, [
+      "partition",
+      "--input",
+      options.inputPath,
+      ...options.outputPaths.flatMap((path) => ["--output", path]),
+      ...(options.symbolsPath === undefined ? [] : ["--symbols", options.symbolsPath]),
+    ]));
+  } catch (error) {
+    if (error instanceof NativeCodegenError && error.detailCode === "partition_failed") return null;
+    throw error;
+  }
+  const response = parseJsonObject(stdout.trim());
+  if (response === null || response["ok"] !== true) {
+    throw new NativeCodegenError(
+      "SC3004",
+      "LLVM native helper returned an invalid partition response; reinstall scriptc",
+      "invalid_partition_response",
+    );
+  }
+  const bytes = Array.isArray(response["bytes"])
+    ? response["bytes"].map((value) => (typeof value === "number" ? value : 0))
+    : [];
+  for (const [index, path] of options.outputPaths.entries()) {
+    const written = await stat(path).catch(() => null);
+    if (written === null || !written.isFile() || written.size === 0)
+      throw new NativeCodegenError(
+        "SC3004",
+        `LLVM native helper completed without producing partition ${index}: ${path}`,
+        "empty_output",
+      );
+  }
+  return { outputPaths: [...options.outputPaths], bytes };
 }
 
 /** The cache entry beside a cached artifact's first partition that holds the

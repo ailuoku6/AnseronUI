@@ -4,13 +4,13 @@
 
 ## 版本与资料适用范围
 
-核对日期：2026-11-08。本项目固定 scriptc **0.4.8**、源码提交 `3d1888ae5e82a01434edd49f59bff5fab7c5a9c7`，并应用仓库的 `async-embedding.patch`。布局使用经适配的 Flexily 0.8.5。
+核对日期：2026-12-30。本项目固定 scriptc **0.6.0**、源码提交 `1d5dca96bc375774e3ef75cbaf3e417380bcdfc3`，并应用仓库的 `async-embedding.patch`。布局使用经适配的 Flexily 0.8.5。
 
 上游参考：
 
 - [scriptc 语言与运行时限制](https://scriptc.dev/docs/limitations)：语言写法和与 Node 行为不同的地方；
 - [scriptc Node.js API 兼容表](https://scriptc.dev/compatibility)：按 API 查看状态和验证依据；
-- [固定提交的限制文档源码](https://github.com/vercel-labs/scriptc/tree/3d1888ae5e82a01434edd49f59bff5fab7c5a9c7/docs/content/limitations)：用来区分网站后续更新与本项目实际版本。
+- [固定提交的限制文档源码](https://github.com/vercel-labs/scriptc/tree/1d5dca96bc375774e3ef75cbaf3e417380bcdfc3/docs/content/limitations)：用来区分网站后续更新与本项目实际版本。
 
 官网会更新，不能直接把网站新增支持当成当前项目已支持。本指南还核对了本地 compiler 的 library 准入规则、框架补丁、UI compiler 与宿主实现；升级编译器后应重新检查。
 

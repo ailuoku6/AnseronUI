@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import * as ts from "../typescript.mjs";
 /* Move methods of one class into other files as functions of a host, as a
  * pure move.
  *
@@ -23,7 +22,8 @@ import * as ts from "../typescript.mjs";
  * lists but the class lacks are skipped. */
 import { readFileSync } from "node:fs";
 import { dirname, join, relative, resolve, posix } from "node:path";
-import { confine } from "./confine.mjs";
+import { createRequire } from "node:module";
+import { confine, confineHost } from "./confine.mjs";
 import { formatFiles } from "./format.mjs";
 
 const [command, configPath, ...flags] = process.argv.slice(2);
@@ -37,6 +37,8 @@ const repo = resolve(flag("--repo") ?? process.cwd());
 // Every read and write in the checkout stays inside it (confine.mjs).
 const checkout = confine(repo);
 const toolsDir = resolve(flag("--tools") ?? process.cwd());
+const require = createRequire(join(toolsDir, "package.json"));
+const ts = require("typescript5");
 const modulePath = join(repo, config.module);
 const moduleDir = dirname(modulePath);
 const className = config.class;
@@ -44,8 +46,15 @@ const className = config.class;
 const hostName = config.hostName ?? "emitter";
 
 const text = checkout.read(modulePath);
-const first = ts.sourceProject(modulePath, text);
-const { source, checker } = first;
+const host = confineHost(ts.createCompilerHost({ noEmit: true }), checkout);
+const sf = ts.createSourceFile(modulePath, text, ts.ScriptTarget.Latest, true);
+const realGet = host.getSourceFile;
+host.getSourceFile = (f, l, ...r) =>
+  resolve(f) === modulePath ? sf : realGet.call(host, f, l, ...r);
+const program = ts.createProgram([modulePath], { noEmit: true, noResolve: true }, host);
+const checker = program.getTypeChecker();
+const source = program.getSourceFile(modulePath);
+
 const cls = source.statements.find((s) => ts.isClassDeclaration(s) && s.name?.text === className);
 if (!cls) throw new Error(`no class ${className}`);
 const memberByName = new Map();
@@ -118,7 +127,7 @@ function references(node) {
         let sym = checker.getSymbolAtLocation(n);
         if (p && ts.isShorthandPropertyAssignment(p))
           sym = checker.getShorthandAssignmentValueSymbol(p);
-        const decl = sym?.declarations?.[0]?.resolve();
+        const decl = sym?.declarations?.[0];
         if (decl && decl.getSourceFile() === source) {
           if (ts.isImportSpecifier(decl) || ts.isNamespaceImport(decl) || ts.isImportClause(decl))
             refs.set(decl.name.text, { kind: "import" });
@@ -191,7 +200,7 @@ for (const [file, names] of Object.entries(config.methods)) {
         : p.initializer
           ? `: ${checker.typeToString(checker.getBaseTypeOfLiteralType(checker.getTypeAtLocation(p.initializer)))}`
           : "";
-      const optional = p.postfixToken?.kind === ts.SyntaxKind.QuestionToken ? "?" : "";
+      const optional = p.questionToken ? "?" : "";
       let init = "";
       if (p.initializer) {
         const initText = p.initializer.getText();
@@ -329,9 +338,14 @@ for (const [a, b, r] of edits.sort((x, y) => x[0] - y[0])) {
 out += text.slice(cursor);
 
 // Re-analyze the rewritten module for unused imports, then add the new ones.
-first.close();
-const second = ts.sourceProject(modulePath, out);
-const { checker: checker2, source: src2 } = second;
+const sf2 = ts.createSourceFile(modulePath, out, ts.ScriptTarget.Latest, true);
+const host2 = confineHost(ts.createCompilerHost({ noEmit: true }), checkout);
+const get2 = host2.getSourceFile;
+host2.getSourceFile = (f, l, ...r) =>
+  resolve(f) === modulePath ? sf2 : get2.call(host2, f, l, ...r);
+const program2 = ts.createProgram([modulePath], { noEmit: true, noResolve: true }, host2);
+const checker2 = program2.getTypeChecker();
+const src2 = program2.getSourceFile(modulePath);
 const used = new Set();
 const walk = (n) => {
   if (
@@ -344,14 +358,13 @@ const walk = (n) => {
       n.parent && ts.isShorthandPropertyAssignment(n.parent)
         ? checker2.getShorthandAssignmentValueSymbol(n.parent)
         : checker2.getSymbolAtLocation(n);
-    const d = sym?.declarations?.[0]?.resolve();
+    const d = sym?.declarations?.[0];
     if (d && (ts.isImportSpecifier(d) || ts.isImportClause(d) || ts.isNamespaceImport(d)))
       used.add(d.name.text);
   }
   ts.forEachChild(n, walk);
 };
 for (const st of src2.statements) if (!ts.isImportDeclaration(st)) walk(st);
-second.close();
 const importEdits = [];
 for (const st of src2.statements) {
   if (!ts.isImportDeclaration(st) || !st.importClause) continue;
@@ -384,7 +397,7 @@ for (const [a, b, r] of importEdits.sort((x, y) => x[0] - y[0])) {
 }
 final += out.slice(cursor);
 const lastImport = [
-  ...ts.parse(modulePath, final).statements,
+  ...ts.createSourceFile(modulePath, final, ts.ScriptTarget.Latest, true).statements,
 ]
   .filter(ts.isImportDeclaration)
   .at(-1);

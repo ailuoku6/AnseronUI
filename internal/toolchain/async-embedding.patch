@@ -1,8 +1,95 @@
+diff --git a/.gitattributes b/.gitattributes
+--- a/.gitattributes
++++ b/.gitattributes
+@@ -2,3 +2,6 @@
+ # platform, Windows checkouts included: keep their line endings as committed.
+ scripts/verify-toolchain.sh text eol=lf
+ scripts/toolchain.sha256 text eol=lf
++
++# Diagnostic fixtures preserve the space after the source gutter on empty lines.
++tests/harness/__snapshots__/*.txt whitespace=-blank-at-eol
+diff --git a/.gitignore b/.gitignore
+--- a/.gitignore
++++ b/.gitignore
+@@ -95,3 +95,20 @@
+ # Corpus fixtures under a scoped package ship their dist/ (the Level-1 exception above
+ # only reaches unscoped packages).
+ !tests/corpus/*/node_modules/@*/*/dist/
++
++# Vendored scriptc fixture packages, including nested dependency stores.
++!tests/corpus/8943-node-island-plan-links/node_modules/.store/linkdep@2.0.0/node_modules/
++!tests/corpus/8943-node-island-plan-links/node_modules/.store/linkpkg@1.0.0/node_modules/
++!tests/coverage-fixtures/island-copies/node_modules/
++!tests/coverage-fixtures/island-refused-create-require/node_modules/
++!tests/diagnostics/ambient-shim-absent-package/node_modules/
++!tests/diagnostics/ambient-shim-bundler-resolution/node_modules/
++!tests/diagnostics/deep-path-value-import/node_modules/
++!tests/diagnostics/node-island-handle-export/node_modules/
++!tests/diagnostics/node-island-view-library-member/node_modules/
++!tests/diagnostics/node-island-view-member/node_modules/
++!tests/diagnostics/node-island-weak-collection/node_modules/
++!tests/diagnostics/tsconfig-commonjs-package-namespace/node_modules/
++!tests/diagnostics/typings-directory-not-named/node_modules/
++!tests/fixtures/node-island/node_modules/
++!tests/fixtures/provenance/cases/greet/node_modules/
+diff --git a/docs/content/docs/experimental.mdx b/docs/content/docs/experimental.mdx
+--- a/docs/content/docs/experimental.mdx
++++ b/docs/content/docs/experimental.mdx
+@@ -494,4 +494,3 @@
+ ```
+
+ The hook prints a warning to stderr when the flag is missing, or when the running Node.js version differs from the release the refusal data describes.
+-
+diff --git a/packages/compiler/package.json b/packages/compiler/package.json
+--- a/packages/compiler/package.json
++++ b/packages/compiler/package.json
+@@ -41,11 +41,11 @@
+   "dependencies": {
+     "@scriptc/runtime": "workspace:*",
+     "tsc-ts": "0.1.3",
+-    "typescript": "7.1.0-beta",
+-    "typescript5": "npm:typescript@5.9.3"
++    "typescript": "7.0.2"
+   },
+   "devDependencies": {
+-    "typescript-7.0": "npm:typescript@7.0.2"
++    "typescript-7.1": "npm:typescript@7.1.0-beta",
++    "typescript5": "npm:typescript@5.9.3"
+   },
+   "optionalDependencies": {
+     "@scriptc/llvm-darwin-arm64": "workspace:*",
+diff --git a/packages/compiler/src/backend/llvm/emit-function.ts b/packages/compiler/src/backend/llvm/emit-function.ts
+--- a/packages/compiler/src/backend/llvm/emit-function.ts
++++ b/packages/compiler/src/backend/llvm/emit-function.ts
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* LlEmitter's function emission: function bodies, generator and async scaffolding, async awaits, WASI fulfillment and trampolines. */
+ import {
+   type LlArgPackAndTrampolinePrologue,
+@@ -698,7 +702,7 @@
+   const initFrame = emitter.stackPositions && fn.name.startsWith("%init.");
+   if (
+     emitter.stackTraces &&
+-    !emitter.wasi &&
++    (!emitter.wasi || emitter.mod.lib?.asyncEmbedding === true) &&
+     (fn.sourceName !== undefined ||
+       positions !== null ||
+       initFrame ||
 diff --git a/packages/compiler/src/backend/llvm/emit-module.ts b/packages/compiler/src/backend/llvm/emit-module.ts
-index 7b7c6501..4bd8a4db 100644
 --- a/packages/compiler/src/backend/llvm/emit-module.ts
 +++ b/packages/compiler/src/backend/llvm/emit-module.ts
-@@ -720,6 +720,11 @@ export function emitModuleParts(emitter: LlEmitter): string[] {
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* LlEmitter's module-level output: module parts, helper definitions, library declarations and FFI callback definitions. */
+ import { loopUnrollMetadata } from "./periodic-guards.js";
+ import { relieveHeapPressure } from "../../heap-pressure.js";
+@@ -1117,6 +1121,11 @@
      }
      emitter.declare(`declare void @scr_library_entry(i1 zeroext, ptr)`);
      emitter.declare(`declare void @scr_library_reset()`);
@@ -14,7 +101,7 @@ index 7b7c6501..4bd8a4db 100644
      emitter.declare(`declare void @scr_library_check_exc()`);
      emitter.declare(`declare void @scr_library_set_sink(ptr, ptr)`);
      emitter.declare(`declare void @scr_library_callback_entry_guard(ptr)`);
-@@ -2189,6 +2194,25 @@ export function emitLibDefs(
+@@ -2951,6 +2960,25 @@
        `${symConst(sym)} = internal constant [${Buffer.byteLength(sym, "utf8") + 1} x i8] c"${llStrBytes(sym)}"`,
      );
    };
@@ -40,9 +127,9 @@ index 7b7c6501..4bd8a4db 100644
    emitSymConst(lib.initSymbol);
    emitSymConst(lib.sinkRegisterSymbol);
    if (lib.callbackRegisterSymbol !== null && lib.callbackRegisterSymbol !== undefined)
-@@ -2254,6 +2278,25 @@ export function emitLibDefs(
+@@ -3016,6 +3044,25 @@
      const zero = ty === "double" ? f64Lit(0) : ty === "ptr" ? "null" : "false";
-     return `  store ${ty} ${zero}, ptr @${mangleGlobal(g.id)} ; ${g.name}`;
+     return `  store ${ty} ${zero}, ptr @${mangleGlobal(g.id)} ; ${llvmCommentText(g.name)}`;
    });
 +  if (lib.asyncEmbedding) {
 +    out.push(
@@ -67,34 +154,70 @@ index 7b7c6501..4bd8a4db 100644
      `define void @${lib.initSymbol}() ${FN_ATTRS} {`,
      `entry:`,
 diff --git a/packages/compiler/src/backend/llvm/emitter.ts b/packages/compiler/src/backend/llvm/emitter.ts
-index e3a8307b..04734b8c 100644
 --- a/packages/compiler/src/backend/llvm/emitter.ts
 +++ b/packages/compiler/src/backend/llvm/emitter.ts
-@@ -2353,7 +2353,10 @@ export class LlEmitter {
-     // A stackless call's eager prefix borrows its caller's stack; the
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import type { TargetCpu } from "../target-cpu.js";
+ import { loopEntryInlines } from "./loop-entry-versions.js";
+ import { alignFunctionEntries } from "./function-alignment.js";
+@@ -2683,7 +2687,10 @@
+     // limits with a store per statement.
+     this.positionedFrames =
+       options.debugSources !== undefined && options.sanitizeAttributes === false;
+-    this.stackTraces = this.positionedFrames || observesStacks(mod, this.nodeIndex);
++    this.stackTraces =
++      this.positionedFrames ||
++      mod.lib?.asyncEmbedding === true ||
++      observesStacks(mod, this.nodeIndex);
+     // A release build whose program observes stacks records the position of
+     // each call and throw site in the frame, instead of the per-statement
+     // text a dev build stores. A sanitized build keeps the release frames:
+@@ -2885,7 +2892,8 @@
      // runtime moves deep prefix nests to a fresh stack using the guard,
      // which Windows lacks.
--    this.stacklessAsyncAllowed = this.stacklessGenerators && mod.lib === undefined && !windows;
-+    this.stacklessAsyncAllowed =
-+      this.stacklessGenerators &&
-+      (mod.lib === undefined || mod.lib.asyncEmbedding === true) &&
-+      !windows;
-     this.unframedFunctions = this.stackTraces
-       ? captureFreeFunctions(mod, this.stackChecks, this.publishedTypes)
-       : new Set();
+     this.stacklessAsyncAllowed =
+-      !this.wasi && this.debug === null && mod.lib === undefined && !windows;
++      !this.wasi && this.debug === null &&
++      (mod.lib === undefined || mod.lib.asyncEmbedding === true) && !windows;
+     // With positioned frames a recursive function that can create no Error
+     // gives its frame up too. The one error it can raise is the stack
+     // guard's, and a frame is 16 bytes of every call: an unoptimized build
+diff --git a/packages/compiler/src/backend/llvm/lib-process.ts b/packages/compiler/src/backend/llvm/lib-process.ts
+--- a/packages/compiler/src/backend/llvm/lib-process.ts
++++ b/packages/compiler/src/backend/llvm/lib-process.ts
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* Focused LLVM library-call emission extracted from emitter.ts. */
+ import { InternalCompilerError } from "../../errors.js";
+ import { undefinedArmTag } from "../../ir/analysis.js";
+@@ -1038,7 +1042,7 @@
+       if (
+         fn !== undefined &&
+         host.stackTraces &&
+-        !host.wasi &&
++        (!host.wasi || host.mod.lib?.asyncEmbedding === true) &&
+         fn.sourceName !== undefined &&
+         !host.unframedFunctions.has(fn.name)
+       )
 diff --git a/packages/compiler/src/backend/native/contracts.ts b/packages/compiler/src/backend/native/contracts.ts
-index b7189235..9047bc33 100644
 --- a/packages/compiler/src/backend/native/contracts.ts
 +++ b/packages/compiler/src/backend/native/contracts.ts
-@@ -401,6 +401,7 @@ export interface ValidatedNativeArtifact {
- }
- 
- export interface LibArchiveOptions {
-+  declAdopt?: boolean;
-   /** The program TU (.c or .ll — clang compiles either with -c). */
-   cPath: string;
-   /** Invocation-owned program source to compile under `cPath`'s public
-@@ -452,6 +453,7 @@ export interface LibArchiveOptions {
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import type { NativeOptimization } from "../optimization.js";
+ import { type WindowsSubsystem } from "../targets.js";
+
+@@ -597,6 +601,7 @@
     * every cache tier keys it automatically; omitted = the classic
     * archive, unchanged. */
    threadInstances?: boolean;
@@ -102,11 +225,137 @@ index b7189235..9047bc33 100644
    /** IR-detected link gates (the compileC precedent, refusal-narrowed). */
    dynInvoke?: boolean;
    /** Buffer.prototype methods on checked-dynamic values: scr_bytes_dyn.c,
+diff --git a/packages/compiler/src/backend/native/driver.ts b/packages/compiler/src/backend/native/driver.ts
+--- a/packages/compiler/src/backend/native/driver.ts
++++ b/packages/compiler/src/backend/native/driver.ts
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import {
+   IPHONEOS_MIN_VERSION,
+   ANDROID_MIN_API,
+@@ -150,10 +154,13 @@
+  * the NDK ships exactly one per host OS. Memoized per selection
+  * environment. */
+ const ndkSysrootMemos = new Map<string, string>();
+-function androidNdkSysroot(env: NodeJS.ProcessEnv): string {
+-  const key = ["ANDROID_NDK_ROOT", "ANDROID_NDK_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"]
+-    .map((name) => env[name] ?? "")
+-    .join("\0");
++function androidNdkSysroot(env: NodeJS.ProcessEnv, target: string): string {
++  const key =
++    target +
++    "\0" +
++    ["ANDROID_NDK_ROOT", "ANDROID_NDK_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"]
++      .map((name) => env[name] ?? "")
++      .join("\0");
+   const memo = ndkSysrootMemos.get(key);
+   if (memo !== undefined) return memo;
+   const ndkRoots: string[] = [];
+@@ -193,7 +200,7 @@
+     }
+     for (const host of hosts) {
+       const sysroot = join(prebuilt, host, "sysroot");
+-      if (existsSync(join(sysroot, "usr", "include", "aarch64-linux-android"))) {
++      if (existsSync(join(sysroot, "usr", "include", target))) {
+         ndkSysrootMemos.set(key, sysroot);
+         return sysroot;
+       }
+@@ -202,7 +209,7 @@
+   throw new Error(
+     "no Android NDK sysroot was found — install an NDK (sdkmanager 'ndk;<version>') and/or set " +
+       "ANDROID_NDK_ROOT to it (ANDROID_HOME with an ndk/ directory also works). " +
+-      "aarch64-linux-android compiles against the NDK's bionic headers.",
++      `${target} compiles against the NDK's bionic headers.`,
+   );
+ }
+
+@@ -252,7 +259,10 @@
+       argv: ["zig", "cc"],
+       target,
+       zigTarget,
+-      targetArgs: ["-target", zigTarget, "-isysroot", sdk, "-isystem", join(sdk, "usr", "include")],
++      // Zig 0.15's Apple target and ARM intrinsic headers disagree about
++      // per-function CPU features in the runtime's NEON fast paths. Keep the
++      // minimum iOS 15 CPU baseline and use the existing scalar fallbacks.
++      targetArgs: ["-target", zigTarget, "-U__ARM_NEON", "-isysroot", sdk, "-isystem", join(sdk, "usr", "include")],
+       linkArgs: [],
+     };
+   }
+@@ -264,8 +274,8 @@
+     // versioned stub libraries enforce at the embedder's link. API 26
+     // bionic carries everything the library-lane units call (arc4random_buf
+     // included), so no shim TU joins the archive.
+-    const sysroot = androidNdkSysroot(env);
+-    const zigTarget = `aarch64-linux-android.${ANDROID_MIN_API}`;
++    const sysroot = androidNdkSysroot(env, target);
++    const zigTarget = `${target}.${ANDROID_MIN_API}`;
+     return {
+       argv: ["zig", "cc"],
+       target,
+@@ -280,7 +290,7 @@
+         "-isystem",
+         join(sysroot, "usr", "include"),
+         "-isystem",
+-        join(sysroot, "usr", "include", "aarch64-linux-android"),
++        join(sysroot, "usr", "include", target),
+       ],
+       linkArgs: ["-lm"],
+     };
+diff --git a/packages/compiler/src/backend/native/executable.ts b/packages/compiler/src/backend/native/executable.ts
+--- a/packages/compiler/src/backend/native/executable.ts
++++ b/packages/compiler/src/backend/native/executable.ts
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import {
+   toolchainEnvironmentCachePolicy,
+   toolchainEnvironmentFingerprint,
+@@ -326,7 +330,9 @@
+   unit((u) => u.opts.perfLoop, "scr_perf_loop.c"),
+   // Blob and File (every blob.* call selects dynAsync, whose unit boxes
+   // their reads as dyn promises).
+-  unit((u) => u.opts.dynAsync, "scr_blob.c"),
++  // Mach-O requires a definition even for the optional Blob hooks in
++  // scr_fetch.c. Direct compileC callers can request fetch without dynAsync.
++  unit((u) => u.opts.dynAsync || (u.nativeFetch && targetPlatform(u.driver) === "darwin"), "scr_blob.c"),
+   // The zlib UNIT (scr_zlib.c) gates on zlib.* IR use; the vendored zlib
+   // objects also serve the native fetch's gzip decoder — spread exactly once.
+   unitArgs((u) =>
+@@ -792,6 +798,17 @@
+   const icu = opts.intl ?? false;
+   const sqlite = opts.sqlite ?? false;
+   const driver = resolveCc();
++  // COFF retains the process warning/listener references in both units,
++  // and the timeline references histogram and loop metrics. Direct compileC
++  // callers can request these units without going through the frontend.
++  if (targetPlatform(driver) === "win32") {
++    if (opts.eventTarget || nativeFetch || opts.webSocket || opts.abortSignal) {
++      opts = { ...opts, emitter: true, symbol: true, dynInvoke: true };
++    }
++    if (opts.events || linksDynPromiseUnit(opts)) {
++      opts = { ...opts, events: true, dynAsync: true, perfLoop: true };
++    }
++  }
+   const darwinDebugSymbols = needsDarwinDebugSymbols(
+     targetPlatform(driver),
+     optimization,
 diff --git a/packages/compiler/src/backend/native/library.ts b/packages/compiler/src/backend/native/library.ts
-index 44678d61..12ccb732 100644
 --- a/packages/compiler/src/backend/native/library.ts
 +++ b/packages/compiler/src/backend/native/library.ts
-@@ -15,6 +15,7 @@ import {
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import {
+   toolchainEnvironmentCachePolicy,
+   toolchainEnvironmentFingerprint,
+@@ -15,6 +19,7 @@
    pruneCache,
    publishCachedFile,
  } from "../build-cache.js";
@@ -114,16 +363,15 @@ index 44678d61..12ccb732 100644
  import { type LibArchiveOptions } from "./contracts.js";
  import { clearCcCaches, ensureRuntimeObjects, stageRuntimeObjects } from "./runtime-objects.js";
  import { runtimeSrcDir, LIB_RUNTIME_SOURCES, runtimeFingerprint } from "./runtime-inputs.js";
-@@ -92,6 +93,8 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void>
+@@ -93,6 +98,7 @@
    const regex = opts.regex ?? false;
    const sources = [
      ...LIB_RUNTIME_SOURCES,
-+    ...(opts.declAdopt ? ["scr_decl_adopt.c"] : []),
 +    ...(opts.asyncEmbedding ? ["scr_async.c", "scr_async_dyn.c"] : []),
      // win32 targets compile the libc-shim TU into the archive (stpcpy,
      // arc4random_buf — scr_number.c/scr_lib.c/scr_bytes_io.c call them and
      // mingw's CRT has neither), exactly like compileC's unconditional win32
-@@ -131,6 +134,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void>
+@@ -147,6 +153,7 @@
      "-fno-strict-aliasing", // the emitted object model type-puns — see compileC's buildArgs
      "-Wno-deprecated-declarations",
      "-DSCR_LIB",
@@ -131,20 +379,33 @@ index 44678d61..12ccb732 100644
      ...(opts.threadInstances ? ["-DSCR_THREAD_INSTANCES"] : []),
      ...(opts.textDecoderLegacy ? ["-DSCR_TEXT_DECODER_LEGACY"] : []),
      // The program's unit reads the JavaScript object model build
-@@ -160,7 +164,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void>
+@@ -183,6 +190,8 @@
    // search variables cannot affect it, but any mutable compilation input or
    // opaque compiler wrapper makes every persistent tier unsafe to reuse. An
    // opaque archiver narrows only the completed-archive tier below.
--  const cacheIdentity = opts.cacheIdentity;
-+  const cacheIdentity = opts.asyncEmbedding ? undefined : opts.cacheIdentity;
++  // The async program uses a separate LLVM helper (or Android clang).
++  // Only C runtime objects are covered by the selected driver's identity.
+   const cacheIdentity = opts.cacheIdentity;
    let persistentCache: { root: string; identity: string } | null =
      cacheIdentity === undefined || configuredCacheRoot === null || !persistentDriverCache
-       ? null
-@@ -358,6 +362,16 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void>
+@@ -245,6 +254,7 @@
+   // fingerprint. The runtime-object tier still serves them (localization
+   // consumes the same per-flavor objects).
+   const cacheCompleteArchive =
++    !opts.asyncEmbedding &&
+     opts.localizeSymbols === undefined &&
+     persistentCache !== null &&
+     (await archiverSupportsPersistentCache(arArgv, driver));
+@@ -381,9 +391,36 @@
          compilerVisibleSource?: string,
        ): Promise<string> => {
          const obj = join(buildDir, objName);
-+        if (opts.asyncEmbedding && src.endsWith(".ll") && !sanitize) {
++        if (
++          opts.asyncEmbedding &&
++          src.endsWith(".ll") &&
++          !sanitize &&
++          driver.target !== "x86_64-linux-android"
++        ) {
 +          await emitNativeArtifact({
 +            outputPath: obj,
 +            llvm: await readFile(src, "utf8"),
@@ -154,27 +415,430 @@ index 44678d61..12ccb732 100644
 +          });
 +          return obj;
 +        }
++        // The packaged helper does not advertise Android x86_64. Its async
++        // LLVM IR requires LLVM 22+, newer than Zig's bundled LLVM.
++        const androidLlvm =
++          opts.asyncEmbedding &&
++          src.endsWith(".ll") &&
++          driver.target === "x86_64-linux-android" &&
++          !sanitize;
++        const compiler = androidLlvm
++          ? [process.env["SCRIPTC_ANDROID_LLVM_CLANG"] ?? "clang-22"]
++          : driver.argv;
          const args = [
-           ...driver.argv.slice(1),
-           ...cflags,
+-          ...driver.argv.slice(1),
+-          ...cflags,
++          ...compiler.slice(1),
++          ...(androidLlvm
++            ? ["-target", "x86_64-linux-android26", "-fPIC", optimization === "dev" ? "-O0" : "-O2"]
++            : cflags),
+           ...(compilerVisibleSource !== undefined
+             ? [
+                 `-ffile-prefix-map=${src}=${compilerVisibleSource}`,
+@@ -398,11 +435,11 @@
+           obj,
+         ];
+         try {
+-          await execFileAsync(driver.argv[0] ?? "clang", args);
++          await execFileAsync(compiler[0] ?? "clang", args);
+         } catch (err) {
+           const stderr = subprocessFailureDetail(err);
+           throw new Error(
+-            `${driver.argv.join(" ")} failed compiling ${src} for the library archive.\n` +
++            `${compiler.join(" ")} failed compiling ${src} for the library archive.\n` +
+               `This is a scriptc bug (generated/runtime C should always compile) unless the compiler itself is missing/broken.\n\n${stderr}`,
+           );
+         }
+@@ -418,6 +455,7 @@
+       }
+       let cachedProgramObject: string | null = null;
+       if (
++        !opts.asyncEmbedding &&
+         persistentCache !== null &&
+         cachedProgramBytes !== null &&
+         compilerVersion !== "" &&
+@@ -475,6 +513,7 @@
+             const staged = join(buildDir, `${stem}.program-${index.toString().padStart(3, "0")}.o`);
+             let cachePath: string | null = null;
+             if (
++              !opts.asyncEmbedding &&
+               persistentCache !== null &&
+               compilerVersion !== "" &&
+               implicitCompileToolchain !== null &&
+diff --git a/packages/compiler/src/backend/source-locations.ts b/packages/compiler/src/backend/source-locations.ts
+--- a/packages/compiler/src/backend/source-locations.ts
++++ b/packages/compiler/src/backend/source-locations.ts
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import type { SrcLoc } from "../ir/ir.js";
+
+ export interface SourcePosition {
+@@ -22,6 +26,7 @@
+  * artifact) reads the file a location names, through `load`, the first time a
+  * position asks for it. */
+ export class SourceLocations {
++  private readonly original = new Map<string, { file: string; points: number[][] }>();
+   /** null: the file has no text, so its locations have no position. */
+   private readonly starts = new Map<string, number[] | null>();
+
+@@ -29,7 +34,41 @@
+     sources: ReadonlyMap<string, string>,
+     private readonly load: ((file: string) => string | undefined) | undefined = undefined,
+   ) {
+-    for (const [file, text] of sources) this.starts.set(file, lineStarts(text));
++    for (const [file, text] of sources) {
++      this.starts.set(file, lineStarts(text));
++      const marker = "\n//# anseronuiSourceMap=";
++      const at = text.lastIndexOf(marker);
++      if (at >= 0) {
++        const data = JSON.parse(text.slice(at + marker.length)) as {
++          version: number;
++          file: string;
++          points: number[][];
++        };
++        if (
++          data === null ||
++          data.version !== 1 ||
++          typeof data.file !== "string" ||
++          !Array.isArray(data.points)
++        )
++          throw new Error("Invalid original source map: " + file);
++        let previous = -1;
++        for (const point of data.points) {
++          if (
++            !Array.isArray(point) ||
++            point.length !== 4 ||
++            !point.every(Number.isSafeInteger) ||
++            point[0]! <= previous ||
++            point[0]! >= at ||
++            point[1]! < 0 ||
++            point[2]! < 0 ||
++            (point[3] !== 0 && point[3] !== 1)
++          )
++            throw new Error("Invalid original source map position: " + file);
++          previous = point[0]!;
++        }
++        this.original.set(file, data);
++      }
++    }
+   }
+
+   private startsOf(file: string): number[] | null {
+@@ -44,6 +83,25 @@
+
+   position(loc: SrcLoc): SourcePosition | null {
+     if (loc.start < 0) return null;
++    const original = this.original.get(loc.file);
++    if (original !== undefined) {
++      let lo = 0,
++        hi = original.points.length - 1;
++      if (hi < 0 || loc.start < original.points[0]![0]!) return null;
++      while (lo < hi) {
++        const mid = (lo + hi + 1) >>> 1;
++        if (original.points[mid]![0]! <= loc.start) lo = mid;
++        else hi = mid - 1;
++      }
++      const point = original.points[lo]!;
++      return point[1] === 0
++        ? null
++        : {
++            file: original.file,
++            line: point[1]!,
++            column: point[2]! + (loc.start - point[0]!) * point[3]!,
++          };
++    }
+     const starts = this.startsOf(loc.file);
+     if (starts === null) return null;
+     let lo = 0,
+diff --git a/packages/compiler/src/backend/target-platform.ts b/packages/compiler/src/backend/target-platform.ts
+--- a/packages/compiler/src/backend/target-platform.ts
++++ b/packages/compiler/src/backend/target-platform.ts
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ export const IPHONEOS_MIN_VERSION = "15.0";
+ export const ANDROID_MIN_API = 26;
+
+@@ -5,6 +9,7 @@
+   "aarch64-apple-ios",
+   "aarch64-apple-ios-simulator",
+   "aarch64-linux-android",
++  "x86_64-linux-android",
+ ] as const;
+
+ export function isIosTarget(target: string | null): boolean {
+@@ -12,7 +17,7 @@
+ }
+
+ export function isAndroidTarget(target: string | null): boolean {
+-  return target === "aarch64-linux-android";
++  return target === "aarch64-linux-android" || target === "x86_64-linux-android";
+ }
+
+ export function isMobileTarget(target: string | null): boolean {
+diff --git a/packages/compiler/src/backend/targets.test.ts b/packages/compiler/src/backend/targets.test.ts
+--- a/packages/compiler/src/backend/targets.test.ts
++++ b/packages/compiler/src/backend/targets.test.ts
+@@ -1,8 +1,13 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import { afterEach, describe, expect, test, vi } from "vitest";
+ import {
+   IOS_ARM64_TARGET,
+   IOS_SIMULATOR_ARM64_TARGET,
+   ANDROID_ARM64_TARGET,
++  ANDROID_X64_TARGET,
+   nativeHelperForTarget,
+   LINUX_ARM64_GNU_TARGET,
+   LINUX_ARM64_MUSL_TARGET,
+@@ -99,6 +104,7 @@
+     expect(ffiExtendsNarrowIntegers("aarch64-apple-ios", "linux", "arm64")).toBe(true);
+     expect(ffiExtendsNarrowIntegers("aarch64-macos", "linux", "arm64")).toBe(true);
+     expect(ffiExtendsNarrowIntegers("aarch64-linux-android", "darwin", "arm64")).toBe(false);
++    expect(ffiExtendsNarrowIntegers("x86_64-linux-android", "darwin", "arm64")).toBe(true);
+     expect(ffiExtendsNarrowIntegers(undefined, "darwin", "arm64")).toBe(true);
+     expect(ffiExtendsNarrowIntegers(undefined, "linux", "x64")).toBe(true);
+     expect(ffiExtendsNarrowIntegers(undefined, "linux", "arm64")).toBe(false);
+@@ -183,7 +189,23 @@
+         "24.0.0",
+       ),
+     ).toEqual(IOS_SIMULATOR_ARM64_TARGET);
+-    for (const target of [IOS_ARM64_TARGET, IOS_SIMULATOR_ARM64_TARGET, ANDROID_ARM64_TARGET]) {
++    for (const platform of ["darwin", "linux", "win32"] as const) {
++      const android = nativeCodegenTarget(
++        { SCRIPTC_TARGET: "x86_64-linux-android" },
++        platform,
++        "x64",
++        "24.0.0",
++        "gnu",
++      );
++      expect(android).toEqual(ANDROID_X64_TARGET);
++      expect(nativeHelperForTarget(android!, platform, "x64", "gnu")).not.toBeNull();
++    }
++    for (const target of [
++      IOS_ARM64_TARGET,
++      IOS_SIMULATOR_ARM64_TARGET,
++      ANDROID_ARM64_TARGET,
++      ANDROID_X64_TARGET,
++    ]) {
+       expect(target.supports).toEqual({ asm: true, obj: true, exe: false, library: true });
+     }
+   });
+diff --git a/packages/compiler/src/backend/targets.ts b/packages/compiler/src/backend/targets.ts
+--- a/packages/compiler/src/backend/targets.ts
++++ b/packages/compiler/src/backend/targets.ts
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import type { NativeOptimization } from "./optimization.js";
+ import { release } from "node:os";
+
+@@ -21,7 +25,8 @@
+   | "wasm32-wasi"
+   | "ios-arm64"
+   | "ios-simulator-arm64"
+-  | "android-arm64";
++  | "android-arm64"
++  | "android-x64";
+
+ export type NativeObjectFormat = "macho" | "elf" | "coff" | "wasm";
+ export type NativeTargetPlatform = "darwin" | "linux" | "win32" | "wasi";
+@@ -582,6 +587,18 @@
+   runtimePackPackage: "@scriptc/runtime-android-arm64",
+ };
+
++export const ANDROID_X64_TARGET: NativeTargetSpec = {
++  ...LINUX_X64_GNU_TARGET,
++  name: "android-x64",
++  llvmTriple: "x86_64-unknown-linux-android26",
++  minimumOs: "Android 26",
++  defaultLinker: "zig",
++  defaultLinkerArgs: ["cc"],
++  linkerTargetTriple: "x86_64-linux-android.26",
++  supports: { asm: true, obj: true, exe: false, library: true },
++  runtimePackPackage: "@scriptc/runtime-android-x64",
++};
++
+ export const NATIVE_TARGETS = [
+   MACOS_ARM64_TARGET,
+   MACOS_X64_TARGET,
+@@ -594,6 +611,7 @@
+   IOS_ARM64_TARGET,
+   IOS_SIMULATOR_ARM64_TARGET,
+   ANDROID_ARM64_TARGET,
++  ANDROID_X64_TARGET,
+ ] as const;
+
+ let linuxLibcMemo: LinuxLibc | undefined;
+@@ -714,6 +732,8 @@
+       return hostPlatform === "darwin" ? IOS_SIMULATOR_ARM64_TARGET : null;
+     case "aarch64-linux-android":
+       return ANDROID_ARM64_TARGET;
++    case "x86_64-linux-android":
++      return ANDROID_X64_TARGET;
+     default:
+       return null;
+   }
+@@ -735,7 +755,7 @@
+   const gnuFloor = /-gnu\.(\d+\.\d+)$/.exec(raw)?.[1];
+   if (
+     target.platform === "linux" &&
+-    target.name !== "android-arm64" &&
++    !target.name.startsWith("android-") &&
+     (target.name !== host.name || gnuFloor !== undefined)
+   ) {
+     return {
+diff --git a/packages/compiler/src/frontend/ts7/sdk-source.ts b/packages/compiler/src/frontend/ts7/sdk-source.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/compiler/src/frontend/ts7/sdk-source.ts
+@@ -0,0 +1,24 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
++import { API } from "typescript/unstable/sync";
++import { resolve } from "node:path";
++import type { SourceFile } from "typescript/unstable/ast";
++
++/** Detached SDK nodes for syntax-only consumers. Never open a user's project. */
++export function parseSDKSource(name: string, text: string): { file: SourceFile; valid: boolean } {
++  const path = resolve(name).replaceAll("\\", "/");
++  const config = resolve("__scriptc_syntax.json").replaceAll("\\", "/");
++  const files = new Map([[path, text], [config, JSON.stringify({
++    files: [path], compilerOptions: { noLib: true, types: [], allowJs: true, noResolve: true, jsx: "preserve" },
++  })]]);
++  const api = new API({ fs: { readFile: f => files.get(f) ?? null, fileExists: f => files.has(f) } });
++  try {
++    const project = api.updateSnapshot({ openProjects: [config] }).getProject(config);
++    if (!project) throw new Error("Cannot open TS7 syntax project");
++    const file = project.program.getSourceFile(path);
++    if (!file) throw new Error("Cannot parse " + path);
++    return { file, valid: project.program.getSyntacticDiagnostics(path).length === 0 };
++  } finally { api.close(); }
++}
+diff --git a/packages/compiler/src/frontend/ts7/test-servers.ts b/packages/compiler/src/frontend/ts7/test-servers.ts
+--- a/packages/compiler/src/frontend/ts7/test-servers.ts
++++ b/packages/compiler/src/frontend/ts7/test-servers.ts
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import { createRequire } from "node:module";
+ import { dirname, join } from "node:path";
+ import { tsgoExecutable } from "./rpc-api.js";
+@@ -13,16 +17,16 @@
+
+ const require = createRequire(import.meta.url);
+
+-/** tsc 7.1.0-beta from the pinned `typescript` package and tsc 7.0.2 from
+- * the `typescript-7.0` test dependency, so the client's protocol 9 and
++/** tsc 7.0.2 from the pinned `typescript` package and tsc 7.1.0-beta from
++ * the `typescript-7.1` test dependency, so the client's protocol 9 and
+  * protocol 5 paths answer the same cases. For tests only. */
+ export function ts7TestServers(): Ts7TestServer[] {
+-  const root = dirname(require.resolve("typescript-7.0/package.json"));
++  const root = dirname(require.resolve("typescript-7.1/package.json"));
+   const { default: getExePath } = require(join(root, "lib/getExePath.js")) as {
+     default: () => string;
+   };
+   return [
+-    { name: "tsc 7.0", executable: getExePath(), ts71: false },
+-    { name: "tsc 7.1", executable: tsgoExecutable(), ts71: true },
++    { name: "tsc 7.0", executable: tsgoExecutable(), ts71: false },
++    { name: "tsc 7.1", executable: getExePath(), ts71: true },
+   ];
+ }
+diff --git a/packages/compiler/src/frontend/ts7/world-check.ts b/packages/compiler/src/frontend/ts7/world-check.ts
+--- a/packages/compiler/src/frontend/ts7/world-check.ts
++++ b/packages/compiler/src/frontend/ts7/world-check.ts
+@@ -1,46 +1,25 @@
+-/* Two-world separation, enforced at build time. The 5.9.3 world (the
+- * "typescript5" aliased import — parser/transpile islands only) and the
+- * 7.1 world (this adapter, over the real "typescript" dependency) must
+- * never exchange AST or checker objects: the enums
+- * renumbered between worlds, so a node that crosses carries kinds and flags
+- * that MEAN something else on the other side, without any error.
+- *
+- * The fence is nominal enum typing: every node interface carries a
+- * `kind`/`flags` member typed by its own package's enum declaration, and
+- * TypeScript never treats two distinct enum declarations as assignable. The
+- * assertions below pin that this actually holds in both directions for the
+- * shapes that travel (nodes, source files, enum values) — if a future
+- * package update ever made the worlds structurally compatible, pnpm build
+- * fails HERE instead of letting objects drift across.
+- *
+- * Type-level only: the "typescript5" import is type-position, so no 5.9.3
+- * runtime joins the adapter's module graph, and the assertion function is
+- * never called. */
+-
+-import type ts5 from "typescript5";
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
++// SDK nodes and the ScriptC adapter use different node representations.
++import type * as sdk from "typescript/unstable/ast";
+ import type * as ts7 from "./adapter.js";
+
+ function assertWorldsAreDisjoint(
+-  node5: ts5.Node,
++  sdkNode: sdk.Node,
+   node7: ts7.Node,
+-  file5: ts5.SourceFile,
++  sdkFile: sdk.SourceFile,
+   file7: ts7.SourceFile,
+-  kind5: ts5.SyntaxKind,
+-  kind7: ts7.SyntaxKind,
+ ): void {
+-  // @ts-expect-error a 5.9.3 node must not flow into the 7 world
+-  const _a: ts7.Node = node5;
+-  // @ts-expect-error a 7 node must not flow into the 5.9.3 world
+-  const _b: ts5.Node = node7;
+-  // @ts-expect-error a 5.9.3 source file must not flow into the 7 world
+-  const _c: ts7.SourceFile = file5;
+-  // @ts-expect-error a 7 source file must not flow into the 5.9.3 world
+-  const _d: ts5.SourceFile = file7;
+-  // @ts-expect-error 5.9.3 SyntaxKind values are not 7 SyntaxKind values (renumbered)
+-  const _e: ts7.SyntaxKind = kind5;
+-  // @ts-expect-error 7 SyntaxKind values are not 5.9.3 SyntaxKind values (renumbered)
+-  const _f: ts5.SyntaxKind = kind7;
+-  void [_a, _b, _c, _d, _e, _f];
++  // @ts-expect-error a SDK node must not flow into the 7 world
++  const _a: ts7.Node = sdkNode;
++  // @ts-expect-error a 7 node must not flow into the SDK world
++  const _b: sdk.Node = node7;
++  // @ts-expect-error a SDK source file must not flow into the 7 world
++  const _c: ts7.SourceFile = sdkFile;
++  // @ts-expect-error a 7 source file must not flow into the SDK world
++  const _d: sdk.SourceFile = file7;
++  void [_a, _b, _c, _d];
+ }
+-
+ void assertWorldsAreDisjoint;
 diff --git a/packages/compiler/src/index.ts b/packages/compiler/src/index.ts
-index 7be357aa..b7e29308 100644
 --- a/packages/compiler/src/index.ts
 +++ b/packages/compiler/src/index.ts
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,8 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
 +import { execFileAsync } from "./backend/native/process.js";
- import { createRequire } from "node:module";
  import { setShapeOverlayMemoDir, shapeOverlayEnabled } from "./frontend/shape-inference/index.js";
  import { jsInferenceEnabled } from "./frontend/js-inference.js";
-@@ -2480,6 +2481,7 @@ async function compileTracked(
- function libraryNativeFeatures(mod: IrModule, backend: "llvm"): EarlyLibraryNativeFeatures {
-   const features = moduleRuntimeFeatures(mod);
-   return {
-+    declAdopt: features.declAdopt,
-     backend,
-     regex: features.regex,
-     assert: features.assert,
-@@ -2509,6 +2511,34 @@ async function compileLibraryNative(
+ import {
+@@ -2816,6 +2821,35 @@
    features: EarlyLibraryNativeFeatures,
  ): Promise<void> {
    const wasmTarget = nativeCodegenTarget();
@@ -187,6 +851,7 @@ index 7be357aa..b7e29308 100644
 +        outPath: archive,
 +        optimization: profile.optimization,
 +        asyncEmbedding: true,
++        cacheIdentity: "scriptc-generated-library-v1",
 +        ...features,
 +      });
 +      await execFileAsync("zig", [
@@ -209,44 +874,139 @@ index 7be357aa..b7e29308 100644
    if (wasmTarget?.platform === "wasi") {
      await compilePackedLibrary(
        {
-@@ -2579,6 +2609,7 @@ async function compileLibraryNative(
+@@ -2886,6 +2920,7 @@
      optimization: profile.optimization,
      ...(localizeSymbols !== undefined ? { localizeSymbols } : {}),
      ...(profile.instancePerThread ? { threadInstances: true } : {}),
 +    ...(profile.asyncEmbedding ? { asyncEmbedding: true } : {}),
-     regex: features.regex,
-     assert: features.assert,
-     inspect: features.inspect,
-@@ -2594,9 +2625,11 @@ async function compileLibraryNative(
-     dynInvoke: features.dynInvoke,
-     ...(features.dynBuffer === true ? { dynBuffer: true } : {}),
-     ...(features.dynTier === true ? { dynTier: true } : {}),
-+    ...(features.declAdopt === true ? { declAdopt: true } : {}),
-     ...(features.mutableBuffers === true ? { mutableBuffers: true } : {}),
    };
+   // The record's link features are turned on here; their names live in the
+   // interface (and in noLinkFeatures()), not as a list in this literal.
+@@ -2920,7 +2955,7 @@
+   if (features.classTestPrototype === true) archiveOptions.classTestPrototype = true;
+   if (features.mutableBuffers === true) archiveOptions.mutableBuffers = true;
+   if (features.fnMemberProps === true) archiveOptions.fnMemberProps = true;
 -  if (packTarget !== null) await compilePackedLibrary(archiveOptions, packTarget);
-+  if (packTarget !== null && !profile.asyncEmbedding)
-+    await compilePackedLibrary(archiveOptions, packTarget);
++  if (packTarget !== null && !profile.asyncEmbedding) await compilePackedLibrary(archiveOptions, packTarget);
    else await compileExternalCLibrary(archiveOptions);
  }
- 
+
+@@ -3245,6 +3280,7 @@
+       sanitizeAttributes: opts.sanitize === true,
+       timing,
+       ...inlineRcOption(profile.optimization, opts.sanitize === true),
++      positionSources: sourceTexts,
+       // A dev library carries the sources a dev executable does, so native
+       // debuggers and stack frames name the TypeScript lines.
+       ...(carriesDebugSources(profile.optimization, false) ? { debugSources: sourceTexts } : {}),
 diff --git a/packages/compiler/src/ir/ir.ts b/packages/compiler/src/ir/ir.ts
-index 4395d086..cdc5d52e 100644
 --- a/packages/compiler/src/ir/ir.ts
 +++ b/packages/compiler/src/ir/ir.ts
-@@ -1510,6 +1510,7 @@ export interface IrLibCallback {
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import { InternalCompilerError } from "../errors.js";
+ import type { IrLibFn } from "./builtin-signatures.js";
+ export type { IrLibFn } from "./builtin-signatures.js";
+@@ -1723,6 +1727,7 @@
  }
- 
+
  export interface IrLibSection {
 +  asyncEmbedding?: boolean;
    /** The profile's identity string (artifact header comments only). */
    profileName: string;
    /** Symbol-space hygiene: every external definition below carries it. */
+diff --git a/packages/compiler/src/library/async-embedding.test.ts b/packages/compiler/src/library/async-embedding.test.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/compiler/src/library/async-embedding.test.ts
+@@ -0,0 +1,61 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for async embedding.
++ * Distributed under Apache-2.0; see the scriptc LICENSE and
++ * internal/toolchain/async-embedding.patch in the AnseronUI distribution.
++ */
++import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { afterEach, expect, test } from "vitest";
++import { loadLibraryProfile } from "./library-profile.js";
++
++const directories: string[] = [];
++afterEach(() => {
++  for (const directory of directories.splice(0))
++    rmSync(directory, { recursive: true, force: true });
++});
++function profile(extra: Record<string, unknown>) {
++  const directory = mkdtempSync(join(tmpdir(), "async-embedding-"));
++  directories.push(directory);
++  const path = join(directory, "profile.json");
++  writeFileSync(join(directory, "entry.ts"), "export function step(): void {}\n");
++  writeFileSync(
++    path,
++    JSON.stringify({
++      profile_format: 1,
++      name: "embedding",
++      entry: "entry.ts",
++      emission: "llvm",
++      abi: {
++        prefix: "app_",
++        init_symbol: "app_init",
++        sink_register_symbol: "app_sink",
++        collect_symbol: null,
++        result_reset_symbol: null,
++      },
++      exports: [{ export: "step", symbol: "app_step", params: [], returns: "void" }],
++      ...extra,
++    }),
++  );
++  return loadLibraryProfile(path);
++}
++test("async embedding is explicit and versioned", () => {
++  const legacy = profile({});
++  expect(legacy.ok).toBe(true);
++  if (legacy.ok) expect(legacy.profile.asyncEmbedding).toBeUndefined();
++  const enabled = profile({ async_embedding: { version: 1 } });
++  expect(enabled.ok).toBe(true);
++  if (enabled.ok) expect(enabled.profile.asyncEmbedding).toBe(true);
++  expect(profile({ async_embedding: { version: 2 } }).ok).toBe(false);
++  expect(profile({ async_embedding: { version: 1, blocking: true } }).ok).toBe(false);
++});
++test("embedding scheduler symbols cannot collide with user exports", () => {
++  for (const symbol of ["app_async_step", "app_async_pending", "app_shutdown"]) {
++    expect(
++      profile({
++        async_embedding: { version: 1 },
++        exports: [{ export: "step", symbol, params: [], returns: "void" }],
++      }).ok,
++    ).toBe(false);
++  }
++});
 diff --git a/packages/compiler/src/library/ir-policy.ts b/packages/compiler/src/library/ir-policy.ts
-index 0fb7ba01..da3130cb 100644
 --- a/packages/compiler/src/library/ir-policy.ts
 +++ b/packages/compiler/src/library/ir-policy.ts
-@@ -132,9 +132,12 @@ const LIB_MODE_REFUSED_KINDS: ReadonlyMap<string, string> = new Map([
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import type { IrExpr, IrModule, IrStmt, SrcLoc } from "../ir/ir.js";
+ import { everyExprChild, everyModuleNode, everyStmtChild } from "../ir/traverse.js";
+ import { moduleRuntimeFeatures } from "../ir/runtime-features.js";
+@@ -48,6 +52,10 @@
+   ["child.", "the child_process surface"],
+   ["spawnRes.", "the child_process surface"],
+   ["process.on", "process signal/exit listeners"],
++  ["process.listeners", "process signal/exit listeners"],
++  ["process.listenerCount", "process signal/exit listeners"],
++  ["process.removeAllListeners", "process signal/exit listeners"],
++  ["process.removeAllListenersAll", "process signal/exit listeners"],
+   ["process.off", "process signal/exit listeners"],
+   // process.nextTick lowers to scr_next_tick in scr_async.c, a unit library
+   // links exclude. Left unrefused it passed this gate and produced an archive
+@@ -178,9 +186,12 @@
   * coarse moduleUses* predicates are the safety net behind the fine-grained
   * table (a surface reached only through a spelling the table misses still
   * refuses, anchored at the entry). */
@@ -261,7 +1021,7 @@ index 0fb7ba01..da3130cb 100644
        return { surface: `an async function ('${fn.name.replace(/^%/, "")}')`, loc: fn.loc };
      if (fn.generator !== undefined) {
        return { surface: `a generator function ('${fn.name.replace(/^%/, "")}')`, loc: fn.loc };
-@@ -143,6 +146,7 @@ export function moduleLibAsyncSurface(mod: IrModule): { surface: string; loc: Sr
+@@ -189,6 +200,7 @@
    const entryLoc: SrcLoc = { file: mod.sourceFile, start: 0, end: 0 };
    let found: { surface: string; loc: SrcLoc } | null = null;
    const checkKind = (kind: string, loc: SrcLoc): boolean => {
@@ -269,7 +1029,7 @@ index 0fb7ba01..da3130cb 100644
      const surface = LIB_MODE_REFUSED_KINDS.get(kind);
      if (surface === undefined) return true;
      found = { surface, loc };
-@@ -183,7 +187,7 @@ export function moduleLibAsyncSurface(mod: IrModule): { surface: string; loc: Sr
+@@ -229,7 +241,7 @@
      [features.fetch, "fetch"],
      [features.eventTarget, "the EventTarget surface"],
      [features.nodeTest, "the node:test surface"],
@@ -278,158 +1038,58 @@ index 0fb7ba01..da3130cb 100644
      [features.dc, "the diagnostics_channel surface"],
      [features.perfLoop, "the perf_hooks event-loop metrics"],
      [features.nodeIsland, "calls into Node.js (@scriptc/node)"],
-diff --git a/packages/compiler/src/library/library-cache.test.ts b/packages/compiler/src/library/library-cache.test.ts
-index 70ae31e1..29584872 100644
---- a/packages/compiler/src/library/library-cache.test.ts
-+++ b/packages/compiler/src/library/library-cache.test.ts
-@@ -91,6 +91,7 @@ test("early library cache restores generated artifacts and metadata", async () =
-     bigintBytes: false,
-     mutableBuffers: false,
-     dynInvoke: false,
-+    declAdopt: false,
-   };
-   await publishEarlyLibraryCache(f.root, f.options, {
-     llvmPath: f.llvmPath,
-@@ -147,6 +148,7 @@ test("early library cache publishes after creating a fresh output directory", as
-       bigintBytes: false,
-       mutableBuffers: false,
-       dynInvoke: false,
-+      declAdopt: false,
-     },
-     frontend: tracker.snapshot(),
-   });
-@@ -180,6 +182,7 @@ test("early library cache hits refresh every payload's LRU time", async () => {
-       bigintBytes: false,
-       mutableBuffers: false,
-       dynInvoke: false,
-+      declAdopt: false,
-     },
-     frontend: tracker.snapshot(),
-   });
-@@ -228,6 +231,7 @@ test("early library cache misses on source edits and newly-resolved candidates",
-       bigintBytes: false,
-       mutableBuffers: false,
-       dynInvoke: false,
-+      declAdopt: false,
-     },
-     frontend: tracker.snapshot(),
-   });
-@@ -260,6 +264,7 @@ test("early library cache misses on source edits and newly-resolved candidates",
-       bigintBytes: false,
-       mutableBuffers: false,
-       dynInvoke: false,
-+      declAdopt: false,
-     },
-     frontend: editedTracker.snapshot(),
-   });
-@@ -312,6 +317,7 @@ test("semantic library cache restores and rebases IR after a comment-only edit",
-       bigintBytes: false,
-       mutableBuffers: false,
-       dynInvoke: false,
-+      declAdopt: false,
-     },
-     frontend: tracker.snapshot(),
-     semantic: { mod: semanticMod, sources: new Map([[f.source, sourceBefore]]) },
-@@ -378,6 +384,7 @@ test("semantic library cache refuses token and directive edits", async () => {
-       bigintBytes: false,
-       mutableBuffers: false,
-       dynInvoke: false,
-+      declAdopt: false,
-     },
-     frontend: tracker.snapshot(),
-     semantic: { mod: semanticMod, sources: new Map([[f.source, sourceBefore]]) },
-@@ -429,6 +436,7 @@ test("semantic LLVM cache accepts comment edits that shift source lines", async
-       bigintBytes: false,
-       mutableBuffers: false,
-       dynInvoke: false,
-+      declAdopt: false,
-     },
-     frontend: tracker.snapshot(),
-     semantic: { mod: semanticMod, sources: new Map([[f.source, sourceBefore]]) },
-@@ -470,6 +478,7 @@ test("semantic LLVM cache accepts line separator normalization", async () => {
-         bigintBytes: false,
-         mutableBuffers: false,
-         dynInvoke: false,
-+        declAdopt: false,
-       },
-       frontend: tracker.snapshot(),
-       semantic: {
-@@ -534,6 +543,7 @@ test("semantic LLVM cache rebases comment edits in multi-source graphs", async (
-       bigintBytes: false,
-       mutableBuffers: false,
-       dynInvoke: false,
-+      declAdopt: false,
-     },
-     frontend: tracker.snapshot(),
-     semantic: {
-@@ -576,6 +586,7 @@ test("early library cache is separated by the host Node version", async () => {
-       bigintBytes: false,
-       mutableBuffers: false,
-       dynInvoke: false,
-+      declAdopt: false,
-     },
-     frontend: tracker.snapshot(),
-   });
-@@ -610,6 +621,7 @@ test("early library cache rejects corrupted artifacts and metadata", async () =>
-       bigintBytes: false,
-       mutableBuffers: false,
-       dynInvoke: false,
-+      declAdopt: false,
-     },
-     frontend: tracker.snapshot(),
-   });
-@@ -647,6 +659,7 @@ test("disabled early library cache performs no reads or writes", async () => {
-       bigintBytes: false,
-       mutableBuffers: false,
-       dynInvoke: false,
-+      declAdopt: false,
-     },
-     frontend: tracker.snapshot(),
-   };
 diff --git a/packages/compiler/src/library/library-cache.ts b/packages/compiler/src/library/library-cache.ts
-index dd8049ab..b24b9186 100644
 --- a/packages/compiler/src/library/library-cache.ts
 +++ b/packages/compiler/src/library/library-cache.ts
-@@ -63,6 +63,7 @@ interface EarlyLibraryCacheStamp {
- }
- 
- export interface EarlyLibraryNativeFeatures {
-+  declAdopt: boolean;
-   backend: "llvm";
-   dynInvoke: boolean;
-   /** Buffer.prototype methods on checked-dynamic values (scr_bytes_dyn.c). */
-@@ -130,6 +131,7 @@ export interface SemanticLibraryCacheHit {
- }
- 
- const BOOLEAN_NATIVE_KEYS = [
-+  "declAdopt",
-   "dynInvoke",
-   "regex",
-   "assert",
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import { chmod, copyFile, mkdir, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
+ import { basename, dirname, join, resolve } from "node:path";
+ import { promisify } from "node:util";
+@@ -412,6 +416,8 @@
+       gunzipAsync(sourcesCompressed),
+     ]);
+     const previousSources = decodeSources(sourcesJson);
++    if ([...previousSources.values()].some((text) => text.includes("//# anseronuiSourceMap=")))
++      return null;
+     const semantic = frontendInputsSemanticallyMatch(
+       stamp.frontend,
+       previousSources,
 diff --git a/packages/compiler/src/library/library-profile.ts b/packages/compiler/src/library/library-profile.ts
-index 019dbb7e..875b906b 100644
 --- a/packages/compiler/src/library/library-profile.ts
 +++ b/packages/compiler/src/library/library-profile.ts
-@@ -397,6 +397,7 @@ export interface LibrarySidecarConfig {
- 
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* Library-mode profile: the published configuration file an embedder ships to
+  * name its ABI (symbol prefix, entry module, export map with per-param/
+  * return marshalling classes, and the mode-provided symbol names). The
+@@ -397,6 +401,7 @@
+
  export interface LibraryProfile {
    profileFormat: 1 | 2;
 +  asyncEmbedding?: boolean;
    name: string;
    /** The profile file that produced this configuration. Semantic
     * designation errors anchor here, where the offending name is written. */
-@@ -559,6 +560,7 @@ export function loadLibraryProfile(
-           "emission",
+@@ -592,6 +597,7 @@
            "optimization",
+           "file_prefix_map",
            "npm_static",
 +          "async_embedding",
            "abi",
            "exports",
            "callbacks",
-@@ -576,6 +578,17 @@ export function loadLibraryProfile(
+@@ -608,6 +614,17 @@
+       throw new ProfileError(
          `unknown field '${k}' (root keys are strict: an ignored typo here would change the build; remove it)`,
        );
-     }
++    }
 +    const asyncEmbedding = p["async_embedding"] !== undefined;
 +    if (asyncEmbedding) {
 +      const config = p["async_embedding"];
@@ -440,11 +1100,10 @@ index 019dbb7e..875b906b 100644
 +        throw new ProfileError("unsupported async_embedding.version");
 +      if (p["sidecar"] !== undefined)
 +        throw new ProfileError("async embedding does not use the synchronous contract sidecar");
-+    }
+     }
      const name = req<string>(p["name"], "name", "string");
      const npmStaticRaw = p["npm_static"] === undefined ? [] : p["npm_static"];
-     if (
-@@ -921,6 +934,11 @@ export function loadLibraryProfile(
+@@ -954,6 +971,11 @@
      };
      claim(initSymbol, "abi.init_symbol");
      claim(sinkRegisterSymbol, "abi.sink_register_symbol");
@@ -456,7 +1115,7 @@ index 019dbb7e..875b906b 100644
      claim(collectSymbol, "abi.collect_symbol");
      claim(resultResetSymbol, "abi.result_reset_symbol");
      claim(callbackRegisterSymbol, "abi.callback_register_symbol");
-@@ -1041,6 +1059,7 @@ export function loadLibraryProfile(
+@@ -1075,6 +1097,7 @@
        ok: true,
        profile: {
          profileFormat: format as 1 | 2,
@@ -465,10 +1124,17 @@ index 019dbb7e..875b906b 100644
          profilePath,
          entry,
 diff --git a/packages/compiler/src/library/prepare.ts b/packages/compiler/src/library/prepare.ts
-index 680bb0a8..0b0a7186 100644
 --- a/packages/compiler/src/library/prepare.ts
 +++ b/packages/compiler/src/library/prepare.ts
-@@ -257,6 +257,7 @@ function resolveLibrarySection(
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import { dirname, resolve } from "node:path";
+ import type { CompileFailure } from "../compile-types.js";
+ import { frontendDisposed } from "../frontend/dispose-hook.js";
+@@ -256,6 +260,7 @@
      collectSymbol: profile.collectSymbol,
      resultResetSymbol: profile.resultResetSymbol,
      threadInstances: profile.instancePerThread,
@@ -476,7 +1142,7 @@ index 680bb0a8..0b0a7186 100644
      // Host-callback channels: declaration order is the runtime slot
      // assignment, and the unregistered-call trap text is assembled HERE,
      // once, for consistent constant bytes (a DETECTED
-@@ -689,7 +690,7 @@ export function prepareLibrary(
+@@ -686,7 +691,7 @@
      entryPath,
    );
    if ("diagnostics" in resolved) return fail(resolved.diagnostics);
@@ -485,7 +1151,7 @@ index 680bb0a8..0b0a7186 100644
    if (asyncSurface !== null) {
      return fail([libAsyncSurfaceDiag(asyncSurface.surface, asyncSurface.loc)]);
    }
-@@ -798,6 +799,13 @@ export function libraryLocalizeSymbols(profile: LibraryProfile): string[] | unde
+@@ -795,6 +800,13 @@
    return profile.localizeRuntime
      ? [
          profile.initSymbol,
@@ -499,7 +1165,7 @@ index 680bb0a8..0b0a7186 100644
          profile.sinkRegisterSymbol,
          ...(profile.collectSymbol !== null ? [profile.collectSymbol] : []),
          ...(profile.resultResetSymbol !== null ? [profile.resultResetSymbol] : []),
-@@ -813,6 +821,13 @@ export function libraryLocalizeSymbols(profile: LibraryProfile): string[] | unde
+@@ -810,6 +822,13 @@
  export function libraryWasmExports(profile: LibraryProfile): string[] {
    return [
      profile.initSymbol,
@@ -513,11 +1179,355 @@ index 680bb0a8..0b0a7186 100644
      "scriptc_alloc",
      "scriptc_free",
      ...(profile.collectSymbol === null ? [] : [profile.collectSymbol]),
+diff --git a/packages/compiler/src/library/semantic-source.ts b/packages/compiler/src/library/semantic-source.ts
+--- a/packages/compiler/src/library/semantic-source.ts
++++ b/packages/compiler/src/library/semantic-source.ts
+@@ -1,10 +1,12 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import { InternalCompilerError } from "../errors.js";
+ import { createHash } from "node:crypto";
+-import { createRequire } from "node:module";
++import { parseSDKSource } from "../frontend/ts7/sdk-source.js";
+ import { extname } from "node:path";
+-import type ts from "typescript5";
+-
+-const require = createRequire(import.meta.url);
++import * as ts from "typescript/unstable/ast";
+
+ interface SemanticToken {
+   kind: "token" | "comment";
+@@ -36,18 +38,12 @@
+   // both syntax validity (including a shebang's byte-zero requirement) and
+   // exact regular-expression spans, then keep the cheap scanner for trivia
+   // equivalence and location mapping.
+-  const parser = require("typescript5") as typeof ts;
+-  const sourceFile = parser.createSourceFile(path, source, parser.ScriptTarget.Latest, true);
+-  const parseDiagnostics = (
+-    sourceFile as ts.SourceFile & {
+-      parseDiagnostics: readonly ts.Diagnostic[];
+-    }
+-  ).parseDiagnostics;
+-  if (parseDiagnostics.length > 0) return null;
++  const { file: sourceFile, valid } = parseSDKSource(path, source);
++  if (!valid) return null;
+   const regexEnds = new Map<number, number>();
+   const collectRegex = (node: ts.Node): void => {
+-    if (parser.isRegularExpressionLiteral(node)) regexEnds.set(node.getStart(sourceFile), node.end);
+-    parser.forEachChild(node, collectRegex);
++    if (ts.isRegularExpressionLiteral(node)) regexEnds.set(node.getStart(sourceFile), node.end);
++    node.forEachChild(collectRegex);
+   };
+   collectRegex(sourceFile);
+
+diff --git a/packages/compiler/src/native/prepare.ts b/packages/compiler/src/native/prepare.ts
+--- a/packages/compiler/src/native/prepare.ts
++++ b/packages/compiler/src/native/prepare.ts
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ import { targetCpuField, targetCpuTargetRefusal } from "../backend/target-cpu.js";
+ import { nativeCodegenDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
+ import type { CompilationTiming } from "../timing.js";
+@@ -259,6 +263,8 @@
+   if (stale.input.features.nodeIsland === true)
+     return { reason: "the output carries the program's Node island modules" };
+   const debugInfo = options.optimization === "dev" && !options.strip;
++  if (stale.input.sources.some(([, text]) => text.includes("//# anseronuiSourceMap=")))
++    return { reason: "TSX source maps affect stack positions" };
+   const previousSources = new Map(stale.input.sources);
+   let reason: string | null = null;
+   const match = frontendInputsSemanticallyMatch(
+@@ -894,6 +900,7 @@
+     sanitizeAttributes: options.sanitize === true,
+     timing,
+     ...inlineRcOption(profile.optimization, options.sanitize === true),
++    positionSources: prepared.sourceTexts,
+     // A dev library carries the sources a dev executable does, so native
+     // debuggers and stack frames name the TypeScript lines.
+     ...(carriesDebugSources(profile.optimization, false)
+diff --git a/packages/compiler/src/node-islands/effect-gate.ts b/packages/compiler/src/node-islands/effect-gate.ts
+--- a/packages/compiler/src/node-islands/effect-gate.ts
++++ b/packages/compiler/src/node-islands/effect-gate.ts
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* The static effect gate for deferred island modules (scope-B NI-7,
+  * DESIGN.md §2.7; ND §17.1). An island module may evaluate later than its
+  * import position only when its evaluation is unobservable: no output, no
+@@ -54,14 +58,12 @@
+  *
+  * Everything else (calls of the package's own functions, IIFEs, `this`,
+  * conditionals, loops, `try`, TypeScript's and Babel's interop helpers)
+- * keeps the module eager. Only strings cross this TypeScript 5 parser
+- * island. */
++ * keeps the module eager. The TS7 syntax session only receives source text. */
+ import { existsSync, readFileSync, realpathSync } from "node:fs";
+ import { createRequire, isBuiltin } from "node:module";
+ import { dirname, resolve } from "node:path";
+-import type ts from "typescript5";
+-
+-const require = createRequire(import.meta.url);
++import * as ts from "typescript/unstable/ast";
++import { parseSDKSource } from "../frontend/ts7/sdk-source.js";
+
+ /** Builtins whose loading has no effect (no warnings, no state). */
+ const PURE_BUILTINS = new Set([
+@@ -209,7 +211,6 @@
+ /** The static effect gate over the module at `entry` and every file it
+  * loads. */
+ export function effectGate(entry: string): EffectGateResult {
+-  const parser = require("typescript5") as typeof ts;
+   const done = new Set<string>();
+   const queue = [entry];
+   while (queue.length > 0) {
+@@ -217,7 +218,7 @@
+     if (done.has(file)) continue;
+     done.add(file);
+     try {
+-      checkFile(parser, file, (next) => {
++      checkFile(ts, file, (next) => {
+         if (!done.has(next)) queue.push(next);
+       });
+     } catch (e) {
+@@ -232,13 +233,8 @@
+   const text = readFileSync(file, "utf8");
+   if (file.endsWith(".json")) return;
+   const esm = isEsm(file);
+-  const sf = parser.createSourceFile(
+-    file,
+-    text,
+-    parser.ScriptTarget.Latest,
+-    true,
+-    /\.[cm]?ts$/.test(file) ? parser.ScriptKind.TS : parser.ScriptKind.JS,
+-  );
++  const { file: sf, valid } = parseSDKSource(file, text);
++  if (!valid) throw new Refusal("invalid module syntax");
+   const SK = parser.SyntaxKind;
+   const refuse = (node: ts.Node, what: string): never => {
+     const { line } = sf.getLineAndCharacterOfPosition(node.getStart(sf));
+@@ -248,7 +244,7 @@
+   /** Whether reading a class's static members can run code: it has a
+    * static accessor, or extends a class other than one of this file's
+    * plain classes or a global constructor. */
+-  const runsOnRead = (c: ts.ClassLikeDeclaration): boolean =>
++  const runsOnRead = (c: ts.ClassDeclaration | ts.ClassExpression): boolean =>
+     (c.heritageClauses ?? []).some(
+       (h) =>
+         h.token === SK.ExtendsKeyword &&
+@@ -261,8 +257,7 @@
+     c.members.some(
+       (m) =>
+         (parser.isGetAccessorDeclaration(m) || parser.isSetAccessorDeclaration(m)) &&
+-        parser.canHaveModifiers(m) &&
+-        (parser.getModifiers(m) ?? []).some((x) => x.kind === SK.StaticKeyword),
++        "modifiers" in m && (m.modifiers ?? []).some((x) => x.kind === SK.StaticKeyword),
+     );
+
+   // Top-level bindings and what they hold. A class whose member reads can
+@@ -273,7 +268,7 @@
+   let createRequireName: string | null = null;
+   const requireFunctions = new Set<string>();
+   for (const stmt of sf.statements) {
+-    if (!parser.isImportDeclaration(stmt) || stmt.importClause?.isTypeOnly === true) continue;
++    if (!parser.isImportDeclaration(stmt) || stmt.importClause?.phaseModifier === SK.TypeKeyword) continue;
+     const from = (stmt.moduleSpecifier as ts.StringLiteral).text;
+     const named = stmt.importClause?.namedBindings;
+     if ((from !== "module" && from !== "node:module") || named === undefined) continue;
+@@ -344,7 +339,7 @@
+   function bindNames(name: ts.BindingName, kind: "module" | "value"): void {
+     if (parser.isIdentifier(name)) locals.set(name.text, kind);
+     else
+-      for (const el of name.elements) if (!parser.isOmittedExpression(el)) bindNames(el.name, kind);
++      for (const el of name.elements) if (el.name) bindNames(el.name, kind);
+   }
+   function isRequireish(e: ts.Expression): boolean {
+     while (
+@@ -411,7 +406,7 @@
+     (requireFunctions.has(e.expression.text) ||
+       (!esm && e.expression.text === "require" && !locals.has("require"))) &&
+     e.arguments.length === 1 &&
+-    parser.isStringLiteralLike(e.arguments[0]!);
++    (parser.isStringLiteral(e.arguments[0]!) || parser.isNoSubstitutionTemplateLiteral(e.arguments[0]!));
+
+   const pure = (e: ts.Expression): void => {
+     switch (e.kind) {
+@@ -454,6 +449,7 @@
+               primitive(p.name.expression, "a computed key");
+             pure(p.initializer);
+           } else if (parser.isShorthandPropertyAssignment(p)) {
++            if (!parser.isIdentifier(p.name)) return refuse(p, "invalid shorthand");
+             pure(p.name);
+           } else if (parser.isMethodDeclaration(p)) {
+             if (parser.isComputedPropertyName(p.name))
+@@ -620,19 +616,19 @@
+         primitiveConsts.add(d.name.text);
+   }
+
+-  function checkClass(c: ts.ClassLikeDeclaration): void {
+-    const decorated = parser.canHaveDecorators(c) && (parser.getDecorators(c)?.length ?? 0) > 0;
++  function checkClass(c: ts.ClassDeclaration | ts.ClassExpression): void {
++    const decorated = "modifiers" in c && c.modifiers?.some(parser.isDecorator);
+     if (decorated) refuse(c, "a decorated class");
+     for (const h of c.heritageClauses ?? []) for (const t of h.types) pure(t.expression);
+-    for (const m of c.members) {
++    for (const member of c.members) {
++      const m = member as ts.Node & { name?: ts.PropertyName; modifiers?: readonly ts.ModifierLike[] };
+       if (parser.isClassStaticBlockDeclaration(m)) refuse(m, "a class static block");
+-      if (parser.canHaveDecorators(m) && (parser.getDecorators(m)?.length ?? 0) > 0)
++      if ("modifiers" in m && m.modifiers?.some(parser.isDecorator))
+         refuse(m, "a decorated class member");
+-      if (m.name !== undefined && parser.isComputedPropertyName(m.name))
++      if ("name" in m && m.name !== undefined && parser.isComputedPropertyName(m.name))
+         primitive(m.name.expression, "a computed key");
+       const isStatic =
+-        parser.canHaveModifiers(m) &&
+-        (parser.getModifiers(m) ?? []).some((x) => x.kind === SK.StaticKeyword);
++        "modifiers" in m && (m.modifiers ?? []).some((x) => x.kind === SK.StaticKeyword);
+       if (isStatic && parser.isPropertyDeclaration(m) && m.initializer !== undefined)
+         pure(m.initializer);
+     }
+@@ -725,7 +721,7 @@
+     if (parser.isEmptyStatement(stmt) || parser.isFunctionDeclaration(stmt)) return;
+     // Erased with the file's types.
+     if (parser.isInterfaceDeclaration(stmt) || parser.isTypeAliasDeclaration(stmt)) return;
+-    if (parser.isImportDeclaration(stmt) && stmt.importClause?.isTypeOnly === true) return;
++    if (parser.isImportDeclaration(stmt) && stmt.importClause?.phaseModifier === SK.TypeKeyword) return;
+     if (parser.isExportDeclaration(stmt) && stmt.isTypeOnly) return;
+     if (parser.isClassDeclaration(stmt)) return checkClass(stmt);
+     if (parser.isVariableStatement(stmt)) {
+@@ -739,7 +735,7 @@
+             parser.isIdentifier(n) ||
+             n.elements.every(
+               (el) =>
+-                parser.isOmittedExpression(el) ||
++                !el.name ||
+                 (el.initializer === undefined &&
+                   el.dotDotDotToken === undefined &&
+                   noDefaults(el.name)),
+@@ -748,7 +744,7 @@
+           const keys = (n: ts.BindingName): void => {
+             if (parser.isIdentifier(n)) return;
+             for (const el of n.elements) {
+-              if (parser.isOmittedExpression(el)) continue;
++              if (!el.name) continue;
+               if (el.propertyName !== undefined && parser.isComputedPropertyName(el.propertyName))
+                 primitive(el.propertyName.expression, "a computed key");
+               keys(el.name);
+@@ -778,7 +774,7 @@
+           callee.name.text === "defineProperty" &&
+           e.arguments.length === 3 &&
+           definePropertyTarget(e.arguments[0]!) &&
+-          parser.isStringLiteralLike(e.arguments[1]!)
++          (parser.isStringLiteral(e.arguments[1]!) || parser.isNoSubstitutionTemplateLiteral(e.arguments[1]!))
+         ) {
+           checkDescriptor(e.arguments[2]!);
+           return;
+diff --git a/packages/compiler/test/cc-driver.test.ts b/packages/compiler/test/cc-driver.test.ts
+--- a/packages/compiler/test/cc-driver.test.ts
++++ b/packages/compiler/test/cc-driver.test.ts
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* The SCRIPTC_CC / SCRIPTC_TARGET driver contract (native-toolchain.ts):
+  *
+  * - The DEFAULT path is pinned: no SCRIPTC_CC (or SCRIPTC_CC=clang) resolves to
+@@ -117,6 +121,35 @@
+   expect(driver.targetArgs).toContain(join(sysroot, "usr", "include"));
+ });
+
++test("Android targets select their own NDK headers and API floor", async () => {
++  const dir = await mkdtemp(join(tmpdir(), "scr-android-abis-"));
++  const sysroot = join(dir, "toolchains", "llvm", "prebuilt", "test-host", "sysroot");
++  try {
++    for (const target of ["aarch64-linux-android", "x86_64-linux-android"]) {
++      await mkdir(join(sysroot, "usr", "include", target), { recursive: true });
++      const env = { SCRIPTC_CC: "zigcc", SCRIPTC_TARGET: target, ANDROID_NDK_ROOT: dir };
++      expect(configuredTargetPlatform(env)).toBe("linux");
++      const driver = resolveCc(env, "linux");
++      expect(driver.zigTarget).toBe(`${target}.26`);
++      expect(driver.targetArgs).toEqual([
++        "-target",
++        `${target}.26`,
++        "-D_GNU_SOURCE",
++        "-fPIC",
++        "-isystem",
++        join(sysroot, "usr", "include"),
++        "-isystem",
++        join(sysroot, "usr", "include", target),
++      ]);
++    }
++    expect(() => resolveCc({ SCRIPTC_CC: "zigcc", SCRIPTC_TARGET: "i686-linux-android" })).toThrow(
++      "unsupported mobile target",
++    );
++  } finally {
++    await rm(dir, { recursive: true, force: true });
++  }
++});
++
+ test.skipIf(process.platform === "win32")(
+   "iOS SDK discovery uses the resolver's explicit environment",
+   async () => {
+@@ -140,6 +173,7 @@
+       "darwin",
+     );
+     expect(driver.targetArgs).toContain(sdk);
++    expect(driver.targetArgs).toContain("-U__ARM_NEON");
+   },
+ );
+
+@@ -171,6 +205,12 @@
+     "-DSCR_MUSL",
+   ]);
+   expect(armMusl.linkArgs).toEqual(["-lm"]);
++
++  const ios = resolveCc(
++    { SCRIPTC_CC: "zigcc", SCRIPTC_TARGET: "aarch64-apple-ios-simulator" },
++    "darwin",
++  );
++  expect(ios.targetArgs).toContain("-U__ARM_NEON");
+
+   // Non-linux triples get the -target but not glibc's visibility macro.
+   const mac = resolveCc({ SCRIPTC_CC: "zigcc", SCRIPTC_TARGET: "aarch64-macos" });
+diff --git a/packages/compiler/tsconfig.json b/packages/compiler/tsconfig.json
+--- a/packages/compiler/tsconfig.json
++++ b/packages/compiler/tsconfig.json
+@@ -1,6 +1,7 @@
+ {
+   "extends": "../../tsconfig.base.json",
+   "compilerOptions": {
++    "types": ["node"],
+     "verbatimModuleSyntax": true,
+     "outDir": "dist",
+     "rootDir": "src",
+diff --git a/packages/experimental/README.md b/packages/experimental/README.md
+--- a/packages/experimental/README.md
++++ b/packages/experimental/README.md
+@@ -295,4 +295,3 @@
+ ```
+
+ It prints one line per file, shows a diff when the two runs differ, reports a file whose Node.js output itself varies as flaky, and fails the run on a difference. Both forms build through the `scriptc` command and its executable cache, found from `SCRIPTC_BIN`, `node_modules/.bin` or `PATH`. See [dual-run testing](https://scriptc.dev/docs/dual-run).
+-
 diff --git a/packages/runtime/src/scr_async.c b/packages/runtime/src/scr_async.c
-index bb7cf890..61bce688 100644
 --- a/packages/runtime/src/scr_async.c
 +++ b/packages/runtime/src/scr_async.c
-@@ -750,7 +750,7 @@ struct ScrFiber {
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* Async runtime: stackful fibers, promises, and a dependency-free event
+  * loop (microtask queue + timer min-heap).
+  *
+@@ -1387,7 +1391,7 @@
   * active slot, the snapshot RC pair, enter/restore, and the
   * switch/spawn/destroy wiring. */
  static SCR_TL ScrAlsCtx *scr_als_main_slot = NULL;
@@ -526,19 +1536,20 @@ index bb7cf890..61bce688 100644
  SCR_TL ScrAlsCtx **scr_als_active;
  ScrAlsCtx **scr_als_slot(void) {
    return scr_als_active ? scr_als_active : &scr_als_main_slot;
-@@ -4307,7 +4307,7 @@ typedef struct ScrCryptoBytesOp {
+@@ -5954,7 +5958,7 @@
  } ScrCryptoBytesOp;
- 
+
  static SCR_TL ScrCryptoBytesOp *scr_crypto_bytes_head = NULL;
 -#ifdef SCR_WORKERS
 +#if defined(SCR_WORKERS) || defined(SCR_THREAD_INSTANCES)
  static SCR_TL ScrCryptoBytesOp **scr_crypto_bytes_tail;
  #else
  static SCR_TL ScrCryptoBytesOp **scr_crypto_bytes_tail = &scr_crypto_bytes_head;
-@@ -5693,6 +5693,56 @@ static bool scr_loop_run_checkpoint(void) {
-   return true;
- }
- 
+@@ -7604,6 +7608,56 @@
+ /* Defined beside the death rule at the end of the pass (the 'beforeExit'
+  * branch re-tests it after listeners ran). */
+ static bool scr_loop_has_reffed_work(void);
++
 +#ifdef SCR_ASYNC_EMBEDDING
 +static SCR_TL bool scr_embed_draining_rejections;
 +
@@ -588,15 +1599,21 @@ index bb7cf890..61bce688 100644
 +  return scr_embed_pending();
 +}
 +#endif
-+
+
  static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
    /* The FIRST checkpoint after the synchronous main body runs promise
-    * jobs BEFORE the first tick drain: Node's main-module evaluation is
 diff --git a/packages/runtime/src/scr_async.h b/packages/runtime/src/scr_async.h
-index e2b62078..c74a18d5 100644
 --- a/packages/runtime/src/scr_async.h
 +++ b/packages/runtime/src/scr_async.h
-@@ -199,7 +199,7 @@ typedef struct ScrAlsCtx {
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* scriptc runtime — promises, fibers, the event loop, AsyncLocalStorage,
+  * promise combinators and timers (scr_async.c, scr_async_dyn.c). Included by
+  * scr_runtime.h, which says where new declarations go. */
+@@ -329,7 +333,7 @@
  } ScrAlsCtx;
  /* Runtime-internal (the fiber machinery's always-linked core). */
  extern SCR_TL ScrAlsCtx **scr_als_active;
@@ -605,24 +1622,226 @@ index e2b62078..c74a18d5 100644
  ScrAlsCtx **scr_als_slot(void);
  #define SCR_ALS_SLOT() scr_als_slot()
  #else
-diff --git a/packages/runtime/src/scr_core.h b/packages/runtime/src/scr_core.h
-index 254cc884..de05b296 100644
---- a/packages/runtime/src/scr_core.h
-+++ b/packages/runtime/src/scr_core.h
-@@ -304,7 +304,7 @@ ScrStr *scr_library_cstr_in(const char *p, const char *trap_msg); /* +1 */
- const char *scr_library_cstr_out(ScrStr *s);
- const char *scr_library_cstr_arg(const ScrStr *s);
- 
--#define scr_atexit(fn) scr_library_register_reset(fn)
-+#define scr_atexit(fn) (scr_library_register_reset(fn), 0)
- #elif defined(SCR_WORKERS)
- /* Executable workers drain their own cleanup stack before their TLS dies.
-  * Registering their callbacks with libc would execute them on the process
+diff --git a/packages/runtime/src/scr_async_dyn.c b/packages/runtime/src/scr_async_dyn.c
+--- a/packages/runtime/src/scr_async_dyn.c
++++ b/packages/runtime/src/scr_async_dyn.c
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* Checked-dynamic ASYNC surfaces (gated — native-toolchain.ts links this TU only when
+  * the IR carries the crossing libCalls or dyn dispatch: the scr_dc.c
+  * size-class precedent). Everything here rides scr_async.c's public
+@@ -4677,6 +4681,8 @@
+   scr_warn_default_removed = true;
+ }
+
++// Embedded libraries have no process signal or exit registry (scr_events.c).
++#ifndef SCR_ASYNC_EMBEDDING
+ /* ── process listeners/listenerCount/removeAllListeners ────────────────
+  * The public entry points the emitter calls. The signal, 'exit' and
+  * 'beforeExit' registries are scr_events.c's (strong: a program that uses
+@@ -4853,3 +4859,4 @@
+   scr_process_events_remove_everything();
+   scr_process_dyn_remove_everything();
+ }
++#endif /* !SCR_ASYNC_EMBEDDING */
+diff --git a/packages/runtime/src/scr_async_embed.test.c b/packages/runtime/src/scr_async_embed.test.c
+new file mode 100644
+--- /dev/null
++++ b/packages/runtime/src/scr_async_embed.test.c
+@@ -0,0 +1,95 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
++#undef NDEBUG
++#include "scr_async.c"
++#include <assert.h>
++
++static ScrPromise *reject(bool handled) {
++  ScrPromise *p = scr_promise_new();
++  scr_throw_str(scr_str_new("caught network error", 20));
++  scr_promise_reject_pending(p);
++  if (handled) scr_promise_mark_handled(p);
++  return p;
++}
++
++static void handle_after_hop(ScrFiber *self, void *arg) {
++  (void)self;
++  scr_await_hop();
++  scr_promise_mark_handled(arg);
++  scr_promise_release(arg);
++}
++
++static void handled_rejections(void) {
++  for (size_t i = 0; i < 1000; i++) {
++    ScrPromise *p = reject(true);
++    scr_promise_release(p);
++    assert(scr_embed_step(1) == 0);
++    assert(scr_nunhandled == 0);
++  }
++}
++
++static void delayed_handler(void) {
++  ScrPromise *p = reject(false);
++  assert(scr_embed_step(0) == 0);
++  assert(scr_nunhandled == 1 && p->rc == 2);
++  ScrPromise *job = scr_async_spawn(handle_after_hop, scr_promise_retain(p));
++  assert(scr_embed_step(0) == 1);
++  assert(scr_nunhandled == 1);
++  ScrPromise *other = reject(false);
++  ScrPromise *other_job = scr_async_spawn(handle_after_hop, scr_promise_retain(other));
++  assert(scr_embed_step(1) == 1);
++  assert(scr_nunhandled == 2);
++  assert(scr_embed_step(1) == 0);
++  assert(scr_nunhandled == 0 && p->rc == 1 && other->rc == 1);
++  scr_promise_release(other_job);
++  scr_promise_release(other);
++  scr_promise_release(job);
++  scr_promise_release(p);
++}
++
++static size_t dropped;
++static void *retain_payload(void *p) { return p; }
++static void release_payload(void *p) {
++  (void)p;
++  dropped++;
++  assert(scr_embed_close() == 0);
++  /* Exercise tracking-array realloc while its old entries are drained. */
++  for (size_t i = 0; i < 64; i++) scr_promise_release(reject(false));
++  assert(scr_embed_step(0) == 0);
++}
++
++static void appended_rejections(void) {
++  ScrPromise *first = reject(false);
++  ScrPromise *p = scr_promise_new();
++  scr_throw_ref(&dropped, retain_payload, release_payload, NULL);
++  scr_promise_reject_pending(p);
++  scr_promise_mark_handled(p);
++  scr_promise_release(p);
++  ScrPromise *last = reject(false);
++  assert(scr_embed_step(0) == 0);
++  assert(dropped == 1 && scr_nunhandled == 66);
++  assert(scr_maybe_unhandled[0] == first && scr_maybe_unhandled[1] == last);
++  for (size_t i = 0; i < scr_nunhandled; i++)
++    scr_promise_mark_handled(scr_maybe_unhandled[i]);
++  assert(scr_embed_step(0) == 0);
++  assert(scr_nunhandled == 0 && first->rc == 1 && last->rc == 1);
++  scr_promise_release(first);
++  scr_promise_release(last);
++}
++
++int main(void) {
++  scr_init();
++  for (size_t session = 0; session < 3; session++) {
++    handled_rejections();
++    delayed_handler();
++    dropped = 0;
++    appended_rejections();
++    scr_promise_release(reject(false));
++    assert(scr_embed_close() == 1 && scr_nunhandled == 0);
++    assert(!scr_exc_pending());
++  }
++  puts("embedding releases handled rejections and preserves delayed handlers");
++  return 0;
++}
+diff --git a/packages/runtime/src/scr_async_embed.test.ts b/packages/runtime/src/scr_async_embed.test.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/runtime/src/scr_async_embed.test.ts
+@@ -0,0 +1,62 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
++import { execFile } from "node:child_process";
++import { mkdtemp, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { promisify } from "node:util";
++import { expect, test } from "vitest";
++import { EXECUTABLE_RUNTIME_SOURCES } from "../../compiler/src/backend/native/runtime-inputs.js";
++
++const exec = promisify(execFile);
++
++test.skipIf(process.platform === "win32").each([false, true])(
++  "embedding drains handled rejections without losing unhandled entries (audit=%s)",
++  async (audit) => {
++    const dir = await mkdtemp(join(tmpdir(), "scriptc-embedding-"));
++    const src = import.meta.dirname;
++    try {
++      const bin = join(dir, "embedding");
++      await exec("clang", [
++        "-std=c11",
++        "-O1",
++        "-g",
++        "-fno-strict-aliasing",
++        "-ffunction-sections",
++        "-fdata-sections",
++        "-Wno-deprecated-declarations",
++        "-pthread",
++        "-DSCR_ASYNC_EMBEDDING",
++        "-DSCR_THREAD_INSTANCES",
++        "-fsanitize=address,undefined",
++        ...(audit ? ["-DSCR_RC_AUDIT"] : []),
++        ...[
++          "scr_async_embed.test.c",
++          ...EXECUTABLE_RUNTIME_SOURCES.filter((name) => name !== "scr_async.c"),
++        ].map((name) => join(src, name)),
++        ...(process.platform === "linux" ? ["-D_GNU_SOURCE", "-lm"] : []),
++        process.platform === "darwin" ? "-Wl,-dead_strip" : "-Wl,--gc-sections",
++        "-o",
++        bin,
++      ]);
++      for (const threshold of ["1", "256"]) {
++        const result = await exec(bin, [], {
++          env: {
++            ...process.env,
++            SCR_CYCLE_THRESHOLD: threshold,
++            ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
++            UBSAN_OPTIONS: "halt_on_error=1",
++          },
++        });
++        expect(result.stdout).toBe(
++          "embedding releases handled rejections and preserves delayed handlers\n",
++        );
++        expect(result.stderr).toBe("");
++      }
++    } finally {
++      await rm(dir, { recursive: true, force: true });
++    }
++  },
++);
+diff --git a/packages/runtime/src/scr_bytes.test.c b/packages/runtime/src/scr_bytes.test.c
+--- a/packages/runtime/src/scr_bytes.test.c
++++ b/packages/runtime/src/scr_bytes.test.c
+@@ -350,4 +350,3 @@
+   scr_buffer_pool_reset();
+   assert(scr_bytes_live_count() == before);
+ }
+-
+diff --git a/packages/runtime/src/scr_bytes_io.c b/packages/runtime/src/scr_bytes_io.c
+--- a/packages/runtime/src/scr_bytes_io.c
++++ b/packages/runtime/src/scr_bytes_io.c
+@@ -4907,4 +4907,3 @@
+   return NULL;
+ #undef FS_SYNC_ARG
+ }
+-
 diff --git a/packages/runtime/src/scr_dyn.h b/packages/runtime/src/scr_dyn.h
-index 0b3485aa..dbf9a3c6 100644
 --- a/packages/runtime/src/scr_dyn.h
 +++ b/packages/runtime/src/scr_dyn.h
-@@ -1459,6 +1459,9 @@ void scr_dyn_typed_ref_bind_array(ScrDyn *d, const ScrDynTypedArrayOps *ops);
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* scriptc runtime — dynamic values: the checked-dynamic tree, native handles,
+  * dyn promises, the ambient receiver and listener adapters (scr_json.c,
+  * scr_dyn_handle.c, scr_async_dyn.c), and the message readers of typed
+@@ -1808,6 +1812,9 @@
   * for-in, Object.keys/values/entries, typeof and Array.isArray answer from
   * the native record, creating only the field values they return. */
  void scr_dyn_typed_ref_bind_record(ScrDyn *d, const ScrDynTypedRecordOps *ops);
@@ -632,14 +1851,87 @@ index 0b3485aa..dbf9a3c6 100644
  /* Undeclared properties of checked records (scr_json.c). The checked
   * record builder notes its source object; a record whose source had own
   * properties the shape does not declare keeps them, in own-key order, in a
-diff --git a/packages/runtime/src/scr_json.c b/packages/runtime/src/scr_json.c
-index 9ba46bfd..be2df76b 100644
---- a/packages/runtime/src/scr_json.c
-+++ b/packages/runtime/src/scr_json.c
-@@ -1170,6 +1170,24 @@ static void scr_dyn_obj_drop_keys(ScrDyn *d, bool keep_slots) {
-   d->v.obj.cap = 0;
+diff --git a/packages/runtime/src/scr_fetch.c b/packages/runtime/src/scr_fetch.c
+--- a/packages/runtime/src/scr_fetch.c
++++ b/packages/runtime/src/scr_fetch.c
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* Native Fetch, AbortSignal, Headers, and ReadableStream implementations.
+  * Requests use the native socket, TLS, and event-loop runtime. */
+ /* Fetch's bad-port table applies to the initial request and each redirect. */
+@@ -1106,13 +1110,17 @@
+  * table no release dropped would outlive the object it describes. The pointer
+  * is defined by scr_json.c's SCR_JS_OBJECT_MODEL build, which a program that
+  * installs the table selects (handleProps implies jsObjectModel); a program
+- * that links this unit without the table — a library built from a fetch-using
+- * module — resolves the reference weakly to NULL and reports release to no
+- * one. */
+-extern SCR_TL const ScrDynHandlePropsHooks *scr_dyn_handle_props_hooks __attribute__((weak));
++ * without the table must not read an undefined weak data symbol. */
++#ifdef SCR_JS_OBJECT_MODEL
++extern SCR_TL const ScrDynHandlePropsHooks *scr_dyn_handle_props_hooks;
++#endif
+ static void sf_notify_released(const void *handle) {
++#ifdef SCR_JS_OBJECT_MODEL
+   if (scr_dyn_handle_props_hooks && scr_dyn_handle_props_hooks->released)
+     scr_dyn_handle_props_hooks->released(handle);
++#else
++  (void)handle;
++#endif
  }
 
+ static void sf_stream_track_callbacks(SfStream *s) {
+diff --git a/packages/runtime/src/scr_json.c b/packages/runtime/src/scr_json.c
+--- a/packages/runtime/src/scr_json.c
++++ b/packages/runtime/src/scr_json.c
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* JSON + dynamic values (see scr_runtime.h for the API contract).
+  *
+  * - The ScrDyn dyn is the runtime shape of `unknown`: refcounted, owning
+@@ -847,7 +851,9 @@
+   /* Remember the size class for the next buffer (bounded so one giant
+    * document cannot pin big allocations forever). */
+   scr_jb_init(b);
+-  if (s->cap > scr_jb_hint) return scr_jb_hint_grow(s);
++  if (s->cap > scr_jb_hint) scr_jb_hint_grow(s);
++  /* Long-lived small results must not retain a previous large buffer's capacity. */
++  if (s->cap > 1024 && s->len < s->cap / 4) s = scr_str_regrow(s, s->len);
+   return s;
+ }
+
+@@ -1966,9 +1972,17 @@
+  * allocation. */
+ #define SCR_LSAN_DYN_MASK ((uintptr_t)0xD1B54A32D192ED03ull)
+ static void *const scr_lsan_dyns_tomb = (void *)(uintptr_t)1;
+-static volatile int scr_lsan_dyns_lock;
+-static void **scr_lsan_dyns;
+-static size_t scr_lsan_dyns_cap, scr_lsan_dyns_live, scr_lsan_dyns_dead;
++/* Worker executables share the leak scan. Each library instance owns its
++ * nodes and its registry through the last reset on the calling thread. */
++#ifdef SCR_LIB
++#define SCR_LSAN_STORAGE SCR_TL
++#else
++#define SCR_LSAN_STORAGE
++#endif
++static SCR_LSAN_STORAGE volatile int scr_lsan_dyns_lock;
++static SCR_LSAN_STORAGE void **scr_lsan_dyns;
++static SCR_LSAN_STORAGE size_t scr_lsan_dyns_cap, scr_lsan_dyns_live, scr_lsan_dyns_dead;
++#undef SCR_LSAN_STORAGE
+
+ /* The stored form of `node`'s address. The tombstone 1 is unreachable: an
+  * allocation begins 16-byte aligned, and the mask is odd, so a masked
+@@ -2069,6 +2083,35 @@
+   return found;
+ }
+ #endif
++
 +/* Disposed nodes retain only reusable storage. Drain after the session's
 + * final collection, which can put more children into these pools. */
 +void scr_dyn_pool_clear(void) {
@@ -651,20 +1943,32 @@ index 9ba46bfd..be2df76b 100644
 +      *lists[i] = (ScrDyn *)d->v.str;
 +      if (i == 0) scr_mem_free(d->v.arr.items);
 +      else if (i == 1) scr_dyn_obj_drop_keys(d, false);
++#ifdef SCR_LSAN_IMMORTAL
++      scr_lsan_dyns_remove(d);
++#endif
 +      scr_cyc_free_inline(d);
 +      scr_dyn_free_count--;
 +    }
 +  }
 +#endif
++#if defined(SCR_LIB) && defined(SCR_LSAN_IMMORTAL)
++  /* An empty instance no longer needs the sanitizer's node registry. */
++  if (!scr_lsan_dyns_live) {
++    free(scr_lsan_dyns);
++    scr_lsan_dyns = NULL;
++    scr_lsan_dyns_cap = scr_lsan_dyns_dead = 0;
++  }
++#endif
++}
+
+ static ScrDyn *scr_dyn_alloc(ScrDynKind kind) {
+   /* The first dyn value this unit makes publishes the consumer table. A
+@@ -19520,6 +19563,27 @@
+     free(log->items);
+     *log = (ScrDynVisitLog){NULL, 0, 0};
+   }
 +}
 +
- /* Primitive kinds cannot acquire properties or change kind while live, so
-  * an object property edge to one cannot participate in a cycle. Keep its RC edge
-  * out of trial deletion and release it in collected teardown instead. Other
-@@ -13854,6 +13872,27 @@ static void scr_dyn_visit_clear(ScrDynVisitSet *s, ScrDynVisitLog *log) {
-   }
- }
-
 +/* Library sessions own these reusable conversion tables, even when the
 + * last conversion already released every value in them. */
 +void scr_dyn_conversion_clear(void) {
@@ -684,16 +1988,67 @@ index 9ba46bfd..be2df76b 100644
 +  free(g_td_seen);
 +  g_td_seen = NULL;
 +  g_td_nseen = g_td_cap = 0;
+ }
+
+ static void scr_dyn_visit_exit(void) {
+diff --git a/packages/runtime/src/scr_json.test.c b/packages/runtime/src/scr_json.test.c
+--- a/packages/runtime/src/scr_json.test.c
++++ b/packages/runtime/src/scr_json.test.c
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ #include "scr_runtime.h"
+ #include "scr_record_source_get.h"
+ #include <assert.h>
+@@ -442,6 +446,26 @@
+   scr_dyn_release(map);
+   scr_collect_cycles();
+   assert(witness->rc == idle);
 +}
 +
- static void scr_dyn_visit_exit(void) {
-   if (--scr_dyn_visit_depth != 0) return;
-   scr_dyn_session_ran_code = false;
++static void json_buffer_capacity(void) {
++  char large[60001];
++  memset(large, 'x', sizeof large - 1);
++  large[sizeof large - 1] = 0;
++  ScrJsonBuf b;
++  scr_jb_init(&b);
++  scr_jb_puts(&b, large);
++  ScrStr *big = scr_jb_finish(&b);
++  assert(big->len == sizeof large - 1 && !memcmp(big->data, large, sizeof large));
++  scr_str_release(big);
++  for (size_t i = 0; i < 100; i++) {
++    scr_jb_init(&b);
++    scr_jb_puts(&b, "small");
++    ScrStr *small = scr_jb_finish(&b);
++    assert(small->len == 5 && !strcmp(small->data, "small"));
++    assert(small->cap <= 1024);
++    scr_str_release(small);
++  }
+ }
+
+ static void json_string_boundaries(void) {
+@@ -2276,6 +2300,7 @@
+ }
+
+ int main(void) {
++  json_buffer_capacity();
+   json_string_boundaries();
+   record_frozen_bit();
+   json_indent_ownership();
 diff --git a/packages/runtime/src/scr_library.c b/packages/runtime/src/scr_library.c
-index 0b6ee089..0fba3a2b 100644
 --- a/packages/runtime/src/scr_library.c
 +++ b/packages/runtime/src/scr_library.c
-@@ -611,7 +611,16 @@ void scr_library_reset(void) {
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* Library mode support: the panic sink, the poisoned-library flag, the
+  * outbound-result arena, the reset registry, and the sink-routing trap
+  * funnel. Linked ONLY into library artifacts (every TU of a library archive
+@@ -628,7 +632,16 @@
    scr_library_arena_reset();
    for (size_t i = 0; i < scr_library_nresets; i++) scr_library_resets[i]();
    scr_lib_session_cleanup();
@@ -710,11 +2065,233 @@ index 0b6ee089..0fba3a2b 100644
  #ifdef SCR_RC_AUDIT
    scr_library_audit_zero();
  #endif
+diff --git a/packages/runtime/src/scr_library.test-alloc.h b/packages/runtime/src/scr_library.test-alloc.h
+new file mode 100644
+--- /dev/null
++++ b/packages/runtime/src/scr_library.test-alloc.h
+@@ -0,0 +1,14 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
++#include <stddef.h>
++#include <stdlib.h>
++void *test_malloc(size_t);
++void *test_calloc(size_t, size_t);
++void *test_realloc(void *, size_t);
++void test_free(void *);
++#define malloc test_malloc
++#define calloc test_calloc
++#define realloc test_realloc
++#define free test_free
+diff --git a/packages/runtime/src/scr_library.test.c b/packages/runtime/src/scr_library.test.c
+new file mode 100644
+--- /dev/null
++++ b/packages/runtime/src/scr_library.test.c
+@@ -0,0 +1,119 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
++#include "scr_runtime.h"
++#include <assert.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <string.h>
++#undef malloc
++#undef calloc
++#undef realloc
++#undef free
++
++/* Count the runtime's real heap blocks, including pools disabled by RC audit.
++ * The header preserves malloc alignment; libc/pthread allocations are excluded. */
++typedef union { max_align_t alignment; size_t size; } TestHeader;
++static _Thread_local size_t blocks, bytes;
++void *test_malloc(size_t n) {
++  TestHeader *h = malloc(sizeof(*h) + n);
++  if (!h) return NULL;
++  h->size = n; blocks++; bytes += n; return h + 1;
++}
++void test_free(void *p) {
++  if (!p) return;
++  TestHeader *h = (TestHeader *)p - 1;
++  assert(blocks && bytes >= h->size);
++  blocks--; bytes -= h->size; free(h);
++}
++void *test_calloc(size_t n, size_t size) {
++  assert(!size || n <= SIZE_MAX / size);
++  void *p = test_malloc(n * size);
++  if (p) memset(p, 0, n * size);
++  return p;
++}
++void *test_realloc(void *p, size_t n) {
++  if (!p) return test_malloc(n);
++  if (!n) { test_free(p); return NULL; }
++  TestHeader *h = (TestHeader *)p - 1;
++  size_t old = h->size;
++  h = realloc(h, sizeof(*h) + n);
++  if (!h) return NULL;
++  h->size = n; bytes = bytes - old + n; return h + 1;
++}
++const char *const scr_library_trap_overlays[] = {NULL};
++const size_t scr_library_trap_overlays_len = 0;
++
++static const char matcher_key, builder_key;
++static ScrDyn *materialize(void *p) { return scr_dyn_retain(p); }
++static bool match_body(const ScrDyn *d) { (void)d; return true; }
++static void *build_body(const ScrDyn *d, const ScrDynPath *path) {
++  (void)path;
++  ScrDyn *view = scr_dyn_visit_view(d);
++  scr_dyn_build_add(d, &builder_key, view);
++  return view;
++}
++static void conversion_session(void) {
++  ScrDyn *source = scr_dyn_new_obj();
++  ScrDyn *capsule = scr_dyn_new_typed_ref(source, scr_dyn_retain_v,
++      scr_dyn_release_v, "test", 4, materialize, NULL);
++  scr_dyn_retain(capsule);
++  scr_dyn_from_enter(source);
++  scr_dyn_from_leave();
++  assert(scr_dyn_match_visit(capsule, &matcher_key, match_body));
++  ScrDyn *built = scr_dyn_build_visit(capsule, NULL, &builder_key,
++      build_body, scr_dyn_retain_v);
++  scr_dyn_release(built);
++  scr_dyn_release(capsule);
++  scr_dyn_release(capsule);
++  scr_dyn_release(source);
++}
++
++static void *sessions(void *unused) {
++  (void)unused;
++  for (int round = 0; round < 12; round++) {
++    scr_library_reset();
++    conversion_session();
++    const char *json = "{\"rows\":[{\"name\":\"first\",\"value\":12},{\"name\":\"second\",\"value\":34}]}";
++    ScrStr *input = scr_str_new(json, strlen(json));
++    ScrDyn *value = scr_json_parse(input);
++    assert(value && !scr_exc_pending());
++    scr_str_release(input);
++    ScrJsonBuf buffer; scr_jb_init(&buffer); scr_jb_put_dyn(&buffer, value);
++    ScrStr *encoded = scr_jb_finish(&buffer);
++    const uint8_t *out; size_t length;
++    scr_library_str_out(encoded, &out, &length);
++    assert(length > 20 && out[0] == '{');
++    scr_dyn_release(value);
++    /* A cycle that owns a large string: collection itself repopulates pools. */
++    ScrDyn *cycle = scr_dyn_new_obj();
++    scr_dyn_obj_set(cycle, "self", 4, scr_dyn_retain(cycle));
++    char large[4096]; memset(large, 'x', sizeof large);
++    ScrStr *text = scr_str_new(large, sizeof large);
++    scr_dyn_obj_set(cycle, "text", 4, scr_dyn_new_str(text));
++    scr_str_release(text);
++    scr_dyn_release(cycle);
++    scr_library_reset();
++    if (blocks || bytes) {
++      fprintf(stderr, "session %d retained %zu blocks / %zu bytes\n", round, blocks, bytes);
++      return (void *)1;
++    }
++    /* Empty reset must also be repeatable. */
++    scr_library_reset();
++    assert(!blocks && !bytes);
++  }
++  return NULL;
++}
++int main(void) {
++  for (int generation = 0; generation < 3; generation++) {
++    pthread_t threads[4];
++    for (int i = 0; i < 4; i++) assert(!pthread_create(&threads[i], NULL, sessions, NULL));
++    for (int i = 0; i < 4; i++) {
++      void *result;
++      assert(!pthread_join(threads[i], &result));
++      if (result) return 1;
++    }
++  }
++  puts("library sessions release all tracked allocations");
++}
+diff --git a/packages/runtime/src/scr_library.test.ts b/packages/runtime/src/scr_library.test.ts
+new file mode 100644
+--- /dev/null
++++ b/packages/runtime/src/scr_library.test.ts
+@@ -0,0 +1,59 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
++import { execFile } from "node:child_process";
++import { mkdtemp, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { promisify } from "node:util";
++import { expect, test } from "vitest";
++import { LIB_RUNTIME_SOURCES } from "../../compiler/src/backend/native/runtime-inputs.js";
++
++const exec = promisify(execFile);
++
++test.skipIf(process.platform === "win32").each([false, true])(
++  "library reset drains pools and collector storage across threads (audit=%s)",
++  async (audit) => {
++    const dir = await mkdtemp(join(tmpdir(), "scriptc-library-cleanup-"));
++    const src = import.meta.dirname;
++    try {
++      const bin = join(dir, "library-cleanup");
++      await exec("clang", [
++        "-std=c11",
++        "-O1",
++        "-g",
++        "-fno-strict-aliasing",
++        "-ffunction-sections",
++        "-fdata-sections",
++        "-Wno-deprecated-declarations",
++        "-pthread",
++        "-DSCR_LIB",
++        "-DSCR_THREAD_INSTANCES",
++        "-fsanitize=address,undefined",
++        ...(audit ? ["-DSCR_RC_AUDIT"] : []),
++        "-include",
++        join(src, "scr_library.test-alloc.h"),
++        ...["scr_library.test.c", ...LIB_RUNTIME_SOURCES].map((name) => join(src, name)),
++        ...(process.platform === "linux" ? ["-D_GNU_SOURCE", "-lm"] : []),
++        process.platform === "darwin" ? "-Wl,-dead_strip" : "-Wl,--gc-sections",
++        "-o",
++        bin,
++      ]);
++      for (const threshold of ["1", "256"]) {
++        const result = await exec(bin, [], {
++          env: {
++            ...process.env,
++            SCR_CYCLE_THRESHOLD: threshold,
++            ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1",
++            UBSAN_OPTIONS: "halt_on_error=1",
++          },
++        });
++        expect(result.stdout).toBe("library sessions release all tracked allocations\n");
++        expect(result.stderr).toBe("");
++      }
++    } finally {
++      await rm(dir, { recursive: true, force: true });
++    }
++  },
++);
+diff --git a/packages/runtime/src/scr_stream.c b/packages/runtime/src/scr_stream.c
+--- a/packages/runtime/src/scr_stream.c
++++ b/packages/runtime/src/scr_stream.c
+@@ -12831,4 +12831,3 @@
+     &scr_pl_listen,
+     &scr_stream_unpipe_events,
+ };
+-
 diff --git a/packages/runtime/src/scr_string.c b/packages/runtime/src/scr_string.c
-index 1378b74f..83401553 100644
 --- a/packages/runtime/src/scr_string.c
 +++ b/packages/runtime/src/scr_string.c
-@@ -432,6 +432,14 @@ static ScrStr *scr_str_new_ascii(const char *bytes, size_t len) {
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ #include "scr_runtime.h"
+ #include "scr_key.h"
+ #include "scr_collation_data.h"
+@@ -493,6 +497,14 @@
  #ifndef SCR_RC_AUDIT
  static SCR_TL ScrStr *scr_str_spare;
  #endif
@@ -730,10 +2307,17 @@ index 1378b74f..83401553 100644
   * string of about its size comes along, which may be never: a program that
   * replaces a 50 MB input with its edited copy would otherwise hold both. */
 diff --git a/packages/runtime/src/scr_string.h b/packages/runtime/src/scr_string.h
-index dcffa54f..71e9455f 100644
 --- a/packages/runtime/src/scr_string.h
 +++ b/packages/runtime/src/scr_string.h
-@@ -186,6 +186,7 @@ bool scr_bytes_encoding_is_utf8(const ScrStr *enc);
+@@ -1,3 +1,7 @@
++/*
++ * Modified by AnseronUI contributors in 2026 for embedded library builds.
++ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
++ */
+ /* scriptc runtime — strings: layout, lone surrogates (WTF-8), concatenation
+  * and comparison (scr_string.c). Included by scr_runtime.h, which says where
+  * new declarations go. */
+@@ -225,6 +229,7 @@
   * an rc==1-only realloc that grows capacity in place. Both keep the RC
   * audit's live count exact. */
  ScrStr *scr_str_alloc_raw(size_t len, size_t cap);
@@ -741,17 +2325,44 @@ index dcffa54f..71e9455f 100644
  ScrStr *scr_str_regrow(ScrStr *s, size_t newcap);
 
  static inline ScrStr *scr_str_retain(ScrStr *s) {
-diff --git a/packages/runtime/src/scr_json.c b/packages/runtime/src/scr_json.c
---- a/packages/runtime/src/scr_json.c
-+++ b/packages/runtime/src/scr_json.c
-@@ -578,6 +578,10 @@
-   /* Remember the size class for the next buffer (bounded so one giant
-    * document cannot pin big allocations forever). */
-   if (s->cap > scr_jb_hint) scr_jb_hint = s->cap < (1 << 16) ? s->cap : (1 << 16);
-+  /* A previous large output must not pin its size class in every small
-+   * result (errors and debug history can keep these strings for a session).
-+   * Keep ordinary builder slack and the allocation hint for the next build. */
-+  if (s->cap > 1024 && s->len < s->cap / 4) s = scr_str_regrow(s, s->len);
-   scr_jb_init(b);
-   return s;
+diff --git a/pnpm-lock.yaml b/pnpm-lock.yaml
+--- a/pnpm-lock.yaml
++++ b/pnpm-lock.yaml
+@@ -174,15 +174,15 @@
+         specifier: 0.1.3
+         version: 0.1.3(@scriptc/threads@packages+threads)
+       typescript:
+-        specifier: 7.1.0-beta
+-        version: 7.1.0-beta
++        specifier: 7.0.2
++        version: 7.0.2
++    devDependencies:
++      typescript-7.1:
++        specifier: npm:typescript@7.1.0-beta
++        version: typescript@7.1.0-beta
+       typescript5:
+         specifier: npm:typescript@5.9.3
+         version: typescript@5.9.3
+-    devDependencies:
+-      typescript-7.0:
+-        specifier: npm:typescript@7.0.2
+-        version: typescript@7.0.2
+     optionalDependencies:
+       '@scriptc/llvm-darwin-arm64':
+         specifier: workspace:*
+diff --git a/tests/corpus/8110-builtin-prototype-own-members.js b/tests/corpus/8110-builtin-prototype-own-members.js
+--- a/tests/corpus/8110-builtin-prototype-own-members.js
++++ b/tests/corpus/8110-builtin-prototype-own-members.js
+@@ -65,4 +65,3 @@
  }
+ const samples = [{}, { a: 1 }, JSON.parse("{}"), Object.create(null), [], new Point(), new Error("e"), { constructor: 5 }, { constructor: undefined }, "s", 1, null];
+ console.log(samples.map((sample) => isPlainObject(sample)).join(","));
+-
+diff --git a/tests/diagnostics/x509-fences.ts b/tests/diagnostics/x509-fences.ts
+--- a/tests/diagnostics/x509-fences.ts
++++ b/tests/diagnostics/x509-fences.ts
+@@ -8,4 +8,3 @@
+ const cert = new X509Certificate(readFileSync("cert.pem"));
+ console.log({ ...cert });
+ for (const key in cert) console.log(key);
+-

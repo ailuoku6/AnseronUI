@@ -4,7 +4,7 @@
  * text, span — the full structured diagnostic) and module evaluation
  * order (baselines/order-parity/, one file per fixture).
  *
- * The baselines were recorded from the original program.ts lane at
+ * The baselines were recorded from the typescript@5.9.3 program.ts lane at
  * the phase-4 flip commit — the last commit where both frontends shipped —
  * after the phase-2/3 parity sweeps held the two lanes byte-identical over
  * this same entry set. So "matches the baseline" IS "matches 5.9.3",
@@ -12,7 +12,7 @@
  *
  * ── tsgo UPGRADE PLAYBOOK ────────────────────────────────────────────────
  * This suite (order-parity here; parity.test.ts / resolver-parity.test.ts /
- * facade.test.ts against the pinned TS7 SDK) is the canary lane
+ * facade.test.ts against the live typescript5 island) is the canary lane
  * for bumping the "typescript" (tsgo) dependency:
  *  1. Bump the pin in packages/compiler/package.json, pnpm install,
  *     pnpm build (world-check.ts must still refuse cross-world objects).
@@ -53,6 +53,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { afterAll, describe, expect, test } from "vitest";
 import { checkPreflightTs7 } from "../../src/frontend/program-node.js";
+import { parseShard, shardItems } from "../../../../scripts/ts7-shard.mjs";
 import { Ts7Host } from "../../src/frontend/ts7/program-adapter.js";
 import type { ScrDiagnostic } from "../../src/diagnostics/diagnostic.js";
 import {
@@ -147,7 +148,8 @@ function pickEntries(): string[] {
   return [...risky, ...plain, ...rest];
 }
 
-const entries = pickEntries();
+const shard = parseShard(process.env["SCRIPTC_TS7_SHARD"]);
+const entries = shardItems(pickEntries(), shard);
 const host = new Ts7Host();
 afterAll(() => host.close());
 
@@ -216,10 +218,13 @@ test("a malformed tsconfig fails preflight (JSON.parse wording — the pinned 5.
   ]);
 });
 
-test("harness sanity: the subset always covers the order-sensitive shapes", () => {
-  expect(entries.some((f) => f.endsWith(".cjs"))).toBe(true);
-  expect(entries.some((f) => f.endsWith(".mjs"))).toBe(true);
-  expect(entries.some((f) => f.endsWith(".js"))).toBe(true);
-  expect(entries.some((f) => f.includes("/main."))).toBe(true);
-  expect(entries.some((f) => readFileSync(f, "utf8").includes("require("))).toBe(true);
-});
+test.skipIf(shard !== null)(
+  "harness sanity: the subset always covers the order-sensitive shapes",
+  () => {
+    expect(entries.some((f) => f.endsWith(".cjs"))).toBe(true);
+    expect(entries.some((f) => f.endsWith(".mjs"))).toBe(true);
+    expect(entries.some((f) => f.endsWith(".js"))).toBe(true);
+    expect(entries.some((f) => f.includes("/main."))).toBe(true);
+    expect(entries.some((f) => readFileSync(f, "utf8").includes("require("))).toBe(true);
+  },
+);

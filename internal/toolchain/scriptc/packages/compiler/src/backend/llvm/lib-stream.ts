@@ -1,5 +1,6 @@
 /* Focused LLVM library-call emission extracted from emitter.ts. */
 import { InternalCompilerError } from "../../errors.js";
+import { BOOL } from "../../ir/ir.js";
 import type { LlvmEmitterContext, LibCallExpr, LlValue } from "./expr-context.js";
 import { f64Lit } from "./common.js";
 import { pipelinePumpedRuns } from "../../ir/builtin-signatures.js";
@@ -136,6 +137,58 @@ export function emitStreamLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlV
     const out = B.tmp();
     B.line(`${out} = call ptr @scr_child_stream_set_encoding(ptr ${s0.name}, ptr ${enc.name})`);
     return host.own({ name: out, type: e.type });
+  }
+  if (e.fn === "stream.childPause" || e.fn === "stream.childResume") {
+    // The receiver again, +1 (Node returns the stream).
+    const s0 = host.emitExpr(e.args[0]!);
+    const sym = e.fn === "stream.childPause" ? "scr_child_stream_pause" : "scr_child_stream_resume";
+    host.declare(`declare ptr @${sym}(ptr)`);
+    const out = B.tmp();
+    B.line(`${out} = call ptr @${sym}(ptr ${s0.name})`);
+    return host.own({ name: out, type: e.type });
+  }
+  if (e.fn === "stream.childIsPaused") {
+    const s0 = host.emitExpr(e.args[0]!);
+    host.declare(`declare zeroext i1 @scr_child_stream_is_paused(ptr)`);
+    const out = B.tmp();
+    B.line(`${out} = call zeroext i1 @scr_child_stream_is_paused(ptr ${s0.name})`);
+    return { name: out, type: e.type };
+  }
+  if (e.fn === "stream.childFlowing") {
+    // `boolean | null` over the runtime's answer: 0 false, 1 true, -1 null.
+    if (e.type.kind !== "union")
+      throw new InternalCompilerError(`llvm emitter bug: ${e.fn} result is not a union`);
+    const def = host.unionsById.get(e.type.unionId);
+    const boolTag = def ? def.arms.findIndex((a) => a.kind === "bool") : -1;
+    const nullTag = def ? def.arms.findIndex((a) => a.kind === "nullT") : -1;
+    if (boolTag < 0 || nullTag < 0)
+      throw new InternalCompilerError(`llvm emitter bug: ${e.fn} union lacks its arms`);
+    const s0 = host.emitExpr(e.args[0]!);
+    host.declare(`declare double @scr_child_stream_flowing(ptr)`);
+    const slot = B.slot();
+    B.entryAllocas.push(`${slot} = alloca ptr`);
+    const state = B.tmp();
+    B.line(`${state} = call double @scr_child_stream_flowing(ptr ${s0.name})`);
+    const known = B.tmp();
+    B.line(`${known} = fcmp oge double ${state}, 0.0`);
+    const lp = B.newLabel("cf.p");
+    const la = B.newLabel("cf.a");
+    const lj = B.newLabel("cf.j");
+    B.condBr(known, lp, la);
+    B.startBlock(lp);
+    const flowing = B.tmp();
+    B.line(`${flowing} = fcmp one double ${state}, 0.0`);
+    B.line(
+      `store ptr ${host.unionNewOwned(e.type.unionId, boolTag, { name: flowing, type: BOOL })}, ptr ${slot}`,
+    );
+    B.br(lj);
+    B.startBlock(la);
+    B.line(`store ptr ${host.unitInstanceRef(e.type.unionId, nullTag)}, ptr ${slot}`);
+    B.br(lj);
+    B.startBlock(lj);
+    const t = B.tmp();
+    B.line(`${t} = load ptr, ptr ${slot}`);
+    return host.own({ name: t, type: e.type });
   }
   if (/^(readable|writable|duplex|transform|passthrough)\.(new|init)$/.test(e.fn)) {
     // Head args then flags then the PRESENT option callbacks in
@@ -499,10 +552,13 @@ export function emitStreamLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlV
     host.emitPendingCheck();
     return e.type.kind === "void" ? { name: "", type: e.type } : { name: t, type: e.type };
   }
-  if (e.fn === "writable.end") {
+  if (e.fn === "writable.end" || e.fn === "writable.endEcb") {
     // (recv, flags[, chunk][, encoding][, cb]) — flags: 1 bytes chunk, 2
     // string chunk, 8 dyn chunk (write first, Node's end(chunk)
     // decomposition), 16 an encoding after the dyn chunk, 4 callback.
+    // endEcb's callback MOVES into an error-first wrapper
+    // (scr_stream_ecb_wrap), whose adapter turns the runtime's ScrError
+    // (NULL = success) into the callback's Error | null argument.
     const flagsArg = e.args[1]!;
     if (flagsArg.kind !== "numLit")
       throw new InternalCompilerError("llvm emitter bug: writable.end flags not a literal");
@@ -522,6 +578,16 @@ export function emitStreamLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlV
     if (flags & 4) {
       host.toHeap(args[at]!);
       cbName = args[at]!.name;
+      if (e.fn === "writable.endEcb") {
+        const cbT = e.args[at]!.type;
+        if (cbT.kind !== "func")
+          throw new InternalCompilerError("llvm emitter bug: writable.endEcb callback not a func");
+        const adapter = host.fsRenameThunkFor(cbT);
+        host.declare(`declare ptr @scr_stream_ecb_wrap(ptr, ptr)`);
+        const wrapped = B.tmp();
+        B.line(`${wrapped} = call ptr @scr_stream_ecb_wrap(ptr ${cbName}, ptr @${adapter})`);
+        cbName = wrapped;
+      }
     }
     if (chunkD !== null) {
       // end(chunk, cb) writes with a null encoding argument (Node's end
@@ -573,6 +639,101 @@ export function emitStreamLibCall(host: LlvmEmitterContext, e: LibCallExpr): LlV
       return { name: b, type: e.type };
     }
     return { name: t, type: e.type };
+  }
+  if (e.fn === "stream.hookGetOr") {
+    // The instance's own hook (+1), or the class's prototype value when it
+    // has none. The runtime selects and owns the answer, so the fallback
+    // needs no branch of its own.
+    const nameArg = e.args[1]!;
+    if (nameArg.kind !== "strLit")
+      throw new InternalCompilerError("llvm emitter bug: stream.hookGetOr name not a literal");
+    const recv = host.emitExpr(e.args[0]!);
+    const fallback = host.emitExpr(e.args[2]!);
+    host.toFrame(fallback); // the runtime owns the fallback and answers it
+    const keyLen = Buffer.byteLength(nameArg.value, "utf8");
+    host.declare(`declare ptr @scr_stream_hook_get(ptr, ptr, ${host.sizeType}, ptr, ptr)`);
+    const t = B.tmp();
+    B.line(
+      `${t} = call ptr @scr_stream_hook_get(ptr ${recv.name}, ptr ${host.cstr(nameArg.value)}, ${host.sizeType} ${keyLen}, ptr ${fallback.name}, ptr null)`,
+    );
+    host.emitPendingCheck();
+    return host.own({ name: t, type: e.type });
+  }
+  if (e.fn === "stream.hookHas") {
+    // Whether the instance holds an own hook: no getter runs.
+    const nameArg = e.args[1]!;
+    if (nameArg.kind !== "strLit")
+      throw new InternalCompilerError("llvm emitter bug: stream.hookHas name not a literal");
+    const recv = host.emitExpr(e.args[0]!);
+    const keyLen = Buffer.byteLength(nameArg.value, "utf8");
+    host.declare(`declare ptr @scr_stream_hook_get(ptr, ptr, ${host.sizeType}, ptr, ptr)`);
+    const slot = B.slot();
+    B.entryAllocas.push(`${slot} = alloca i1`);
+    const ignored = B.tmp();
+    B.line(
+      `${ignored} = call ptr @scr_stream_hook_get(ptr ${recv.name}, ptr ${host.cstr(nameArg.value)}, ${host.sizeType} ${keyLen}, ptr null, ptr ${slot})`,
+    );
+    const t = B.tmp();
+    B.line(`${t} = load i1, ptr ${slot}`);
+    return { name: t, type: e.type };
+  }
+  if (e.fn === "stream.hookEnumerable") {
+    // Whether the instance's own hook is enumerable: the descriptor's
+    // flag, not merely the hook's presence.
+    const nameArg = e.args[1]!;
+    if (nameArg.kind !== "strLit")
+      throw new InternalCompilerError("llvm emitter bug: stream.hookEnumerable name not a literal");
+    const recv = host.emitExpr(e.args[0]!);
+    const keyLen = Buffer.byteLength(nameArg.value, "utf8");
+    host.declare(`declare zeroext i1 @scr_stream_hook_enumerable(ptr, ptr, ${host.sizeType})`);
+    const t = B.tmp();
+    B.line(
+      `${t} = call zeroext i1 @scr_stream_hook_enumerable(ptr ${recv.name}, ptr ${host.cstr(nameArg.value)}, ${host.sizeType} ${keyLen})`,
+    );
+    return { name: t, type: e.type };
+  }
+  if (e.fn === "stream.hookDelete") {
+    const nameArg = e.args[1]!;
+    if (nameArg.kind !== "strLit")
+      throw new InternalCompilerError("llvm emitter bug: stream.hookDelete name not a literal");
+    const recv = host.emitExpr(e.args[0]!);
+    const keyLen = Buffer.byteLength(nameArg.value, "utf8");
+    host.declare(`declare zeroext i1 @scr_stream_hook_delete(ptr, ptr, ${host.sizeType})`);
+    const t = B.tmp();
+    B.line(
+      `${t} = call zeroext i1 @scr_stream_hook_delete(ptr ${recv.name}, ptr ${host.cstr(nameArg.value)}, ${host.sizeType} ${keyLen})`,
+    );
+    return { name: t, type: e.type };
+  }
+  if (e.fn === "stream.setHookValue") {
+    // A statically lowered constructor option hook stored as the instance's
+    // own callable property; the runtime retains the value.
+    const nameArg = e.args[1]!;
+    if (nameArg.kind !== "strLit")
+      throw new InternalCompilerError("llvm emitter bug: stream.setHookValue name not a literal");
+    const recv = host.emitExpr(e.args[0]!);
+    const value = host.emitExpr(e.args[2]!);
+    const keyLen = Buffer.byteLength(nameArg.value, "utf8");
+    host.declare(`declare void @scr_stream_set_hook_value(ptr, ptr, ${host.sizeType}, ptr)`);
+    B.line(
+      `call void @scr_stream_set_hook_value(ptr ${recv.name}, ptr ${host.cstr(nameArg.value)}, ${host.sizeType} ${keyLen}, ptr ${value.name})`,
+    );
+    return { name: "", type: e.type };
+  }
+  if (e.fn === "stream.setHookShadow") {
+    // A method-shorthand option's function value stored as the instance's own
+    // callable property; dispatch keeps the constructor's typed callback.
+    const nameArg = e.args[1]!;
+    if (nameArg.kind !== "strLit")
+      throw new InternalCompilerError("llvm emitter bug: stream.setHookShadow name not a literal");
+    const recv = host.emitExpr(e.args[0]!);
+    const value = host.emitExpr(e.args[2]!);
+    const keyLen = Buffer.byteLength(nameArg.value, "utf8");
+    host.declare(`declare void @scr_stream_set_hook_shadow(ptr, ptr, ${host.sizeType}, ptr)`);
+    B.line(
+      `call void @scr_stream_set_hook_shadow(ptr ${recv.name}, ptr ${host.cstr(nameArg.value)}, ${host.sizeType} ${keyLen}, ptr ${value.name})`,
+    );
+    return { name: "", type: e.type };
   }
   if (e.fn === "stream.errored") {
     // +1 error or NULL → the `Error | null` union.

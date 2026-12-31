@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import {
   analyze,
   compile,
@@ -19,8 +19,17 @@ import { F64, VOID, type IrModule } from "../../packages/compiler/src/ir/ir.js";
 import { numLit } from "../../packages/compiler/src/ir/build.js";
 import { validatorCases } from "./self-hosting-validator-cases.js";
 
+// The self-hosted serializer compiles a 3,000+ statement program with the
+// LLVM backend, then runs a dozen Node-oracle and native round trips. On a
+// loaded pooled runner that has outlasted vitest's shared 300 s default (one
+// observed run timed out mid-flight at exactly 300000 ms), so this file is
+// its own hang detector at about twice the longest green run.
+const SERIALIZATION_TIMEOUT_MS = 900_000;
+vi.setConfig({ testTimeout: SERIALIZATION_TIMEOUT_MS });
+
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const entry = join(root, "tests/fixtures/self-hosting/serialize.ts");
+const externalEntry = join(root, "tests/fixtures/self-hosting/external-ir.ts");
 const runOptions = { cwd: root, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 };
 
 function numericModule(): IrModule {
@@ -84,6 +93,16 @@ test("the production IR serialization and validation pipeline lowers entirely st
   expect(coverage.stats.statementsTotal).toBeGreaterThan(3000);
   expect(coverage.stats.statementsFailed).toBe(0);
   expect(coverage.stats.functionsSkipped).toBe(0);
+});
+
+test("the external envelope parser lowers entirely statically", () => {
+  const { coverage } = analyze(externalEntry, {});
+  expect(coverage.preflightFailed).toBe(false);
+  expect(coverage.stats.statementsFailed).toBe(0);
+  expect(coverage.stats.functionsSkipped).toBe(0);
+  expect(coverage.unreached?.stats.statementsTotal ?? 0).toBeGreaterThan(4000);
+  expect(coverage.unreached?.stats.statementsFailed ?? 0).toBe(0);
+  expect(coverage.unreached?.stats.functionsSkipped ?? 0).toBe(0);
 });
 
 for (const backend of ["llvm"] as const) {

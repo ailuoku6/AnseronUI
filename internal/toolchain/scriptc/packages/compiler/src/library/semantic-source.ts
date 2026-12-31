@@ -1,3 +1,7 @@
+/*
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
+ */
 import { InternalCompilerError } from "../errors.js";
 import { createHash } from "node:crypto";
 import { parseSDKSource } from "../frontend/ts7/sdk-source.js";

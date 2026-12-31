@@ -1,4 +1,5 @@
 import { packageNameOfSpecifier } from "./workspace-registry.js";
+import { isImportFence } from "./import-fences.js";
 import { npmStaticRefusalDiag, type ScrDiagnostic } from "../diagnostics/diagnostic.js";
 import type { AnalyzeOptions, AnalyzeResult } from "../compile-types.js";
 import { loadFfiProfile, type FfiProfile } from "../ffi/ffi-manifest.js";
@@ -7,13 +8,15 @@ import type { Frontend, FrontendFactory } from "./pipeline.js";
 import type { LowerResult } from "./lowering/lowerer.js";
 import { resolveBareModule } from "./resolve.js";
 import { readProjectConfig } from "../project-config.js";
-import type { NodeIslandSet } from "../node-islands/boundary.js";
+import { type NodeIslandSet, nodeIslandSet } from "../node-islands/boundary.js";
 import { packageDirOf } from "../node-islands/origin.js";
+import { checkPackageMarks, commandLinePackageMarks } from "../node-islands/package-marks.js";
 import { nodeIslandPolicy } from "../node-islands/policy.js";
 import { buildNodeIslandReport, reportIslandSet } from "../node-islands/report.js";
 import { hasNodeIslandFindings } from "../node-islands/summary.js";
 import { outsideGraphIslands } from "../node-islands/graph-islands.js";
 import { growIslandSet, type IslandGrowthContext } from "../node-islands/growth.js";
+import { checkContracts } from "../contracts/check.js";
 
 /** Analysis without codegen: how much of the program compiles statically.
  * Unlike compile(), lowering diagnostics are data here, not failure. */
@@ -47,9 +50,11 @@ export function analyzeWithFrontend(
   // The first load keeps the whole program, as a build's first load does: the
   // island report classifies every package from it (executable/prepare.ts's
   // decideNodeIslands), including a package the policy forces into Node.
-  const policy = nodeIslandPolicy(readProjectConfig(entryPath), opts.nodeIslands);
+  const policy = nodeIslandPolicy(readProjectConfig(entryPath), opts.nodeIslands, entryPath);
   const fe = createFrontend(entryPath, opts.npmStatic, opts.externalTypes, undefined, {
     nodeIslands: true,
+    ...(opts.define !== undefined ? { define: opts.define } : {}),
+    ...(opts.strict === true ? { strict: true } : {}),
   });
   // The reload lowering may run on, once the island set is known (see
   // lowerFrontend): null when the first load already excludes every island.
@@ -62,12 +67,39 @@ export function analyzeWithFrontend(
       functionsSkipped: 0,
     };
 
+    // A refused package the auto policy islands on a build's first load is
+    // not a coverage blocker: the build runs it in Node (executable/
+    // prepare.ts refusalIslands), and the island section below reports it
+    // with the class classifyRefusal gives. Only the refusals the build
+    // keeps fatal stay SC2013 here.
+    // The same installed-directory check prepare.ts applies before it
+    // islands a refusal: a package Node cannot resolve from the import site
+    // has nothing to island, so its refusal stays fatal.
+    const installedDirOf = (fromFile: string, name: string): string | null => {
+      const js =
+        resolveBareModule(fromFile, name, "js-only") ??
+        resolveBareModule(fromFile, name, "js-only", "require");
+      if (js === null) return null;
+      return packageDirOf(js.typesFile)?.dir ?? js.workspaceDir ?? null;
+    };
+    const islandedRefusal = (entry: { package: string; status: string }): boolean => {
+      if (
+        policy.mode !== "auto" ||
+        entry.status !== "refused" ||
+        policy.forcedNative.has(entry.package) ||
+        policy.unloaded.has(entry.package)
+      )
+        return false;
+      const site = fe.npmImportSites.get(entry.package);
+      return site !== undefined && installedDirOf(site.file, entry.package) !== null;
+    };
     const preflight = [
       ...fe.preflight,
       ...fe.npmStatic
         .filter(
           (entry) =>
             entry.status === "refused" &&
+            !islandedRefusal(entry) &&
             !Object.keys(opts.externalTypes ?? {}).some(
               (specifier) => packageNameOfSpecifier(specifier) === entry.package,
             ),
@@ -89,8 +121,7 @@ export function analyzeWithFrontend(
     // tsc errors, config incompatibilities, circular imports — still stops
     // at preflight (no trustworthy program to lower). Builds are unchanged:
     // compile() fails on every preflight diagnostic exactly as before.
-    const IMPORT_FENCES = new Set(["SC1010", "SC1012", "SC1013", "SC1014", "SC1015", "SC2013"]);
-    if (preflight.some((d) => !IMPORT_FENCES.has(d.code))) {
+    if (preflight.some((d) => !isImportFence(d.code))) {
       return {
         coverage: {
           file: entryPath,
@@ -127,6 +158,31 @@ export function analyzeWithFrontend(
     // One scan of the program decides every island question below: the
     // lowering's set, the graph-proven growth of it, and the final report.
     const scan = fe.nodeIslandScan?.({ userJs: policy.strictUserJs });
+    // A --native or --npm-static mark a build refuses
+    // (node-islands/package-marks.ts) is reported here too, instead of a
+    // program the build stops on. A --npm-static name the program does not
+    // load selects nothing: it is not listed as a compiled package.
+    const marks =
+      scan === undefined
+        ? null
+        : checkPackageMarks(entryPath, commandLinePackageMarks(policy, opts.npmStatic), scan);
+    if (marks !== null && marks.problems.length > 0) {
+      return {
+        coverage: {
+          file: entryPath,
+          stats: emptyStats,
+          diagnostics: marks.problems,
+          preflightFailed: true,
+        },
+        sourceTexts: fe.sourceTexts(),
+      };
+    }
+    const compiledPackages =
+      marks === null || marks.unloaded.size === 0
+        ? fe.npmStatic
+        : fe.npmStatic.filter(
+            (entry) => entry.status !== "static" || !marks.unloaded.has(entry.package),
+          );
     const lowerIslands =
       scan === undefined
         ? null
@@ -142,10 +198,12 @@ export function analyzeWithFrontend(
             (name) => refused.has(name) || policy.forcedNode.has(name),
             (name) => islandPackageDir(fe, entryPath, name),
           );
-    // Coverage is whole-program by design: builds stop at what the entry
+    // Coverage is whole-program by default: builds stop at what the entry
     // reaches, but the analysis additionally lowers the unreached remainder
     // (throwaway) so the report covers everything the source declares — with
-    // the unreached share in its own group.
+    // the unreached share in its own group. `--coverage=reached` skips that
+    // pass, which is what made the analysis of large programs run out of
+    // memory; its report covers the entry path and says so.
     // The frontend lowering runs on. A package the first load compiled but a
     // build islands is not part of the compiled program: the reload's
     // islandPackages keeps its implementation out of the graph and types its
@@ -165,6 +223,10 @@ export function analyzeWithFrontend(
         lowerLoad.fe = createFrontend(entryPath, opts.npmStatic, opts.externalTypes, undefined, {
           nodeIslands: true,
           islandPackages: new Set(packages),
+          // The reload re-reads the program: the define values still decide
+          // its branches, so the coverage report sees what the build compiles.
+          ...(opts.define !== undefined ? { define: opts.define } : {}),
+          ...(opts.strict === true ? { strict: true } : {}),
         });
         lowerLoad.key = key;
       }
@@ -174,6 +236,7 @@ export function analyzeWithFrontend(
       const islandsActive = islands !== null && islands.packages.size > 0;
       return lowerFrontend(islands).lower({
         coverage: true,
+        ...(opts.coverage === "reached" ? { coverageRemainder: false } : {}),
         targetPlatform: buildPlatform,
         ...(islandsActive ? { nodeIslands: islands } : {}),
         ...(ffi !== null ? { ffiImports: ffi.functions } : {}),
@@ -208,7 +271,7 @@ export function analyzeWithFrontend(
     if (proven !== null) {
       const packages = new Map(lowerIslands?.packages ?? []);
       for (const [name, island] of proven) packages.set(name, island);
-      lowerIslandsLocal = { packages, modules: lowerIslands?.modules ?? new Map() };
+      lowerIslandsLocal = nodeIslandSet(packages, lowerIslands?.modules ?? new Map());
     }
     let lowered = lowerWith(lowerIslandsLocal);
     // A package whose own module refused or fenced runs in a Node island in
@@ -251,9 +314,22 @@ export function analyzeWithFrontend(
       if (grown === null) break;
       growthReasons.push(...lowered.diagnostics);
       growthFences.push(...lowered.runtimeFences);
-      lowerIslandsLocal = { packages: grown, modules: known.modules };
+      lowerIslandsLocal = nodeIslandSet(grown, known.modules);
       lowered = lowerWith(lowerIslandsLocal);
     }
+    const sourceTexts =
+      lowerLoad.fe === null
+        ? fe.sourceTexts()
+        : new Map([...fe.sourceTexts(), ...lowerLoad.fe.sourceTexts()]);
+    // A build rejects a program whose written contracts do not hold
+    // (contracts/check.ts): a NoThrow function that reaches a throwing
+    // operation, including one whose parameter a possibly-missing argument
+    // widened. Coverage reports the same diagnostics as blockers, so a
+    // coverage gate never passes a program a build would refuse.
+    const contractDiagnostics: ScrDiagnostic[] =
+      lowered.module !== null && lowered.contracts !== undefined
+        ? checkContracts(lowered.module, lowered.contracts, sourceTexts).diagnostics
+        : [];
     const provenance = provenanceSources();
     const islandReport =
       scan === undefined
@@ -276,6 +352,19 @@ export function analyzeWithFrontend(
           });
     const nodeIslands =
       islandReport !== null && hasNodeIslandFindings(islandReport) ? islandReport : null;
+    // The lowering names every deferred runtime fence as an SC6015 warning so
+    // a build log shows the statements that throw when they run. Coverage
+    // already lists those sites under "deferred to runtime", so the warning
+    // would name the same site twice — and, as a divergence, it would make
+    // --fail-on=divergences fail on a program that builds. Keep the SC6015
+    // warnings coverage alone reports (a TypeScript statement that throws
+    // when it runs); drop the ones a runtime fence already names.
+    const fenceSites = new Set(
+      lowered.runtimeFences.map((d) => `${d.loc.file}\u0000${d.loc.start}`),
+    );
+    const divergences = lowered.divergences?.filter(
+      (d) => d.code !== "SC6015" || !fenceSites.has(`${d.loc.file}\u0000${d.loc.start}`),
+    );
     return {
       coverage: {
         file: entryPath,
@@ -285,13 +374,21 @@ export function analyzeWithFrontend(
         // which the report groups with these).
         // --strict-user-js: R2 constructs in user JavaScript are blockers
         // (SC8101–SC8105), as scope B's builds will make them errors.
-        diagnostics: [...preflight, ...lowered.diagnostics, ...(nodeIslands?.userJs ?? [])],
+        diagnostics: [
+          ...preflight,
+          ...lowered.diagnostics,
+          ...contractDiagnostics,
+          ...(nodeIslands?.userJs ?? []),
+        ],
         ...(lowered.runtimeFences.length > 0 ? { runtimeFences: lowered.runtimeFences } : {}),
-        ...(lowered.divergences !== undefined ? { divergences: lowered.divergences } : {}),
+        ...(divergences !== undefined && divergences.length > 0 ? { divergences } : {}),
         ...(lowered.performance !== undefined ? { performance: lowered.performance } : {}),
+        ...(lowered.strictDynamic !== undefined ? { strictDynamic: lowered.strictDynamic } : {}),
         ...(lowered.dynamicSlots !== undefined ? { dynamicSlots: lowered.dynamicSlots } : {}),
+        ...(lowered.typeClaims !== undefined ? { typeClaims: lowered.typeClaims } : {}),
         ...(lowered.unreached ? { unreached: lowered.unreached } : {}),
-        ...(fe.npmStatic.length > 0 ? { npmStatic: fe.npmStatic } : {}),
+        ...(opts.coverage === "reached" ? { reachedOnly: true } : {}),
+        ...(compiledPackages.length > 0 ? { npmStatic: compiledPackages } : {}),
         // --provenance-sources: the per-package attribution inputs (the
         // report aggregates statsByFile under each package's source dir).
         ...(provenance !== null ? { provenance } : {}),
@@ -302,12 +399,10 @@ export function analyzeWithFrontend(
         ...(nodeIslands !== null ? { nodeIslands } : {}),
         preflightFailed: false,
       },
-      // The island reload's files are a subset of the first load's; merging
-      // keeps both loads' texts for whatever a diagnostic names.
-      sourceTexts:
-        lowerLoad.fe === null
-          ? fe.sourceTexts()
-          : new Map([...fe.sourceTexts(), ...lowerLoad.fe.sourceTexts()]),
+      // The island reload's files are a subset of the first load's; source
+      // texts merge both loads for whatever a diagnostic names.
+      sourceTexts,
+      ...(lowered.widthCopies !== undefined ? { widthCopies: lowered.widthCopies } : {}),
     };
   } finally {
     lowerLoad.fe?.dispose();

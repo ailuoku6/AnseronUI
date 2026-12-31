@@ -114,12 +114,13 @@ class TransactionSurface {
           updateStyle(layout, host); tx.layoutDirty = true; tx.candidates.add(id);
         } else if (mutation.type === "Patch") {
           const record = this.edit(id), old = record.host;
-          const style = { ...old.style, ...mutation.styleSet };
+          // Use a dictionary so scriptc can remove keys selected at runtime.
+          const style: Record<string, unknown> = { ...old.style, ...mutation.styleSet };
           for (const key of mutation.styleUnset) {
             if (key in mutation.styleSet || !(key in old.style)) throw new Error("INVALID_STYLE_UNSET");
-            delete (style as { [key: string]: unknown })[key];
+            delete style[key];
           }
-          const host = { ...old, props: patchProps(old.props, mutation.propsSet, mutation.propsUnset), style, events: mutation.events ?? old.events };
+          const host = { ...old, props: patchProps(old.props, mutation.propsSet, mutation.propsUnset), style: style as RenderNode["style"], events: mutation.events ?? old.events };
           record.host = host;
           if (layoutKey(old) !== layoutKey(host)) { updateStyle(record.layout, host); tx.layoutDirty = true; }
           if (isMeasured(host.kind) && measureKey(id, host.kind, textContent(old), old.style.fontSize ?? 16, 0, old.props) !== measureKey(id, host.kind, textContent(host), host.style.fontSize ?? 16, 0, host.props)) {

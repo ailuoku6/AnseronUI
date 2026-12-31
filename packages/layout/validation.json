@@ -1,5 +1,5 @@
 {
-  "compiler": "0.4.8",
+  "compiler": "0.6.0",
   "platform": "darwin-arm64",
   "probes": [
     {
@@ -31,7 +31,7 @@
     "wasiExecuted": true,
     "passed": true
   },
-  "date": "2026-11-07",
+  "date": "2026-12-30",
   "upstream": {
     "repository": "https://github.com/beorn/flexily",
     "version": "0.8.5",
@@ -39,10 +39,10 @@
     "license": "MIT"
   },
   "toolchain": {
-    "scriptc": "0.4.8",
-    "@scriptc/llvm-darwin-arm64": "0.4.8",
-    "@scriptc/runtime-darwin-arm64": "0.4.8",
-    "@scriptc/runtime-wasm32-wasi": "0.4.8"
+    "scriptc": "0.6.0",
+    "@scriptc/llvm-darwin-arm64": "0.6.0",
+    "@scriptc/runtime-darwin-arm64": "0.6.0",
+    "@scriptc/runtime-wasm32-wasi": "0.6.0"
   },
   "static_executable_flags": [
     "--tier",

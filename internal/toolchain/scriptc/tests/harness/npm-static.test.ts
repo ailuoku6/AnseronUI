@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -14,7 +15,8 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { beforeEach, describe, expect, test } from "vitest";
 import { analyze, compile } from "@scriptc/compiler";
-import { skipUnownedTest } from "./shard.js";
+import { icuAvailable } from "./icu.js";
+import { skipUnownedTest, suiteCosts } from "./shard.js";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = join(import.meta.dirname, "../..");
@@ -23,18 +25,15 @@ const pilotRoot = join(fixturesRoot, "npm-static");
 const cacheDir = join(repoRoot, "node_modules/.cache/scriptc-tests");
 const sanitize = process.env["SCRIPTC_SAN"] === "1";
 /* Sanitized builds of the published Effect pilots alone take 290 to 330 s on a 16-vCPU host, most of it in
- * the sanitized native link: near or past the suite's 300 s default. */
+ * the sanitized native link: near or past the suite's 300 s default. A plain
+ * build measured 213 s on a green runner, which leaves too little margin
+ * under that default when the shard is loaded. */
 // The shape overlay (SCRIPTC_SHAPE_OVERLAY=1, validation runs) analyzes the
 // program and may lower it a second time without the overlay.
 const effectBuildTimeout =
-  sanitize || process.env["SCRIPTC_SHAPE_OVERLAY"] === "1" ? 900_000 : undefined;
+  sanitize || process.env["SCRIPTC_SHAPE_OVERLAY"] === "1" ? 900_000 : 600_000;
 // Measured milliseconds per test on a CI runner (scripts/ci-test-costs.mjs).
-const testCosts = (
-  JSON.parse(readFileSync(new URL("./npm-static-costs.json", import.meta.url), "utf8")) as {
-    plain: Record<string, number>;
-    san: Record<string, number>;
-  }
-)[sanitize ? "san" : "plain"];
+const testCosts = suiteCosts(import.meta.filename);
 
 interface RunResult {
   stdout: Buffer;
@@ -190,6 +189,198 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     }
   });
 
+  // An untyped `on` override in a static package has no annotations that
+  // could become implicit type parameters: it must stay an ordinary method
+  // so direct subclass calls reach it, as Node's do.
+  test("an untyped on override in a static package answers direct calls", async () => {
+    const dir = mkdtempSync("/tmp/scriptc-emitter-on-override-");
+    try {
+      const pkg = join(dir, "node_modules", "emitter-auth");
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(
+        join(pkg, "package.json"),
+        JSON.stringify({
+          name: "emitter-auth",
+          version: "1.0.0",
+          main: "index.js",
+          types: "index.d.ts",
+        }),
+      );
+      writeFileSync(
+        join(pkg, "index.js"),
+        `const { EventEmitter } = require("node:events");
+class AuthEmitter extends EventEmitter {
+  on(event, listener) {
+    console.log("registered " + event);
+    return super.on(event, listener);
+  }
+}
+module.exports = { AuthEmitter };
+`,
+      );
+      writeFileSync(
+        join(pkg, "index.d.ts"),
+        'import { EventEmitter } from "node:events";\nexport declare class AuthEmitter extends EventEmitter {}\n',
+      );
+      const entry = join(dir, "main.mjs");
+      writeFileSync(
+        entry,
+        'import { AuthEmitter } from "emitter-auth";\nconst e = new AuthEmitter();\ne.on("x", () => console.log("received"));\ne.emit("x");\n',
+      );
+      const result = await compile(entry, {
+        backend: "llvm",
+        npmStatic: ["emitter-auth"],
+        nodeIslands: { mode: "off" },
+        sanitize,
+        outDir: join(dir, "out"),
+        outPath: join(dir, "program"),
+      });
+      if (!result.ok)
+        throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      const [reference, native] = await Promise.all([
+        runBinary(process.execPath, [entry]),
+        runBinary(result.binaryPath, []),
+      ]);
+      expect(reference.stdout.toString("utf8")).toBe("registered x\nreceived\n");
+      expect(native.stdout).toEqual(reference.stdout);
+      expect(comparableStderr(native.stderr)).toEqual(reference.stderr);
+      expect(native.exitCode).toEqual(reference.exitCode);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // The scriptc export condition points the compiled program at the code
+  // the package ships for it. Node.js has no such condition, so the same
+  // program loads the node branch there: the divergence is the point, and
+  // the native answer is asserted against the package's map directly.
+  test("the scriptc export condition selects its branch before node and default", async () => {
+    const dir = mkdtempSync("/tmp/scriptc-export-condition-");
+    try {
+      const pkg = join(dir, "node_modules", "platform-choice");
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(
+        join(pkg, "package.json"),
+        JSON.stringify({
+          name: "platform-choice",
+          version: "1.0.0",
+          type: "module",
+          // scriptc sits after node and default: it is still selected.
+          exports: {
+            ".": {
+              types: "./index.d.ts",
+              node: "./node.js",
+              default: "./default.js",
+              scriptc: "./scriptc.js",
+            },
+          },
+        }),
+      );
+      writeFileSync(join(pkg, "index.d.ts"), "export declare const value: string;\n");
+      for (const flavor of ["node", "default", "scriptc"])
+        writeFileSync(join(pkg, `${flavor}.js`), `export const value = "${flavor}";\n`);
+      const entry = join(dir, "main.mjs");
+      writeFileSync(entry, 'import { value } from "platform-choice";\nconsole.log(value);\n');
+      const result = await compile(entry, {
+        backend: "llvm",
+        npmStatic: ["platform-choice"],
+        sanitize,
+        outDir: join(dir, "out"),
+        outPath: join(dir, "program"),
+      });
+      if (!result.ok)
+        throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      const [reference, native] = await Promise.all([
+        runBinary(process.execPath, [entry]),
+        runBinary(result.binaryPath, []),
+      ]);
+      expect(reference.stdout.toString("utf8")).toBe("node\n");
+      expect(native.stdout.toString("utf8")).toBe("scriptc\n");
+      expect(native.exitCode).toBe(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // A tsconfig path that maps a name onto an opted-in package's JavaScript
+  // is a project edge of whichever program file spells it. The package
+  // ships no declarations, so only its JavaScript types the import, and
+  // that file joins the program as a root: named from the entry and from a
+  // module the entry imports alike.
+  test.each(["direct", "through a helper module"])(
+    "a path alias into an opted-in package compiles (%s)",
+    async (shape) => {
+      // macOS's /var is a link to /private/var: the compiler resolves the
+      // config's directory, so the fixture starts from its real path.
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "scriptc-alias-root-")));
+      try {
+        const pkg = join(dir, "node_modules", "rawpad");
+        mkdirSync(pkg, { recursive: true });
+        writeFileSync(
+          join(pkg, "package.json"),
+          JSON.stringify({ name: "rawpad", version: "1.0.0", type: "module", main: "./index.js" }),
+        );
+        writeFileSync(
+          join(pkg, "index.js"),
+          [
+            "/**",
+            " * @param {string} text",
+            " * @param {number} width",
+            " * @returns {string}",
+            " */",
+            "export function pad(text, width) {",
+            '  return text.padStart(width, ".");',
+            "}",
+            "",
+          ].join("\n"),
+        );
+        writeFileSync(
+          join(dir, "tsconfig.json"),
+          JSON.stringify({
+            compilerOptions: {
+              strict: true,
+              module: "nodenext",
+              moduleResolution: "nodenext",
+              paths: { padding: ["./node_modules/rawpad/index.js"] },
+            },
+          }),
+        );
+        writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }));
+        writeFileSync(
+          join(dir, "helper.ts"),
+          'import { pad } from "padding";\nexport const padded = (text: string): string => pad(text, 4);\n',
+        );
+        const entry = join(dir, "main.ts");
+        writeFileSync(
+          entry,
+          shape === "direct"
+            ? 'import { pad } from "padding";\nconsole.log(pad("a", 4));\n'
+            : 'import { padded } from "./helper.ts";\nconsole.log(padded("a"));\n',
+        );
+        const npmStatic = ["rawpad"];
+        const { coverage } = analyze(entry, { npmStatic });
+        expect(coverage.diagnostics.map((d) => `${d.code}: ${d.message}`)).toEqual([]);
+        expect(coverage.npmStatic).toEqual([{ package: "rawpad", status: "static" }]);
+        const outDir = join(dir, "out");
+        const result = await compile(entry, {
+          backend: "llvm",
+          npmStatic,
+          sanitize,
+          outDir,
+          outPath: join(outDir, "program"),
+        });
+        expect(result.ok).toBe(true);
+        if (!result.ok) return;
+        const run = await runBinary(result.binaryPath, []);
+        expect(run.stdout.toString("utf8")).toBe("...a\n");
+        expect(run.exitCode).toBe(0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+
   // A bare string that merely names a package is not a load. The type-only
   // reachability pass and the reexport planner over-approximate calls (any
   // call with a leading string literal is an edge), so a package named only
@@ -229,15 +420,12 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
         ].join("\n"),
       );
       const npmStatic = ["loaded-pkg", "named-only-pkg"];
-      // Both packages are plain static modules: the second is never loaded,
-      // so its classification may not depend on how the call above is read.
-      expect(
-        analyze(entry, { npmStatic }).coverage.npmStatic.toSorted((a, b) =>
-          a.package.localeCompare(b.package),
-        ),
-      ).toEqual([
+      // Both packages are plain static modules: the second is never loaded
+      // (the call above names it in a string, which is not an import), so
+      // the selection compiles nothing of it and the analysis does not list
+      // it as a compiled package.
+      expect(analyze(entry, { npmStatic }).coverage.npmStatic).toEqual([
         { package: "loaded-pkg", status: "static" },
-        { package: "named-only-pkg", status: "static" },
       ]);
       const outDir = join(dir, "out");
       const result = await compile(entry, {
@@ -263,6 +451,81 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
       expect(comparableStderr(native.stderr)).toEqual(reference.stderr);
       expect(native.stdout).toEqual(reference.stdout);
       expect(native.exitCode).toEqual(reference.exitCode);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // A package's dependency edge can sit behind a function-scoped require:
+  // fastify's logger-factory.js requires ./logger-pino.js inside
+  // createLogger, and only logger-pino.js requires pino at its top level.
+  // The lazy target is no part of the startup module order, so the
+  // dependency scan has to follow the source graph to it.
+  test("a lazily required module's packages are selected", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scriptc-lazy-require-"));
+    try {
+      const dep = join(dir, "node_modules", "lazy-dep");
+      mkdirSync(dep, { recursive: true });
+      writeFileSync(
+        join(dep, "package.json"),
+        JSON.stringify({
+          name: "lazy-dep",
+          version: "1.0.0",
+          type: "commonjs",
+          main: "./index.js",
+          types: "./index.d.ts",
+        }),
+      );
+      writeFileSync(join(dep, "index.js"), 'exports.tag = "dep";\n');
+      writeFileSync(join(dep, "index.d.ts"), "export declare const tag: string;\n");
+      const host = join(dir, "node_modules", "lazy-host");
+      mkdirSync(join(host, "lib"), { recursive: true });
+      writeFileSync(
+        join(host, "package.json"),
+        JSON.stringify({
+          name: "lazy-host",
+          version: "1.0.0",
+          type: "commonjs",
+          main: "./index.js",
+          types: "./index.d.ts",
+        }),
+      );
+      writeFileSync(join(host, "index.js"), "module.exports = require('./lib/factory.js');\n");
+      writeFileSync(join(host, "index.d.ts"), "export declare function tag(): string;\n");
+      writeFileSync(
+        join(host, "lib", "factory.js"),
+        "exports.tag = function tag() {\n" + "  return require('./pino-lite.js').tag()\n" + "};\n",
+      );
+      writeFileSync(
+        join(host, "lib", "pino-lite.js"),
+        "const dep = require('lazy-dep')\n" +
+          "exports.tag = function tag() { return dep.tag + '!' };\n",
+      );
+      const entry = join(dir, "main.ts");
+      writeFileSync(entry, 'import { tag } from "lazy-host";\nconsole.log(tag());\n');
+      const { coverage } = analyze(entry, { npmStatic: "lib" });
+      expect(coverage.npmStatic.toSorted((a, b) => a.package.localeCompare(b.package))).toEqual([
+        { package: "lazy-dep", status: "static" },
+        { package: "lazy-host", status: "static" },
+      ]);
+      expect(coverage.diagnostics).toHaveLength(0);
+      const outDir = join(dir, "out");
+      const result = await compile(entry, {
+        backend: "llvm",
+        npmStatic: "lib",
+        sanitize,
+        outDir,
+        outPath: join(outDir, "program"),
+      });
+      expect(result.ok).toBe(true);
+      if (!result.ok)
+        throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      const [reference, native] = await Promise.all([
+        runBinary(process.execPath, [entry]),
+        runBinary(result.binaryPath, []),
+      ]);
+      expect(native.stdout).toEqual(reference.stdout);
+      expect(native.stdout.toString()).toEqual("dep!\n");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -636,11 +899,6 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
       "exported binding",
     ],
     [
-      "exported mutable alias",
-      'let load = createLoader(import.meta.url); export { load as exported }; const path = load("node:path");',
-      "escapes",
-    ],
-    [
       "escaped mutable shorthand",
       'var load = createLoader(import.meta.url); const alias = { load }; const path = load("node:path");',
       "escapes",
@@ -680,6 +938,15 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
       'var load = createLoader(import.meta.url); load?.resolve("node:path"); const path = load("node:path");',
       "escapes",
     ],
+    // Bundlers that lazily initialize a shared module assign the loader into
+    // a hoisted var (`var load; … load = createRequire(import.meta.url)`).
+    // No declaration carries the value, so the build cannot anchor the
+    // loader's call sites.
+    [
+      "hoisted assignment",
+      'var load; function init() { load = createLoader(import.meta.url); } init(); const path = load("node:path");',
+      "escapes",
+    ],
     [
       "shadowed filename",
       'const __filename = "/tmp/other.js"; var load = createLoader(__filename); const path = load("node:path");',
@@ -713,6 +980,117 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     }
   });
 
+  // A chunk that exports its createRequire loader (a bundler's shared
+  // require) is link-time plumbing: importing modules reach the same
+  // binding, so their literal calls anchor at the exporting file and the
+  // package still compiles statically.
+  test.each(["llvm"] as const)(
+    "a package's exported createRequire loader stays static (%s)",
+    async (backend) => {
+      const dir = mkdtempSync(join(tmpdir(), "scriptc-module-loader-"));
+      try {
+        const pkg = join(dir, "node_modules/module-loader");
+        cpSync(join(pilotRoot, "node_modules/module-loader"), pkg, { recursive: true });
+        writeFileSync(
+          join(pkg, "chunk.js"),
+          'import { createRequire } from "node:module";\n' +
+            "let __require = createRequire(import.meta.url);\n" +
+            "export { __require as exported };\n",
+        );
+        writeFileSync(
+          join(pkg, "index.js"),
+          'import { exported as load } from "./chunk.js";\n' +
+            'const path = load("node:path");\n' +
+            'export function describe() { return path.join("a", "b"); }\n',
+        );
+        writeFileSync(join(dir, "package.json"), '{"type":"module"}\n');
+        cpSync(join(pilotRoot, "module-loader-cli.ts"), join(dir, "main.ts"));
+        const entry = join(dir, "main.ts");
+        const { coverage } = analyze(entry, { npmStatic: "auto" });
+        expect(coverage.npmStatic).toEqual([{ package: "module-loader", status: "static" }]);
+        expect(coverage.diagnostics).toHaveLength(0);
+        expect(coverage.runtimeFences ?? []).toHaveLength(0);
+        const outDir = join(
+          cacheDir,
+          "module-loader-exported",
+          sanitize ? "san" : "plain",
+          backend,
+        );
+        const result = await compile(entry, {
+          backend,
+          npmStatic: "auto",
+          sanitize,
+          outDir,
+          outPath: join(outDir, "program"),
+        });
+        if (!result.ok)
+          throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+        const [nodeRes, nativeRes] = await Promise.all([
+          runBinary(process.execPath, [entry]),
+          runBinary(result.binaryPath, []),
+        ]);
+        expect(nativeRes.stdout).toEqual(nodeRes.stdout);
+        expect(comparableStderr(nativeRes.stderr)).toEqual(nodeRes.stderr);
+        expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  // yargs-parser's spelling: the loader comes from the conditional fold and
+  // a `typeof` guard reads it before a literal call. The probe observes only
+  // the loader's type (a function under Node and in the lowered form), so it
+  // does not hide the call sites and the package compiles statically.
+  test.each(["llvm"] as const)(
+    "a package's typeof guard keeps createRequire static (%s)",
+    async (backend) => {
+      const dir = mkdtempSync(join(tmpdir(), "scriptc-module-loader-"));
+      try {
+        const pkg = join(dir, "node_modules/module-loader");
+        cpSync(join(pilotRoot, "node_modules/module-loader"), pkg, { recursive: true });
+        writeFileSync(
+          join(pkg, "index.js"),
+          'import { createRequire } from "node:module";\n' +
+            "const require = createRequire ? createRequire(import.meta.url) : undefined;\n" +
+            "export function loaderType() { return typeof require; }\n" +
+            'export function describe() { return require("./config.json").port; }\n',
+        );
+        writeFileSync(
+          join(pkg, "index.d.ts"),
+          "export declare function loaderType(): string;\n" +
+            "export declare function describe(): number;\n",
+        );
+        writeFileSync(join(dir, "package.json"), '{"type":"module"}\n');
+        cpSync(join(pilotRoot, "module-loader-cli.ts"), join(dir, "main.ts"));
+        const entry = join(dir, "main.ts");
+        const { coverage } = analyze(entry, { npmStatic: "auto" });
+        expect(coverage.npmStatic).toEqual([{ package: "module-loader", status: "static" }]);
+        expect(coverage.diagnostics).toHaveLength(0);
+        expect(coverage.runtimeFences ?? []).toHaveLength(0);
+        const outDir = join(cacheDir, "module-loader-typeof", sanitize ? "san" : "plain", backend);
+        const result = await compile(entry, {
+          backend,
+          npmStatic: "auto",
+          sanitize,
+          outDir,
+          outPath: join(outDir, "program"),
+        });
+        if (!result.ok)
+          throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+        const [nodeRes, nativeRes] = await Promise.all([
+          runBinary(process.execPath, [entry]),
+          runBinary(result.binaryPath, []),
+        ]);
+        expect(nativeRes.stdout).toEqual(nodeRes.stdout);
+        expect(comparableStderr(nativeRes.stderr)).toEqual(nodeRes.stderr);
+        expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   // The package builds its word segmenter at module load. Word segmentation
   // lowers to ICU now, so nothing fences: the package compiles into the
   // program itself (no Node island) and splits words as Node does. The ICU
@@ -741,9 +1119,10 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
   });
 
   test.each([
-    'import { Console as Logger } from "node:console"; new Logger({ stdout: process.stdout }).dir(1);',
-    'import * as output from "console"; new output.Console(process.stdout).table([1, 2]);',
-    'import { trace } from "node:console"; trace("here");',
+    'import { Console as Logger } from "node:console"; new Logger({ stdout: process.stdout }).dir(1, { colors: true });',
+    'import * as output from "console"; new output.Console(process.stdout).dir(1, { colors: true });',
+    'import { Console } from "node:console"; new Console({ stdout: process.stdout }).dir(1, { colors: true });',
+    'import { assert } from "node:console"; declare const message: unknown; assert(false, message);',
   ])("unsupported console members retain a use-site diagnostic: %s", (source) => {
     const dir = mkdtempSync(join(tmpdir(), "scriptc-console-import-"));
     try {
@@ -807,6 +1186,42 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
         runBinary(result.binaryPath, []),
       ]);
       expect(reference.stdout.toString()).toBe("base:inherited\nbase:own\ntrue\nsecond:detached\n");
+      expect(native.stdout).toEqual(reference.stdout);
+      expect(comparableStderr(native.stderr)).toEqual(reference.stderr);
+      expect(native.exitCode).toBe(reference.exitCode);
+    },
+  );
+
+  test.each(["release", "dev"] as const)(
+    "unchecked JSDoc class fields of a package dependency compile and run (%s)",
+    async (optimization) => {
+      // Package JavaScript is compiled but not type-checked (tsc's
+      // maxNodeModuleJsDepth of 0), so a class field that carries a JSDoc
+      // type and no initializer, as svelte 4's internal/dev.js declares its
+      // $$prop_def family, does not stop the build; the module's values still
+      // answer Node's.
+      const entry = join(pilotRoot, "jsdoc-unchecked-fields-cli.ts");
+      const outDir = join(
+        cacheDir,
+        `jsdoc-unchecked-fields-${optimization}-${sanitize ? "san" : "plain"}`,
+      );
+      const result = await compile(entry, {
+        backend: "llvm",
+        npmStatic: ["jsdoc-unchecked-fields"],
+        sanitize,
+        optimization,
+        outDir,
+        outPath: join(outDir, "program"),
+      });
+      if (!result.ok)
+        throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      const [reference, native] = await Promise.all([
+        runBinary(process.execPath, [entry]),
+        runBinary(result.binaryPath, []),
+      ]);
+      expect(reference.stdout.toString()).toBe(
+        "widget:a\nwidget:a|undefined|true|true|props_def,slot_def,name\n",
+      );
       expect(native.stdout).toEqual(reference.stdout);
       expect(comparableStderr(native.stderr)).toEqual(reference.stderr);
       expect(native.exitCode).toBe(reference.exitCode);
@@ -1081,6 +1496,19 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     );
   }, 120_000);
 
+  test("an untyped package calls a callback back as the callback declares it", async () => {
+    // The package function is compiled for the callback type it is handed,
+    // a slot's function type the package never wrote.
+    const entry = join(pilotRoot, "callback-caller-cli.ts");
+    const binary = await buildStatic(entry, ["callback-caller"]);
+    const [nodeRes, nativeRes] = await Promise.all([
+      runBinary("node", [entry]),
+      runBinary(binary, []),
+    ]);
+    expect(nativeRes.stdout.toString("utf8")).toBe(nodeRes.stdout.toString("utf8"));
+    expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
+  }, 180_000);
+
   test("a named package's untyped dependency compiles with it", () => {
     const { coverage } = analyze(join(pilotRoot, "twinned-cli.ts"), { npmStatic: ["twinned"] });
     expect(coverage.npmStatic).toContainEqual({ package: "ms", status: "static" });
@@ -1105,6 +1533,25 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
 
   test("type-only imports select no package", async () => {
     const entry = join(pilotRoot, "type-only-cli.ts");
+    const { coverage } = analyze(entry);
+    expect(coverage.npmStatic ?? []).toEqual([]);
+    expect(coverage.preflightFailed).toBe(false);
+    expect(coverage.diagnostics).toEqual([]);
+    const binary = await buildStatic(entry, []);
+    const [nodeRes, nativeRes] = await Promise.all([
+      runBinary("node", [entry]),
+      runBinary(binary, []),
+    ]);
+    expect(nativeRes.stdout.toString("utf8")).toBe(nodeRes.stdout.toString("utf8"));
+    expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
+  }, 180_000);
+
+  // A member read on a value typed by a declarations-only package is a read of
+  // data the program holds, not a crossing into a package implementation:
+  // typedbag's interface extends a stdlib type, so the value parses at the
+  // checked-dynamic tier and the read has a representation.
+  test("member reads on a declared data shape need no package", async () => {
+    const entry = join(pilotRoot, "typedbag-cli.ts");
     const { coverage } = analyze(entry);
     expect(coverage.npmStatic ?? []).toEqual([]);
     expect(coverage.preflightFailed).toBe(false);
@@ -1255,26 +1702,42 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
   }, 180_000);
 
-  // Ineligible packages remain declaration-only during analysis and receive
-  // a refusal, while eligible dependencies can still be analyzed natively.
-  test("an ineligible untyped package is refused alongside a compiled dependency", () => {
-    const { coverage } = analyze(join(pilotRoot, "typegap-mix.ts"), {
-      npmStatic: ["escape-string-regexp"],
-    });
-    expect(coverage.preflightFailed).toBe(false);
-    expect(coverage.npmStatic).toEqual([
-      {
-        package: "typegapped",
-        status: "refused",
-        detail: "it ships no own .d.ts declaration surface",
-        hint: "to compile it anyway, name it with --npm-static=typegapped (or --npm-static=typegapped... to include its dependencies)",
-      },
+  // A package that is not compiled is typed the same whether or not another
+  // package compiles beside it: typegapped ships no declarations, so its
+  // import is the implicit-any error and the package refusal in both
+  // programs, and its JavaScript (which does not typecheck) is in neither.
+  test("an untyped package is reported the same beside a compiled dependency", () => {
+    const refused = {
+      package: "typegapped",
+      status: "refused",
+      detail: "it ships no own .d.ts declaration surface",
+      hint: "to compile it anyway, name it with --npm-static=typegapped (or --npm-static=typegapped... to include its dependencies)",
+    };
+    const about = (entry: string, npmStatic: string[]) => {
+      const { coverage } = analyze(join(pilotRoot, entry), { npmStatic });
+      return {
+        preflightFailed: coverage.preflightFailed,
+        statuses: coverage.npmStatic,
+        diagnostics: coverage.diagnostics.map((d) => [
+          d.code,
+          d.message.replace(/'[^']*node_modules/, "'node_modules"),
+        ]),
+      };
+    };
+    const alone = about("typegap-only.ts", []);
+    const beside = about("typegap-mix.ts", ["escape-string-regexp"]);
+    expect(alone.statuses).toEqual([refused]);
+    expect(beside.statuses).toEqual([
+      refused,
       { package: "escape-string-regexp", status: "static" },
     ]);
-    // Report package eligibility rather than errors in unselected source.
-    expect(
-      coverage.diagnostics.some((d) => d.code === "SC2013" && d.message.includes("typegapped")),
-    ).toBe(true);
+    // The refused package would run in a Node island (the auto policy islands
+    // it), so coverage reports it in the island section instead of keeping the
+    // fatal SC2013 diagnostic.
+    expect(alone.diagnostics.map(([code]) => code)).toEqual(["SC0001"]);
+    expect(alone.diagnostics[0]?.[1]).toContain("implicitly has an 'any' type");
+    expect(beside.diagnostics).toEqual(alone.diagnostics);
+    expect(beside.preflightFailed).toBe(alone.preflightFailed);
   }, 120_000);
 
   test("opted-in npm packages retain imports deeper than four JavaScript modules", async () => {
@@ -1298,8 +1761,7 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
   // "did not join the type-checked program"): uuid's node condition with
   // declarations in another tree, tldts's package-root TypeScript source
   // beside `main`, express's same-version copies of one package (tsgo's
-  // package-id redirect), and get-intrinsic's dependency chain deeper than
-  // maxNodeModuleJsDepth.
+  // package-id redirect), and get-intrinsic's long dependency chain.
   test.each([
     ["split-node-types-cli.ts", ["split-node-types"]],
     ["ts-root-source-cli.ts", ["ts-root-source"]],
@@ -1367,7 +1829,10 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
   }, 180_000);
 
-  test(
+  // The published Effect's module graph carries a reachable
+  // Intl.DateTimeFormat (its DateTime module), so the pilot links ICU: a
+  // pack target without ICU refuses the build with SC3002 (see icu.ts).
+  test.skipIf(!icuAvailable())(
     "the published Effect generator logs and completes statically",
     async () => {
       const entry = join(pilotRoot, "effect-gen-cli.ts");
@@ -1387,7 +1852,7 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     effectBuildTimeout,
   );
 
-  test(
+  test.skipIf(!icuAvailable())(
     "the published Effect generator has deterministic native results",
     async () => {
       const entry = join(pilotRoot, "effect-gen-result-cli.ts");
@@ -1473,6 +1938,29 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
       expect(native.exitCode).toBe(reference.exitCode);
     },
   );
+
+  test("a stored sequence keeps its own storage through documented and inferred parameters", async () => {
+    const entry = join(pilotRoot, "sequence-pool-cli.ts");
+    const binary = await buildStatic(entry, ["sequence-pool"]);
+    const [nodeRes, nativeRes] = await Promise.all([
+      runBinary("node", [entry]),
+      runBinary(binary, []),
+    ]);
+    // The typed-array fill and the plain-array fill share one `var`, and the
+    // mixing loops read and write it through both parameter shapes.
+    expect(nodeRes.stdout.toString()).toBe(
+      [
+        "typed=true head=27,15,203,147,12 checksum=9418",
+        "typed=true head=71,69,203,147,12 checksum=32304",
+        "typed=false head=27,15,203,147,12 checksum=9418",
+        "typed=false head=71,69,203,147,12 checksum=32304",
+        "",
+      ].join("\n"),
+    );
+    expect(nativeRes.stdout).toEqual(nodeRes.stdout);
+    expect(comparableStderr(nativeRes.stderr)).toEqual(nodeRes.stderr);
+    expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
+  });
 
   test.for([
     ["purebarrel", "purebarrel-cli.ts"],
@@ -1594,6 +2082,27 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     },
     180_000,
   );
+
+  // 2471: a package whose internal CLASS HERITAGE reads a getter-table
+  // export through a require binding — @vercel/drives' api-client.js shape.
+  // api-client.js installs its table by naming it (`module.exports = T`)
+  // and tcm-client.js through __toCommonJS(T); both extend BaseClient from
+  // a sibling getter-table module, so the heritage clause resolves like a
+  // plain `exports.BaseClient = BaseClient` export.
+  test("bundler-emitted CJS 2471-getter-table-heritage compiles statically and byte-matches Node", async () => {
+    const entry = join(fixturesRoot, "npm/cases/2471-getter-table-heritage/main.ts");
+    const { coverage } = analyze(entry, { npmStatic: ["gtheritage"] });
+    expect(coverage.npmStatic).toEqual([{ package: "gtheritage", status: "static" }]);
+    expect(coverage.preflightFailed).toBe(false);
+    expect(coverage.diagnostics).toHaveLength(0);
+    const binary = await buildStatic(entry, ["gtheritage"]);
+    const [nodeRes, nativeRes] = await Promise.all([
+      runBinary("node", [entry]),
+      runBinary(binary, []),
+    ]);
+    expect(nativeRes.stdout.toString("utf8")).toBe(nodeRes.stdout.toString("utf8"));
+    expect(nativeRes.exitCode).toBe(nodeRes.exitCode);
+  }, 180_000);
 
   /* ── 2556-2557: esbuild's __toESM interop around EXTERNAL (unbundled)
    * dependencies ─ the wrapper erases (the recognized helper pads down to
@@ -2021,17 +2530,69 @@ describe(`npm-static pilots${sanitize ? " (sanitized)" : ""}`, () => {
     expect(coverage.preflightFailed).toBe(false);
   }, 120_000);
 
+  // A package's declarations may name a member its shipped JavaScript never
+  // defines (scheduler's log hooks, which react-dom reads): Node answers
+  // undefined, and the read keeps the declaration's type beside the
+  // undefined arm so a guard still compiles.
+  test("a declared member the shipped JavaScript omits reads undefined", async () => {
+    const dir = mkdtempSync("/tmp/scriptc-absent-member-");
+    try {
+      const pkg = join(dir, "node_modules", "declared-gap");
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(
+        join(pkg, "package.json"),
+        JSON.stringify({
+          name: "declared-gap",
+          version: "1.0.0",
+          main: "index.js",
+          types: "index.d.ts",
+        }),
+      );
+      writeFileSync(join(pkg, "index.js"), "'use strict';\nexports.present = 42;\n");
+      writeFileSync(
+        join(pkg, "index.d.ts"),
+        "export declare const present: number;\nexport declare const absent: number;\nexport declare const maybe?: string;\n",
+      );
+      const entry = join(dir, "main.mjs");
+      writeFileSync(
+        entry,
+        'import lib from "declared-gap";\n' +
+          'console.log(lib.present, lib.absent, typeof lib.absent, lib.maybe ?? "none");\n',
+      );
+      const result = await compile(entry, {
+        backend: "llvm",
+        npmStatic: ["declared-gap"],
+        sanitize,
+        outDir: join(dir, "out"),
+        outPath: join(dir, "program"),
+      });
+      if (!result.ok)
+        throw new Error(result.diagnostics.map((d) => `${d.code}: ${d.message}`).join("\n"));
+      const [reference, native] = await Promise.all([
+        runBinary(process.execPath, [entry]),
+        runBinary(result.binaryPath, []),
+      ]);
+      expect(native.stdout).toEqual(reference.stdout);
+      expect(comparableStderr(native.stderr)).toEqual(reference.stderr);
+      expect(native.exitCode).toEqual(reference.exitCode);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
   // The COPIED workspace shape classifies exactly like the symlinked one:
   // node_modules/wscopied is a real directory (no realpath escape — some
   // workspace installers copy members into node_modules), so detection
   // reads the workspace ROOT's "workspaces" globs instead. The member is
   // UNTYPED: its implicit-any module error (the import-site 7016) must
-  // never gate. Package-specific diagnostics retain the workspace attribution.
+  // never gate. The auto policy islands the member, so coverage reports it
+  // in npmStatic (refused, with the workspace attribution) instead of the
+  // fatal SC2013 diagnostic.
   test("a copied workspace member classifies identically to a symlinked one", () => {
     const { coverage } = analyze(join(fixturesRoot, "npm/cases/workspace-copied/main.ts"));
     expect(coverage.preflightFailed).toBe(false);
     const all = JSON.stringify(coverage.diagnostics);
-    expect(all).toContain("wscopied");
+    expect(JSON.stringify(coverage.npmStatic)).toContain("wscopied");
     expect(all).not.toContain("nothing installed resolves");
     expect(all).not.toContain("implicitly has an 'any' type");
   }, 120_000);

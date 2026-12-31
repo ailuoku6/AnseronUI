@@ -43,6 +43,7 @@ import {
   arrayValueStore,
   arrayValueType,
   optionalElementValue,
+  optionalSlotValue,
   primitiveElement,
 } from "../array-values.js";
 import { typeKey } from "../../type-mapper.js";
@@ -416,6 +417,16 @@ export function lowerArrayConstructor(
     const contextual = lowerer.checker.getContextualType(expr);
     if (contextual) result = lowerer.mapTypeOf(contextual);
   }
+  // A destination that holds the array as one checked-dynamic value (an
+  // `unknown[]` slot, or `any[]` where localized failure gave it that
+  // layout): the constructor builds an array of untyped elements, and the
+  // slot takes it as the value it is.
+  if (
+    result?.kind === "dyn" &&
+    !isJsSourceFile(ts.getSourceFileOfNode(expr)) &&
+    fillArgumentOfReceiver(expr) === null
+  )
+    result = arrayOf(DYN);
   // `Array(n).fill(v)`: the checker types the length-constructed array as
   // any[], but fill gives every element v's type.
   if (result?.kind !== "array") {
@@ -549,9 +560,32 @@ export function lowerArrayConstructor(
       loc,
     };
   }
+  if (result.optionalElements === true) return lowerOptionalElementArgs(lowerer, args, result, loc);
   return {
     kind: "arrayLit",
     elems: args.map((arg) => lowerer.lowerExprExpecting(arg, result.elem)),
+    type: result,
+    loc,
+  };
+}
+
+/** The elements of an array that admits a present undefined (`(T |
+ * undefined)[]` of a primitive T): an argument that can be undefined at run
+ * time, a union with an undefined arm or a checked-dynamic value that can
+ * hold one (a member read on an indexed object; optionalSlotValue), is
+ * stored as a present undefined rather than converted to T. */
+function lowerOptionalElementArgs(
+  lowerer: Lowerer,
+  nodes: readonly ts.Expression[],
+  result: IrType & { kind: "array" },
+  loc: SrcLoc,
+): IrExpr {
+  const values = nodes.map((node) => optionalSlotValue(lowerer, lowerer.lowerExpr(node), result));
+  if (values.some((value) => optionalElementValue(lowerer, value, result.elem)))
+    return lowerArrayValueItems(lowerer, values, result.elem, result, loc);
+  return {
+    kind: "arrayLit",
+    elems: values.map((value, i) => lowerer.coerceInto(nodes[i]!, value, result.elem)),
     type: result,
     loc,
   };
@@ -579,7 +613,40 @@ export function lowerArrayOfCall(
     if (contextual) result = lowerer.mapTypeOf(contextual);
   }
   if (result?.kind !== "array" || !isSupportedArrayElem(result.elem)) {
-    lowerer.badType(call, lowerer.typeOf(call));
+    // An untyped element type (`any[]`, the type `Array.of` answers in a
+    // JavaScript source, and the type the checker gives it whenever its
+    // arguments are `any`) has no static representation: the arguments are
+    // checked-dynamic values, and the result is the checked-dynamic array
+    // the equivalent array literal builds.
+    const dynamic =
+      !arrayClassReceiver &&
+      (result?.kind === "dyn" ||
+        lowerer.checkerAnyArray(call) ||
+        isJsSourceFile(ts.getSourceFileOfNode(call)));
+    if (!dynamic) lowerer.badType(call, lowerer.typeOf(call));
+    const nodes = call.arguments.nodes;
+    if (nodes.some(ts.isSpreadElement)) {
+      const items = lowerArraySpreadItems(
+        lowerer,
+        nodes,
+        DYN,
+        arrayOf(DYN) as IrType & { kind: "array" },
+        locOf(call),
+      );
+      return lowerer.coerceInto(call, items, DYN);
+    }
+    const elems = nodes.map((arg): IrExpr => {
+      const value = lowerer.coerceToExpected(lowerer.lowerExpr(arg), DYN);
+      if (value.type.kind !== "dyn") {
+        lowerer.unsupported(
+          "SC1101",
+          arg,
+          `holding '${lowerer.fmt(value.type)}' values in a dynamic (unknown[]) array`,
+        );
+      }
+      return value;
+    });
+    return { kind: "dynArrLit", elems, type: DYN, loc: locOf(call) };
   }
   if (call.arguments.nodes.some(ts.isSpreadElement)) {
     return lowerArraySpreadItems(lowerer, call.arguments.nodes, result.elem, result, locOf(call));
@@ -587,16 +654,7 @@ export function lowerArrayOfCall(
   // A `(T | undefined)[]` (primitiveElement) stores undefined arguments as
   // present undefined elements.
   if (result.optionalElements === true) {
-    const nodes = call.arguments.nodes;
-    const values = nodes.map((arg) => lowerer.lowerExpr(arg));
-    if (values.some((value) => optionalElementValue(lowerer, value, result.elem)))
-      return lowerArrayValueItems(lowerer, values, result.elem, result, locOf(call));
-    return {
-      kind: "arrayLit",
-      elems: values.map((value, i) => lowerer.coerceInto(nodes[i]!, value, result.elem)),
-      type: result,
-      loc: locOf(call),
-    };
+    return lowerOptionalElementArgs(lowerer, call.arguments.nodes, result, locOf(call));
   }
   return {
     kind: "arrayLit",
@@ -854,7 +912,7 @@ export function lowerCheckedArrayFrom(
 
 export function lowerArrayFromValue(lowerer: Lowerer, loc: SrcLoc): IrExpr {
   const name = "%builtin.Array.from";
-  if (!lowerer.liftedFns.some((fn) => fn.name === name)) {
+  if (lowerer.liftedFnNamed(name) === undefined) {
     const context = newFnCtx(false, null, null, DYN);
     lowerer.fnStack.push(context);
     try {
@@ -936,6 +994,55 @@ export function lowerArrayFromValue(lowerer: Lowerer, loc: SrcLoc): IrExpr {
   };
 }
 
+/** The lifted `%builtin.Array.fromDirect(source, mapper, receiver)` helper —
+ * the runtime's own Array.from over checked-dynamic values (array-likes,
+ * iterables, a mapper). Registered once per program. */
+function arrayFromDirectName(lowerer: Lowerer, loc: SrcLoc): string {
+  const name = "%builtin.Array.fromDirect";
+  if (lowerer.liftedFnNamed(name) === undefined) {
+    const context = newFnCtx(false, null, null, DYN);
+    lowerer.fnStack.push(context);
+    try {
+      const params = ["source", "mapper", "receiver"].map((name) => {
+        const local = lowerer.declareHiddenLocal(name, DYN);
+        return { localId: local.id, name, type: DYN };
+      });
+      const refs = params.map((param) => varRef(param.localId, DYN, loc));
+      const value = lowerCheckedArrayFrom(lowerer, refs[0]!, loc, refs[1], refs[2]);
+      lowerer.liftedFns.push({
+        name,
+        params,
+        returnType: DYN,
+        locals: context.locals,
+        body: [...value.stmts, { kind: "return", value: value.result, loc }],
+        loc,
+      });
+    } finally {
+      lowerer.fnStack.pop();
+    }
+  }
+  return name;
+}
+
+/** A mapper-less `Array.from({ length: n })` whose call type maps to the
+ * checked-dynamic value (`unknown[]` — the plain index-range idiom — plus
+ * `object[]` and the other elements the mapper collapses): Node's result is
+ * n PRESENT undefined elements, and none of them is a static element the
+ * array could hold, so the runtime's Array.from builds the array from the
+ * array-like `{ length: n }` — ToLength-exact (fractional lengths truncate,
+ * negative/NaN lengths give an empty array). A following `.map`/`.forEach`
+ * then dispatches on the dynamic array, and its mapper receives the same
+ * (undefined, i) Node passes. */
+function lowerDynArrayFromCall(lowerer: Lowerer, source: ts.Expression, loc: SrcLoc): IrExpr {
+  return {
+    kind: "call",
+    callee: arrayFromDirectName(lowerer, loc),
+    args: [lowerer.lowerExprExpecting(source, DYN), dynUndefinedExpr(loc), dynUndefinedExpr(loc)],
+    type: DYN,
+    loc,
+  };
+}
+
 /** `Array.from({ length: n }, mapfn)` — the counted-generation idiom — on
  * THE stdlib Array global. The source must be an OBJECT LITERAL whose
  * single property is `length` (the shape the idiom always spells; the
@@ -969,32 +1076,9 @@ export function lowerArrayFromCall(
     args.length <= 3 &&
     !args.some(ts.isSpreadElement)
   ) {
-    const name = "%builtin.Array.fromDirect";
-    if (!lowerer.liftedFns.some((fn) => fn.name === name)) {
-      const context = newFnCtx(false, null, null, DYN);
-      lowerer.fnStack.push(context);
-      try {
-        const params = ["source", "mapper", "receiver"].map((name) => {
-          const local = lowerer.declareHiddenLocal(name, DYN);
-          return { localId: local.id, name, type: DYN };
-        });
-        const refs = params.map((param) => varRef(param.localId, DYN, loc));
-        const value = lowerCheckedArrayFrom(lowerer, refs[0]!, loc, refs[1], refs[2]);
-        lowerer.liftedFns.push({
-          name,
-          params,
-          returnType: DYN,
-          locals: context.locals,
-          body: [...value.stmts, { kind: "return", value: value.result, loc }],
-          loc,
-        });
-      } finally {
-        lowerer.fnStack.pop();
-      }
-    }
     return {
       kind: "call",
-      callee: name,
+      callee: arrayFromDirectName(lowerer, loc),
       args: [0, 1, 2].map((i) =>
         args[i] ? lowerer.lowerExprExpecting(args[i]!, DYN) : dynUndefinedExpr(loc),
       ),
@@ -1059,7 +1143,13 @@ export function lowerArrayFromCall(
     if (n) {
       if (n.type.kind !== "f64") lowerer.badType(args[0]!, lowerer.typeOf(args[0]!));
       const arrT = lowerer.mapTypeOf(lowerer.typeOf(call));
-      if (arrT?.kind !== "array") lowerer.badType(call, lowerer.typeOf(call));
+      if (arrT?.kind !== "array") {
+        // The call type IS the checked-dynamic value (`unknown[]` mapper-less
+        // `Array.from({ length: n })` is the index-range idiom): n present
+        // undefined elements, built by the runtime's Array.from.
+        if (arrT?.kind === "dyn") return lowerDynArrayFromCall(lowerer, args[0]!, loc);
+        lowerer.badType(call, lowerer.typeOf(call));
+      }
       const elem = arrT.elem;
       // A `(T | undefined)[]` (primitiveElement): n present undefined
       // elements.

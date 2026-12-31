@@ -1,3 +1,7 @@
+/*
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
+ */
 import { API } from "typescript/unstable/sync";
 import { resolve } from "node:path";
 import type { SourceFile } from "typescript/unstable/ast";

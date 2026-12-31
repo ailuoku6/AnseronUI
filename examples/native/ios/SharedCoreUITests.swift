@@ -385,8 +385,13 @@ final class SharedCoreUITests: XCTestCase {
         XCTAssertEqual(control.value as? String, "1")
         app.buttons["测量原生节点"].tap(); expect("extension-status", "状态: measure 100")
         app.buttons["组件 ref 聚焦"].tap(); expect("extension-status", "状态: component focus")
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
         app.textFields["extension-input"].typeText("ref test\n")
+        // Return dismisses the keyboard asynchronously. During the animation
+        // XCTest can report an invalid hit point for the button below it.
+        expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: keyboard)
+        waitForExpectations(timeout: 5)
         app.buttons["卸载原生组件"].tap()
         expectation(for: NSPredicate(format: "exists == false"), evaluatedWith: control)
         waitForExpectations(timeout: 5)

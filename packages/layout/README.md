@@ -37,7 +37,7 @@ npm run test:layout
 npm run test:layout:upstream
 ```
 
-`test:layout` 使用锁定的 scriptc 0.4.8，重建固定提交上游，比较原版 Node、适配版 Node、适配版 native 的两组历史布局探针，并额外验证 engine 和 native library/C host。所有生成产物留在根目录 `.verification/layout/`，最终摘要在 `summary.json`。验证脚本从 `packages/flexily/UPSTREAM-scriptc-adaptation.json` 读取来源，将固定提交自动获取到 `.verification/layout/upstream.git`，再重建原版差分参照。首次获取需要联网；缓存存在后可离线运行。
+`test:layout` 使用锁定的 scriptc 0.6.0，重建固定提交上游，比较原版 Node、适配版 Node、适配版 native 的两组历史布局探针，并额外验证 engine 和 native library/C host。所有生成产物留在根目录 `.verification/layout/`，最终摘要在 `summary.json`。验证脚本从 `packages/flexily/UPSTREAM-scriptc-adaptation.json` 读取来源，将固定提交自动获取到 `.verification/layout/upstream.git`，再重建原版差分参照。首次获取需要联网；缓存存在后可离线运行。
 
 `npm run test:layout:wasm` 进一步编译同一 library profile 为 Wasm reactor，并通过 Node 的真实 WASI Preview 1 宿主运行、比较输出，需要 PATH 中有 `zig`。该验证不等于浏览器 DOM 或移动端 UI 接入。
 

@@ -150,6 +150,18 @@ bool scr_dyn_typed_ref_put_tag(ScrJsonBuf *b, const ScrDyn *d);
 void scr_jb_abandon(ScrJsonBuf *b);
 /* Append a borrowed byte span verbatim, including embedded NUL bytes. */
 void scr_jb_write(ScrJsonBuf *b, const char *s, size_t n);
+/* Make a builder a join result: every later append counts UTF-16 units and
+ * throws Node's RangeError "Invalid string length" instead of appending
+ * past the maximum. */
+void scr_jb_limit_units(ScrJsonBuf *b);
+/* UTF-16 code units in a UTF-8/WTF-8 span (BMP character or lone surrogate
+ * 1, astral character 2). */
+size_t scr_jb_utf16_units(const char *data, size_t len);
+/* Throw Node's catchable RangeError for a string past its maximum length. */
+void scr_jb_string_too_long(void);
+/* scr_jb_finish for a join builder: a pending exception abandons the partial
+ * text and answers the empty sentinel, like the length guard's callers. */
+ScrStr *scr_jb_finish_join(ScrJsonBuf *b);
 /* scr_jb_write for text that holds no lone surrogate (fixed text, JSON
  * tokens), which cannot complete a surrogate pair at the seam. */
 void scr_jb_write_utf8(ScrJsonBuf *b, const char *s, size_t n);
@@ -224,5 +236,20 @@ ScrStr *scr_jb_finish(ScrJsonBuf *b); /* returns +1; frees the buffer */
  * Borrows both inputs; gap_len is a byte length, including embedded NUL.
  * Returns a new owned string, or retains compact when the gap is empty. */
 ScrStr *scr_json_indent(const ScrStr *compact, const char *gap, size_t gap_len);
+
+/* The emitted types that are traced only for the weak analysis (scr_json.c,
+ * scr_weak_judge), each descriptor with its trace function. A program that
+ * has such a type defines scr_weak_traces in its program object
+ * (llvm/alloc.ts, weakTraceTable); the runtime's own definition is weak and
+ * empty. */
+typedef struct {
+  ScrCycType *type;
+  ScrTraceFn trace;
+} ScrWeakTraceEntry;
+typedef struct {
+  uint64_t count;
+  const ScrWeakTraceEntry *entries;
+} ScrWeakTraces;
+extern const ScrWeakTraces scr_weak_traces;
 
 #endif /* SCR_JSON_H */

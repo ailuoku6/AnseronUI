@@ -1,7 +1,6 @@
 /*
- * Modified by AnseronUI contributors in 2026 for async embedding.
- * Distributed under Apache-2.0; see the scriptc LICENSE and
- * internal/toolchain/async-embedding.patch in the AnseronUI distribution.
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
  */
 import type { IrExpr, IrModule, IrStmt, SrcLoc } from "../ir/ir.js";
 import { everyExprChild, everyModuleNode, everyStmtChild } from "../ir/traverse.js";
@@ -42,18 +41,36 @@ const LIB_MODE_REFUSED_PREFIXES: readonly [string, string][] = [
   ["process.stderrWriteBytesCb", "process.stderr.write completion callbacks"],
   ["timers.", "the timers surface (setTimeout family)"],
   ["tp.", "the timers/promises surface"],
+  // AbortController and AbortSignal dispatch through the event-target unit
+  // and AbortSignal.timeout runs a timer; a library archive links neither, so
+  // the surface refuses here instead of crashing at first use.
+  [
+    "abort.",
+    "the AbortController/AbortSignal surface (its event-target unit and timers are not linked in a library)",
+  ],
   ["cp.", "the child_process surface"],
   ["child.", "the child_process surface"],
   ["spawnRes.", "the child_process surface"],
   ["process.on", "process signal/exit listeners"],
+  ["process.listeners", "process signal/exit listeners"],
+  ["process.listenerCount", "process signal/exit listeners"],
+  ["process.removeAllListeners", "process signal/exit listeners"],
+  ["process.removeAllListenersAll", "process signal/exit listeners"],
   ["process.off", "process signal/exit listeners"],
+  // process.nextTick lowers to scr_next_tick in scr_async.c, a unit library
+  // links exclude. Left unrefused it passed this gate and produced an archive
+  // with an undefined reference that failed only at embedder link time.
+  ["process.nextTick", "the microtask surface (process.nextTick)"],
+  // The flags object lives in a gated runtime unit (scr_process_features.c)
+  // that library archives do not carry. A flag read by name
+  // (process.features.tls) is a constant and links nothing.
+  ["process.features", "process.features as a value (read a flag by name instead)"],
   ["stdin.", "the stdin event surface"],
   ["rl.", "the node:readline surface"],
   ["net.", "the node:net surface"],
   ["http.", "the node:http surface"],
   ["https.", "the node:https surface"],
   ["http2.", "the node:http2 surface"],
-  ["h2.", "the node:http2 surface"],
   ["dgram.", "the node:dgram surface"],
   ["dns.", "the node:dns surface"],
   ["tls.", "the node:tls surface"],
@@ -63,23 +80,51 @@ const LIB_MODE_REFUSED_PREFIXES: readonly [string, string][] = [
   ["crypto.dhGroupNew", "crypto.getDiffieHellman and createDiffieHellmanGroup"],
   ["crypto.checkPrime", "crypto.checkPrime and checkPrimeSync"],
   ["crypto.generatePrime", "crypto.generatePrime and generatePrimeSync"],
+  // crypto's callback forms run their callback from the crypto defer
+  // queue (or the thread pool), which library links exclude: a program
+  // that calls one must refuse rather than derive and discard the result.
+  // The synchronous spellings (pbkdf2Any, randomBytesAny, …) stay.
+  ["crypto.pbkdf2Cb", "the async crypto callback surface (pbkdf2)"],
+  ["crypto.pbkdf2AnyCb", "the async crypto callback surface (pbkdf2)"],
+  ["crypto.hkdfCb", "the async crypto callback surface (hkdf)"],
+  ["crypto.hkdfAnyCb", "the async crypto callback surface (hkdf)"],
+  ["crypto.scryptCb", "the async crypto callback surface (scrypt)"],
+  ["crypto.scryptAnyCb", "the async crypto callback surface (scrypt)"],
+  ["crypto.randomBytesCb", "the async crypto callback surface (randomBytes)"],
+  ["crypto.randomBytesAnyCb", "the async crypto callback surface (randomBytes)"],
+  ["crypto.randomIntCb", "the async crypto callback surface (randomInt)"],
+  ["crypto.randomIntAnyCb", "the async crypto callback surface (randomInt)"],
+  ["crypto.randomFillCb", "the async crypto callback surface (randomFill)"],
+  ["crypto.generateKeyCb", "the async crypto callback surface (generateKey)"],
   ["crypto.createPrivateKey", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
   ["crypto.createPublicKey", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
   ["crypto.createSign", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
   ["crypto.createVerify", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
   ["crypto.generateKeyPair", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
   ["crypto.signOneshot", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
+  ["crypto.signOneshotCb", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
   ["crypto.verifyOneshot", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
+  ["crypto.verifyOneshotCb", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
+  ["crypto.publicEncrypt", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
+  ["crypto.privateDecrypt", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
+  ["crypto.privateEncrypt", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
+  ["crypto.publicDecrypt", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
+  ["crypto.secureHeapUsed", "the secure-heap usage record"],
+  ["crypto.setEngine", "asymmetric KeyObjects, generateKeyPair, sign and verify"],
+  ["crypto.fipsGet", "getFips and the deprecated crypto.fips"],
   ["crypto.x509PublicKey", "X509Certificate publicKey, verify and checkPrivateKey"],
   ["crypto.x509Verify", "X509Certificate publicKey, verify and checkPrivateKey"],
   ["crypto.x509CheckPrivateKey", "X509Certificate publicKey, verify and checkPrivateKey"],
+  ["crypto.spkacVerify", "Certificate (SPKAC)"],
+  ["crypto.spkacChallenge", "Certificate (SPKAC)"],
+  ["crypto.spkacPublicKey", "Certificate (SPKAC)"],
   ["crypto.diffieHellman", "crypto.diffieHellman"],
   ["webcrypto.", "WebCrypto (crypto.subtle)"],
   ["fs.watch", "fs.watch"],
   ["watcher.", "fs.watch"],
   // The event-loop metrics sample the loop and its timers (scr_perf_loop.c),
   // which library links exclude.
-  ["perf.loopStart", "performance.eventLoopUtilization"],
+  ["perf.loop", "performance.eventLoopUtilization"],
   ["perf.idleTime", "performance.eventLoopUtilization"],
   ["perf.eld", "perf_hooks.monitorEventLoopDelay"],
   ["test.", "the node:test surface"],
@@ -90,10 +135,13 @@ const LIB_MODE_REFUSED_PREFIXES: readonly [string, string][] = [
   ["passthrough.", "the node:stream surface"],
   ["stream.", "the node:stream surface"],
   ["als.", "AsyncLocalStorage"],
-  ["urj.", "unhandled-rejection tracking"],
+  ["ar.", "AsyncResource"],
   ["dc.", "the diagnostics_channel surface"],
+  ["ah.", "the node:async_hooks surface"],
+  ["te.", "the node:trace_events surface"],
   ["worker.new", "native worker threads"],
   ["worker.channel", "native worker threads"],
+  ["worker.portConstruct", "native worker threads"],
   ["worker.receiveMessageOnPort", "native worker threads"],
   ["worker.setEnvironmentData", "native worker threads"],
   ["worker.getEnvironmentData", "native worker threads"],
@@ -123,6 +171,7 @@ const LIB_MODE_REFUSED_KINDS: ReadonlyMap<string, string> = new Map([
   ["http2Stream", "the node:http2 surface"],
   ["dgramSocket", "the node:dgram surface"],
   ["fsWatcher", "fs.watch"],
+  ["statWatcher", "fs.watchFile"],
   ["testCtx", "the node:test surface"],
   ["httpReq", "the node:http surface"],
   ["httpRes", "the node:http surface"],

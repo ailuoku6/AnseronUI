@@ -25,7 +25,7 @@ import {
   typeKey,
   VOID,
 } from "../../ir/ir.js";
-import { BYTES_ELEM_NUM, closureIdentityEqual } from "./common.js";
+import { llvmCommentText, BYTES_ELEM_NUM, closureIdentityEqual } from "./common.js";
 import { DYN_KIND } from "./dyn.js";
 import { elemAccess, releaseSym, vAdapters } from "./shapes.js";
 import { JS_BITS } from "./jsval-encoding.js";
@@ -35,7 +35,11 @@ import { emitUnionWiden } from "./expr-records.js";
 import { emitJsIcLiteralMember, emitJsIcMethod, jsIcMethods } from "./js-ic.js";
 import { jsImmediates } from "./jsval.js";
 import { jsIcLiteralKey } from "../../ir/js-ic.js";
-import { ARRAY_PROTOTYPE_MEMBER_NAMES, DYN_BUFFER_METHODS } from "../../ir/runtime-features.js";
+import {
+  ARRAY_PROTOTYPE_MEMBER_NAMES,
+  DYN_BUFFER_METHODS,
+  isProtoKeyLiteral,
+} from "../../ir/runtime-features.js";
 
 export function emitDynamicExpr(
   host: LlvmEmitterContext,
@@ -124,7 +128,7 @@ export function emitDynamicExpr(
         // compile time.
         const t = B.tmp();
         const name =
-          e.fnName !== undefined && e.fnName !== ""
+          e.fnName !== undefined
             ? e.fnName
             : e.value.kind === "closure" && e.value.adapts !== true
               ? host.closureNameOf(e.value.fnName)
@@ -264,16 +268,20 @@ export function emitDynamicExpr(
       // BORROWED by scr_dyn_invoke; the result is owned and may ride a
       // pending exception.
       const recv = emitBorrowedInput(host, e.recv);
-      host.declare(`declare ptr @scr_dyn_prepare_method(ptr, ptr)`);
+      // A call named isPrototypeOf reads the inherited Object.prototype
+      // method when the receiver's chain does not define it.
+      const prepare =
+        e.method === "isPrototypeOf"
+          ? "scr_dyn_prepare_method_inherited"
+          : "scr_dyn_prepare_method";
+      host.declare(`declare ptr @${prepare}(ptr, ptr)`);
       let prepared: string;
       if (jsIcMethods(host)) {
         // Dynamic-tier code reads the method through the site's cache.
         prepared = emitJsIcMethod(host, e, recv.name);
       } else {
         prepared = B.tmp();
-        B.line(
-          `${prepared} = call ptr @scr_dyn_prepare_method(ptr ${recv.name}, ptr ${host.cstr(e.method)})`,
-        );
+        B.line(`${prepared} = call ptr @${prepare}(ptr ${recv.name}, ptr ${host.cstr(e.method)})`);
       }
       host.own({ name: prepared, type: { kind: "dyn" } });
       host.emitPendingCheck();
@@ -389,8 +397,37 @@ export function emitDynamicExpr(
       for (const f of e.fields ?? []) {
         const k = emitBorrowedInput(host, f.key);
         const v = emitBorrowedInput(host, f.value);
+        // A literal member is a property definition, not an assignment:
+        // `{ ["__proto__"]: v }` creates an own data property instead of
+        // running Object.prototype's prototype setter (scr_json.c). The
+        // object model build answers that, and this spelling selects it
+        // (runtime-features.ts).
+        if (isProtoKeyLiteral(f.key)) {
+          host.declare(`declare void @scr_dyn_key_define(ptr, ptr, ptr)`);
+          B.line(`call void @scr_dyn_key_define(ptr ${obj}, ptr ${k.name}, ptr ${v.name})`);
+          host.emitPendingCheck();
+          continue;
+        }
         if (cached && jsIcLiteralKey(f.key) !== null) {
           emitJsIcLiteralMember(host, obj, k.name, v.name);
+          continue;
+        }
+        if (f.key.kind !== "strLit" && host.jsObjectModel) {
+          // A key computed at run time can name `__proto__` too, and the
+          // member is a property definition: the object model build defines
+          // the own property (coercing the key first for a dynamic one)
+          // instead of replacing the literal's [[Prototype]] (scr_json.c).
+          // The compile-time spellings are the strLit keys above.
+          if (f.key.type.kind === "dyn") {
+            host.declare(`declare void @scr_dyn_key_define_computed(ptr, ptr, ptr)`);
+            B.line(
+              `call void @scr_dyn_key_define_computed(ptr ${obj}, ptr ${k.name}, ptr ${v.name})`,
+            );
+          } else {
+            host.declare(`declare void @scr_dyn_key_define(ptr, ptr, ptr)`);
+            B.line(`call void @scr_dyn_key_define(ptr ${obj}, ptr ${k.name}, ptr ${v.name})`);
+          }
+          host.emitPendingCheck();
           continue;
         }
         B.line(
@@ -471,6 +508,31 @@ export function emitDynamicExpr(
                 ? host.loadInt32Field(ptr, e.type).name
                 : host.loadField(ptr, type, false)
               : host.loadRecordField(ptr, type, false);
+          // An optional checked-dynamic field whose value is the ABSENT
+          // marker has no own property: the read answers undefined, the
+          // value Node's property read gives, so the marker never reaches
+          // the caller (which would make a destination property absent).
+          if (
+            arm.kind === "record" &&
+            type.kind === "dyn" &&
+            host.recordShape(arm.shapeId).fields.find((f) => f.name === e.field)?.optional === true
+          ) {
+            host.declare(`declare ptr @scr_dyn_undefined()`);
+            host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+            const absent = B.tmp();
+            B.line(`${absent} = icmp eq ptr ${v}, ${host.dynAbsentRef()}`);
+            const lAbsent = B.newLabel("ud.absent");
+            const lPresent = B.newLabel("ud.present");
+            B.condBr(absent, lAbsent, lPresent);
+            B.startBlock(lAbsent);
+            const un = B.tmp();
+            const r = B.tmp();
+            B.line(`${un} = call ptr @scr_dyn_undefined()`);
+            B.line(`${r} = call ptr @scr_dyn_retain_v(ptr ${un})`);
+            B.line(`store ptr ${r}, ptr ${slot}`);
+            B.br(join);
+            B.startBlock(lPresent);
+          }
           const value = nullable
             ? host.nullableToOwnedUnion(v, nullable)
             : isRefCounted(e.type)
@@ -506,6 +568,52 @@ export function emitDynamicExpr(
       const slot = B.slot();
       B.entryAllocas.push(`${slot} = alloca ${ty}`);
       const join = B.newLabel("ukg.j");
+      // A dyn-typed join: unit and missing-key answers are the dyn unit
+      // values, and every static answer keeps the field's own box or
+      // converts into a fresh one. The frontend admits only answers that
+      // need no copy (a dyn field, a units-only value), so a record answer
+      // here is a lowering bug.
+      const storeDynUnit = (): void => {
+        host.declare(`declare ptr @scr_dyn_undefined()`);
+        host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+        const un = B.tmp();
+        const r = B.tmp();
+        B.line(`${un} = call ptr @scr_dyn_undefined()`);
+        B.line(`${r} = call ptr @scr_dyn_retain_v(ptr ${un})`);
+        B.line(`store ptr ${r}, ptr ${slot}`);
+      };
+      const storeDynOf = (ft: IrType, value: string, optional?: boolean): void => {
+        if (ft.kind === "dyn") {
+          host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+          // An optional checked-dynamic field's ABSENT marker says the
+          // source has no such property. A read of it answers undefined
+          // (Node's property read), so the value a caller keeps is
+          // present-with-undefined, never absent: leaking the marker would
+          // leave the destination's optional property absent.
+          if (optional === true) {
+            const absent = B.tmp();
+            B.line(`${absent} = icmp eq ptr ${value}, ${host.dynAbsentRef()}`);
+            const lAbsent = B.newLabel("ukg.absent");
+            const lPresent = B.newLabel("ukg.present");
+            B.condBr(absent, lAbsent, lPresent);
+            B.startBlock(lAbsent);
+            storeDynUnit();
+            B.br(join);
+            B.startBlock(lPresent);
+          }
+          const r = B.tmp();
+          B.line(`${r} = call ptr @scr_dyn_retain_v(ptr ${value})`);
+          B.line(`store ptr ${r}, ptr ${slot}`);
+          return;
+        }
+        if (ft.kind === "void") {
+          storeDynUnit();
+          return;
+        }
+        const conv = B.tmp();
+        B.line(`${conv} = call ptr @${host.dyn.toDynHelper(ft)}(${host.llType(ft)} ${value})`);
+        B.line(`store ptr ${conv}, ptr ${slot}`);
+      };
       host.unionTagSwitch(u.name, def, (arm) => {
         if (isUnitType(arm)) {
           if (e.type.kind === "dyn") {
@@ -581,6 +689,11 @@ export function emitDynamicExpr(
             arm.kind === "bool" ||
             arm.kind === "bigint")
         ) {
+          if (e.type.kind === "dyn") {
+            storeDynUnit();
+            B.br(join);
+            return;
+          }
           const tag = resultDef?.arms.findIndex((a) => a.kind === "undefinedT") ?? -1;
           if (tag < 0 || e.type.kind !== "union") {
             throw new InternalCompilerError(
@@ -603,6 +716,11 @@ export function emitDynamicExpr(
             inline,
           } = host.recordFieldPtr(payload, arm.shapeId, declared.name);
           const v = host.loadRecordField(ptr, ft, inline);
+          if (e.type.kind === "dyn") {
+            storeDynOf(ft, v, declared.optional);
+            B.br(join);
+            return;
+          }
           if (typeEquals(ft, e.type)) {
             // An inline union field's stack box is copied into a heap box.
             const owned = inline
@@ -640,6 +758,11 @@ export function emitDynamicExpr(
         // A declared-only arm without the literal key: the object has no
         // such own property, so the read answers undefined.
         if (literal !== null && !shape.indexValue) {
+          if (e.type.kind === "dyn") {
+            storeDynUnit();
+            B.br(join);
+            return;
+          }
           const tag = resultDef?.arms.findIndex((a) => a.kind === "undefinedT") ?? -1;
           if (tag < 0 || e.type.kind !== "union") {
             throw new InternalCompilerError(
@@ -942,6 +1065,27 @@ export function emitDynamicExpr(
         } else if (e.test === "object") {
           // `typeof v === "object"`: objects, arrays, bytes, native
           // handles, promises, null, and native reference capsules.
+          // The kind alone answers for every value but a capsule, a handle
+          // and a proxy: objects, arrays, bytes, promises and null are
+          // objects and never callable, and every other kind is neither.
+          // Only those three ask the runtime (a capsule can hold a function,
+          // a handle can be an island function, a proxy answers for its
+          // target).
+          const plain = oneOf([
+            DYN_KIND.OBJ,
+            DYN_KIND.ARR,
+            DYN_KIND.BYTES,
+            DYN_KIND.PROMISE,
+            DYN_KIND.NULL,
+          ]);
+          const asks = oneOf([DYN_KIND.TYPED_REF, DYN_KIND.HANDLE, DYN_KIND.PROXY]);
+          const answer = B.slot();
+          B.entryAllocas.push(`${answer} = alloca i1`);
+          B.line(`store i1 ${plain}, ptr ${answer}`);
+          const ask = B.newLabel("dto.ask");
+          const done = B.newLabel("dto.j");
+          B.condBr(asks, ask, done);
+          B.startBlock(ask);
           const object = orNativeRef(
             oneOf([
               DYN_KIND.OBJ,
@@ -958,10 +1102,15 @@ export function emitDynamicExpr(
           host.declare("declare zeroext i1 @scr_dyn_is_callable(ptr)");
           const callable = B.tmp();
           const nonCallable = B.tmp();
-          test = B.tmp();
+          const asked = B.tmp();
           B.line(`${callable} = call zeroext i1 @scr_dyn_is_callable(ptr ${d.name})`);
           B.line(`${nonCallable} = xor i1 ${callable}, true`);
-          B.line(`${test} = and i1 ${object}, ${nonCallable}`);
+          B.line(`${asked} = and i1 ${object}, ${nonCallable}`);
+          B.line(`store i1 ${asked}, ptr ${answer}`);
+          B.br(done);
+          B.startBlock(done);
+          test = B.tmp();
+          B.line(`${test} = load i1, ptr ${answer}`);
         } else if (e.test === "array") {
           // Array.isArray accepts native arrays and typed array capsules.
           test = orNativeRef(oneOf([DYN_KIND.ARR]), "scr_dyn_ref_is_array");
@@ -1131,12 +1280,17 @@ export function emitDynamicExpr(
           }
           default: {
             // Ref arms: pointer identity, exactly JS object equality.
-            // Function arms compare identity roots (adapters included).
+            // Function arms compare identity roots (adapters included),
+            // and promise arms the identity a promise shares with every
+            // conversion of it, as `===` of two promises does.
             const a = host.unionPeek(l.name, def.id);
             const b = host.unionPeek(r.name, def.id);
             const t = B.tmp();
             if (arm.kind === "func") B.line(`${t} = ${closureIdentityEqual(host, a, b)}`);
-            else B.line(`${t} = icmp eq ptr ${a}, ${b} ; ${arm.kind}`);
+            else if (arm.kind === "promise") {
+              host.declare(`declare zeroext i1 @scr_promise_identity_equal(ptr, ptr)`);
+              B.line(`${t} = call zeroext i1 @scr_promise_identity_equal(ptr ${a}, ptr ${b})`);
+            } else B.line(`${t} = icmp eq ptr ${a}, ${b} ; ${llvmCommentText(arm.kind)}`);
             B.line(`store i1 ${t}, ptr ${slot}`);
             break;
           }
@@ -1232,7 +1386,7 @@ export function emitDynamicExpr(
       B.line(`${kp} = getelementptr inbounds %ScrCaught, ptr ${c.name}, i64 0, i32 1`);
       B.line(`${k} = load i32, ptr ${kp}`);
       B.line(
-        `${t} = icmp ${e.negated === true ? "ne" : "eq"} i32 ${k}, ${tag} ; typeof e === "${e.test}"`,
+        `${t} = icmp ${e.negated === true ? "ne" : "eq"} i32 ${k}, ${tag} ; typeof e === "${llvmCommentText(e.test)}"`,
       );
       return { name: t, type: e.type };
     }
@@ -1475,6 +1629,7 @@ export const INHERITED_OBJECT_MEMBERS: ReadonlySet<string> = new Set([
   "toString",
   "hasOwnProperty",
   "propertyIsEnumerable",
+  "isPrototypeOf",
 ]);
 
 /** EventEmitter methods that register their second argument as a listener. */

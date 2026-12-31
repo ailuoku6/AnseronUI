@@ -1,15 +1,67 @@
 /** Runtime requirements derived from the lowered program, shared by compiler hosts. */
 import { type IrModule } from "../ir/ir.js";
-import { jsObjectModelFact, moduleRuntimeFeatures } from "../ir/runtime-features.js";
+import {
+  jsObjectModelFact,
+  moduleRuntimeFeatures,
+  type RuntimeFeatures,
+} from "../ir/runtime-features.js";
 import { hasForeignFfiCallback } from "./ffi-callbacks.js";
 import type { NativeLinkFeatures } from "./native-link-info.js";
+import { withRequiredLinkFeatures } from "./native-link-info-core.js";
 import { youngNurseryRequested } from "./young-nursery.js";
 
-export function executableLinkFeatures(mod: IrModule, largePages = false): NativeLinkFeatures {
-  const features = moduleRuntimeFeatures(mod);
-  return {
+/** Whether a build hands the program's sources to the emitter
+ * (LlvmTargetOptions.debugSources): `--optimization dev` without
+ * `--strip`. Such a build keeps positions in its stack frames and passes
+ * each checked conversion's position to its failure path. */
+export function carriesDebugSources(
+  optimization: "release" | "dev" | "speed" | undefined,
+  strip: boolean | undefined,
+): boolean {
+  return optimization === "dev" && strip !== true;
+}
+
+/** `debugSources`: the build carries debug sources (carriesDebugSources),
+ * so its checked conversions call the report of their failures. */
+export function executableLinkFeatures(
+  mod: IrModule,
+  largePages = false,
+  debugSources = false,
+  coff = false,
+  /** The module's runtime features when the caller already computed them
+   * (the LLVM emitter does, in its one walk of the module). */
+  knownRuntimeFeatures?: RuntimeFeatures,
+): NativeLinkFeatures {
+  const features = knownRuntimeFeatures ?? moduleRuntimeFeatures(mod);
+  // A Node island can hand its own AbortSignal to any native receiver of one,
+  // and a native signal then stands for it (scr_node_island_abort.c); a
+  // FileHandle web stream reaches the stream machinery's signals too.
+  // A message's `signal` is the only dynamic handle member whose dispatch
+  // reaches the abort unit, and only node:http has one: the dynamic-read
+  // facts select it only in a program that uses http.
+  // The request body's Readable bridge (the SCR_HTTP_BODY_ITER build of
+  // scr_http.c) is only linked when the program reaches an IncomingMessage's
+  // Symbol.asyncIterator through a typed for-await over the message
+  // (http.reqBodyStream). Nothing else reaches it: the checked-dynamic tier
+  // answers no message's Symbol.asyncIterator, so a dynamic for-await or a
+  // dynamic member read links no bridge.
+  const httpBodyIter = features.httpBodyIter;
+  // assert.ifError reaches the inspect unit's scr_insp_dyn through a pointer
+  // the unit installs in this build only; without a call the dyn renderer
+  // and the whole dyn tier drop out of a program that only logs records.
+  const assertIfErrorDyn = features.assertIfErrorDyn;
+  const abortSignal =
+    features.abortSignal ||
+    (features.httpSignal && features.http) ||
+    (features.dynSignalKey && features.http) ||
+    features.fsWebStream ||
+    (features.nodeIsland && features.eventTarget);
+  // A feature that calls into another feature's units links those too
+  // (LINK_FEATURE_REQUIREMENTS), whichever fact selected it.
+  const linked = withRequiredLinkFeatures({
     ...(mod.workers ? { workers: true } : {}),
     ...(largePages ? { largePages: true } : {}),
+    ...(debugSources && mod.lib === undefined ? { conversionTrace: true } : {}),
     ...(youngNurseryRequested() && mod.lib === undefined ? { youngNursery: true } : {}),
     regex: features.regex,
     copying: features.copying,
@@ -17,20 +69,32 @@ export function executableLinkFeatures(mod: IrModule, largePages = false): Nativ
     bigintBytes: features.bigintBytes,
     fileHandle: features.fileHandle,
     fetch: features.fetch,
-    ...(features.eventTarget ? { eventTarget: true } : {}),
+    ...(features.eventTarget || features.fsWebStream ? { eventTarget: true } : {}),
     ...(features.wasm ? { wasm: true } : {}),
     ...(features.warningReplace ? { warningReplace: true } : {}),
+    ...(features.promiseRejectDyn ? { promiseRejectDyn: true } : {}),
     ...(jsObjectModelFact(features) ? { jsObjectModel: true } : {}),
     mutableBuffers: features.mutableBuffers,
-    ...(features.stdioExtended ? { stdioExtended: true } : {}),
     ...(features.fsFlags ? { fsFlags: true } : {}),
+    ...(features.fsExistsValue ? { fsExistsValue: true } : {}),
+    ...(features.moduleCompileCache ? { moduleCompileCache: true } : {}),
+    ...(features.sourceMap ? { sourceMap: true } : {}),
+    ...(features.fnMemberProps ? { fnMemberProps: true } : {}),
+    ...(features.fsBytesWrites ? { fsBytesWrites: true } : {}),
     ...(features.strdecDyn ? { strdecDyn: true } : {}),
     ...(features.processExtras ? { processExtras: true } : {}),
     ...(features.streamWriteErrors ? { streamWriteErrors: true } : {}),
-    ...(features.stdioWriteSlot ? { stdioWriteSlot: true } : {}),
+    ...(features.stdioObject ? { stdioObject: true } : {}),
+    ...(features.ttyColors ? { ttyColors: true } : {}),
+    ...(features.consoleOptions ? { consoleOptions: true } : {}),
+    ...(features.streamPipeEvents ? { streamPipeEvents: true } : {}),
+    ...(httpBodyIter ? { httpBodyIter: true } : {}),
+    ...(assertIfErrorDyn ? { assertIfErrorDyn: true } : {}),
+    ...(features.fsStreamSignal ? { fsStreamSignal: true } : {}),
     ...(features.nodeIsland ? { nodeIsland: true } : {}),
     ...(features.moduleNamespace ? { moduleNamespace: true } : {}),
     ...(features.moduleNamespaceDyn ? { moduleNamespaceDyn: true } : {}),
+    ...(features.moduleClass ? { moduleClass: true } : {}),
     ...(features.primitiveWrapper ? { primitiveWrapper: true } : {}),
     ...(features.iteratorProto ? { iteratorProto: true } : {}),
     zlib: features.zlib,
@@ -38,7 +102,7 @@ export function executableLinkFeatures(mod: IrModule, largePages = false): Nativ
     ...(features.zstd ? { zstd: true } : {}),
     assert: features.assert,
     inspect: features.inspect,
-    dynInvoke: features.dynInvoke,
+    dynInvoke: features.dynInvoke || features.fsWebStream || features.fsOpenAsBlob,
     dc: features.dc,
     dynAsync: features.dynAsync,
     ...(features.promiseGeneric ? { promiseGeneric: true } : {}),
@@ -46,31 +110,69 @@ export function executableLinkFeatures(mod: IrModule, largePages = false): Nativ
     ...(features.streamDyn ? { streamDyn: true } : {}),
     ...(features.handleProps ? { handleProps: true } : {}),
     ...(features.childLifecycle ? { childLifecycle: true } : {}),
+    ...(features.processFeatures ? { processFeatures: true } : {}),
+    // A child process an island made, in a native ChildProcess slot
+    // (scr_node_island_child.c): a program with both islands and child_process.
+    ...(features.nodeIsland && features.childProcess ? { islandChild: true } : {}),
     ...(features.childOptionExt ? { childOptionExt: true } : {}),
+    ...(features.cluster ? { cluster: true } : {}),
+    ...(features.spawnCaptureBytes ? { spawnCaptureBytes: true } : {}),
+    ...(features.childErrorFields ? { childErrorFields: true } : {}),
+    ...(features.childStreamFlow ? { childStreamFlow: true } : {}),
     ...(features.declAdopt ? { declAdopt: true } : {}),
     ...(features.typeOrigins ? { typeOrigins: true } : {}),
     ...(features.dynForAwait ? { dynForAwait: true } : {}),
+    ...(features.dynCollections ? { dynCollections: true } : {}),
     ...(features.dynIntegrityQueries ? { dynIntegrityQueries: true } : {}),
+    ...(features.reflectProtoTarget ? { reflectProtoTarget: true } : {}),
+    ...(features.classTestPrototype ? { classTestPrototype: true } : {}),
+    ...(features.recordSourceDelete ? { recordSourceDelete: true } : {}),
+    ...(features.recordViewFrozen ? { recordViewFrozen: true } : {}),
+    ...(features.rejectionEvents || features.processEvents || features.nodeIsland
+      ? { rejectionEvents: true }
+      : {}),
     ...(features.genBind ? { genBind: true } : {}),
+    ...(features.genReceiver ? { genReceiver: true } : {}),
+    ...(features.recordSourceGet ? { recordSourceGet: true } : {}),
+    ...(features.arrJoinStr ? { arrJoinStr: true } : {}),
     ...(features.eventsOnceSignal ? { eventsOnceSignal: true } : {}),
     ...(features.mime ? { mime: true } : {}),
-    ...(features.webStreams ? { webStreams: true } : {}),
-    ...(features.abortSignal ? { abortSignal: true } : {}),
+    ...(features.sqlite ? { sqlite: true } : {}),
+    ...(features.webStreams || features.fsWebStream ? { webStreams: true } : {}),
+    ...(features.fsWebStream ? { fsWebStream: true } : {}),
+    ...(features.fsUtf8Stream ? { fsUtf8Stream: true } : {}),
+    ...(features.webBodies ? { webBodies: true } : {}),
+    ...(abortSignal ? { abortSignal: true } : {}),
     ...(features.utilTiming ? { utilTiming: true } : {}),
+    ...(features.utilMarkPromiseAsHandled ? { utilMarkPromiseAsHandled: true } : {}),
+    ...(features.utilTraceSigInt ? { utilTraceSigInt: true } : {}),
     ...(features.dynBuffer ? { dynBuffer: true } : {}),
+    ...(features.fsPathValue ? { fsPathValue: true } : {}),
     ...(features.builtinValues ? { builtinValues: true } : {}),
     ...(features.stdlibPrototypeValue ? { stdlibPrototypeValue: true } : {}),
+    ...(features.dataViewPrototypeValue ? { dataViewPrototypeValue: true } : {}),
     ...(features.hostAbsentGlobals ? { hostAbsentGlobals: true } : {}),
+    ...(features.deferredFence ? { deferredFence: true } : {}),
+    ...(features.functionOwnWrite ? { functionOwnWrite: true } : {}),
     ...(features.arrayLikeDispatch ? { arrayLikeDispatch: true } : {}),
-    ...(features.builtinPrototypeValue ? { builtinPrototypeValue: true } : {}),
+    ...(features.builtinMethodValue ? { builtinMethodValue: true } : {}),
     ...(features.computedRequire ? { computedRequire: true } : {}),
     // Island code's signal and exit listeners join the events unit's
     // registries (scope-B NI-3).
     events: features.processEvents || features.nodeIsland === true,
     emitter: features.emitter,
-    symbol: features.symbol,
+    // util.inspect's function value carries
+    // Symbol.for('nodejs.util.inspect.custom') (inspectFunctionValue) and
+    // util.promisify consults Symbol.for('nodejs.util.promisify.custom')
+    // (utilPromisify): both build their symbol in scr_symbol.c.
+    symbol:
+      features.symbol ||
+      features.fsWebStream ||
+      features.inspectFunctionValue === true ||
+      features.utilPromisify === true,
+    ...(features.fsOpenAsBlob ? { fsOpenAsBlob: true } : {}),
     bigint: features.bigint,
-    ...(features.bigstats ? { bigstats: true } : {}),
+    ...(features.bigstats || features.fsOpenAsBlob ? { bigstats: true } : {}),
     searchParams: features.searchParams,
     qs: features.qs,
     utilPromisify: features.utilPromisify,
@@ -83,10 +185,12 @@ export function executableLinkFeatures(mod: IrModule, largePages = false): Nativ
     http2: features.http2,
     dgram: features.dgram,
     dnsPromises: features.dnsPromises,
+    dnsResolve: features.dnsResolve,
     dgramDyn: features.dgramDyn,
     textCodecDyn: features.textCodecDyn,
-    watch: features.fsWatch,
+    watch: features.fsWatch || features.fsWatchEvents,
     watchFile: features.fsWatchFile,
+    watchEvents: features.fsWatchEvents,
     foreignFfi: hasForeignFfiCallback(mod.ffiImports ?? []),
     nodeTest: features.nodeTest,
     tls: features.tls,
@@ -94,11 +198,46 @@ export function executableLinkFeatures(mod: IrModule, largePages = false): Nativ
     cipher: features.cipher,
     ecdh: features.ecdh,
     dh: features.dh,
+    argon2: features.argon2 || features.webcrypto,
+    mlkem: features.mlkem,
     pki: features.pki,
     ed25519: features.ed25519,
-    x509: features.x509,
+    // A TLS socket builds its peer-certificate object for tls.connect's
+    // checkServerIdentity, so the x509 units ride the TLS feature.
+    x509: features.x509 || features.tls,
     webcrypto: features.webcrypto,
     perfLoop: features.perfLoop,
+    ...(features.urlPattern ? { urlPattern: true } : {}),
+    ...(features.webSocket ? { webSocket: true } : {}),
     ...(features.icu ? { intl: true } : {}),
-  };
+  });
+  // COFF keeps scr_event_target.c's scr_dyn_invoke reference from the
+  // retained events-helper functions (their COMDATs survive /OPT:REF), so a
+  // Windows program that links the event-target unit links the dyn-invoke
+  // unit too. ELF and Mach-O drop the unreachable caller and keep the
+  // pay-for-use floor. dynInvoke requires no other unit.
+  if (coff && linked.eventTarget) linked.dynInvoke = true;
+  // COFF also keeps scr_async_dyn.c's process-listener introspection
+  // functions (process.listenerCount, process.listeners and
+  // process.removeAllListeners), which call the process event registries in
+  // scr_events.c. A program that links that unit for any other reason
+  // (util.parseArgs's dynamic values select the dyn-invoke unit, a held
+  // http2 session type the async unit) keeps those functions on Windows, so
+  // the events unit must link too. ELF and Mach-O drop the unreachable
+  // callers and keep the pay-for-use floor. Every program that reaches the
+  // functions selects the events unit with them (the PROCESS_EVENT lib fns).
+  // The condition is scr_async_dyn.c's predicate in runtime-pack-matrix.mjs.
+  if (
+    coff &&
+    (linked.dynAsync === true ||
+      linked.dynInvoke === true ||
+      linked.dc === true ||
+      linked.fileHandle === true ||
+      linked.fetch === true ||
+      linked.nodeIsland === true ||
+      linked.nodeTest === true ||
+      linked.dnsResolve === true)
+  )
+    linked.events = true;
+  return linked;
 }

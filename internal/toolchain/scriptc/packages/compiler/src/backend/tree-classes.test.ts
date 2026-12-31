@@ -260,6 +260,17 @@ test("a binary tree drops its reference-count word", () => {
   expect([...plan.rejected]).toEqual([]);
 });
 
+test.each([
+  ["undefined", [{ kind: "undefinedT" as const }, NODE]],
+  ["null | undefined", [{ kind: "nullT" as const }, NODE, { kind: "undefinedT" as const }]],
+])("`Node | %s` is the same node as `Node | null`", (_label, arms) => {
+  const mod = tree();
+  mod.unions = [{ id: "u0", arms }];
+  const plan = planTreeClasses(mod, FACTS);
+  expect([...plan.classes]).toEqual(["Node"]);
+  expect([...plan.rejected]).toEqual([]);
+});
+
 test("the accepted plan names the reads that transfer a node", () => {
   const plan = planTreeClasses(tree(), FACTS);
   // The constructor's two field stores are the reads that hand each
@@ -367,6 +378,68 @@ test("an array of nodes keeps the count", () => {
   expect(plan.rejected.get("Node")?.length).toBeGreaterThan(0);
 });
 
+test("undefined is as good an absence as null", () => {
+  // `left: Node | undefined`: both unit arms are one ABSENT value at
+  // runtime, so the nullable shape is the same.
+  const mod = tree();
+  mod.unions = [{ id: "u0", arms: [{ kind: "undefinedT" }, NODE] }];
+  const plan = planTreeClasses(mod, FACTS);
+  expect([...plan.classes]).toEqual(["Node"]);
+  expect([...plan.rejected]).toEqual([]);
+});
+
+test("a const alias of a field read is a borrow", () => {
+  // `const left = node.left` inside a function that does not own `node`:
+  // the node stays alive for the call that lent it, which outlives the
+  // local, so the alias is a borrow and the class keeps the tree layout.
+  const mod = tree();
+  mod.functions.push(
+    fn(
+      "readLeft",
+      [param("t.0", NODE)],
+      F64_T,
+      [
+        { kind: "varDecl", localId: "l.0", init: field(at("t.0"), "left"), loc },
+        { kind: "exprStmt", expr: isNil(at("l.0", MAYBE_NODE)), loc },
+        ret({ kind: "numLit", value: 0, type: F64_T, loc }),
+      ],
+      [local("l.0", MAYBE_NODE)],
+    ),
+  );
+  // readLeft reads its parameter and never releases it, so the emitter's
+  // call-lifetime analysis lists it as borrowed.
+  const plan = planTreeClasses(mod, {
+    borrowed: new Map([...FACTS.borrowed, ["readLeft", new Set([0])]]),
+  });
+  expect([...plan.classes]).toEqual(["Node"]);
+  expect([...(plan.borrows.get("readLeft") ?? [])]).toEqual(["l.0"]);
+  // The constructor's parameters are no borrows: it stores them.
+  expect(plan.borrows.get("%Node.constructor")).toBeUndefined();
+});
+
+test("an alias of a field of a node the function owns keeps the count", () => {
+  // The field read through an owner this function holds is a view: the
+  // owner may be moved or released while the alias lives, so the alias
+  // would outlive it.
+  const mod = tree();
+  mod.functions.push(
+    fn(
+      "own",
+      [],
+      { kind: "void" },
+      [
+        { kind: "varDecl", localId: "root.0", init: construct(nil(), nil()), loc },
+        { kind: "varDecl", localId: "l.0", init: field(at("root.0"), "left"), loc },
+        { kind: "exprStmt", expr: isNil(at("l.0", MAYBE_NODE)), loc },
+      ],
+      [local("root.0", NODE), local("l.0", MAYBE_NODE)],
+    ),
+  );
+  const plan = planTreeClasses(mod, FACTS);
+  expect([...plan.classes]).toEqual([]);
+  expect(plan.rejected.get("Node")).toContain("own: local l.0 aliases a node it does not own");
+});
+
 test("a node a function only builds inside an expression keeps the count", () => {
   // `show` names no tree local and returns nothing but a number, yet its
   // temporary expression hands a freshly built node to a dynamic value. The
@@ -417,4 +490,145 @@ test("a local both branches moved is not read after the join", () => {
   expect(plan.rejected.get("Node")).toEqual(
     expect.arrayContaining([expect.stringContaining("local t.0 is used after it was moved")]),
   );
+});
+
+test("each class is judged by the slots that mention it, in module order", () => {
+  // Two classes share a module. A slot that reaches a class through a
+  // container, a map value or a function type counts for that class and for
+  // no other, and the reasons keep the order of the module's slots.
+  const OTHER: IrType = { kind: "object", className: "Other" };
+  const mod = tree();
+  mod.classes!.push({ name: "Other", fields: [{ name: "n", type: F64_T }], loc });
+  mod.functions.push(
+    fn("%Other.constructor", [param("this.1", OTHER)], { kind: "void" }, []),
+    fn("pick", [param("all.0", arrayOf(OTHER))], F64_T, [
+      ret({ kind: "numLit", value: 0, type: F64_T, loc }),
+    ]),
+  );
+  mod.records = [
+    {
+      id: "r0",
+      fields: [{ name: "make", type: { kind: "func", params: [OTHER], ret: MAYBE_NODE } }],
+    },
+  ];
+  mod.globals = [
+    {
+      id: "%g.m.byName",
+      name: "byName",
+      type: { kind: "map", key: { kind: "string" }, value: OTHER },
+      mutable: false,
+    },
+    { id: "%g.m.trees", name: "trees", type: arrayOf(NODE), mutable: false },
+  ];
+  const plan = planTreeClasses(mod, {
+    borrowed: new Map([...FACTS.borrowed, ["%Other.constructor", new Set([0])]]),
+  });
+  const unfit = "holds it in a type that is neither the class nor null, undefined or it";
+  expect([...plan.classes]).toEqual([]);
+  expect(plan.rejected.get("Node")).toEqual([
+    `an object's field make ${unfit}`,
+    `global trees ${unfit}`,
+  ]);
+  expect(plan.rejected.get("Other")).toEqual([
+    `pick parameter all.0 ${unfit}`,
+    `pick local all.0 ${unfit}`,
+    `an object's field make ${unfit}`,
+    `global byName ${unfit}`,
+  ]);
+});
+
+test("a union that reaches itself through a container is walked once", () => {
+  // `type Forest = Node | Forest[]` in a global: the class is mentioned
+  // through the union's own array arm, and the slot keeps the count. A
+  // second class the union does not reach is judged without it.
+  const FOREST: IrType = { kind: "union", unionId: "u.forest" };
+  const WOODS: IrType = { kind: "union", unionId: "u.woods" };
+  const OTHER: IrType = { kind: "object", className: "Other" };
+  const mod = tree();
+  mod.unions!.push(
+    { id: "u.forest", arms: [arrayOf(WOODS), NODE] },
+    // Two unions that reach each other: each mentions what the other does.
+    { id: "u.woods", arms: [arrayOf(FOREST), { kind: "nullT" }] },
+  );
+  mod.classes!.push({ name: "Other", fields: [{ name: "n", type: F64_T }], loc });
+  mod.functions.push(fn("%Other.constructor", [param("this.1", OTHER)], { kind: "void" }, []));
+  mod.globals = [
+    { id: "%g.m.woods", name: "woods", type: WOODS, mutable: false },
+    { id: "%g.m.forest", name: "forest", type: FOREST, mutable: false },
+  ];
+  const plan = planTreeClasses(mod, {
+    borrowed: new Map([...FACTS.borrowed, ["%Other.constructor", new Set([0])]]),
+  });
+  const unfit = "holds it in a type that is neither the class nor null, undefined or it";
+  expect([...plan.classes]).toEqual(["Other"]);
+  expect(plan.rejected.get("Node")).toEqual([
+    `global woods ${unfit}`,
+    `global forest ${unfit}`,
+    `union u.forest ${unfit}`,
+    `union u.woods ${unfit}`,
+  ]);
+});
+
+test("a class whose own field holds a self-reaching union is judged", () => {
+  // `type Json = string | Json[]; class Other { data: Json }`: the rule
+  // about reference fields asks whether the field's type leads back to the
+  // class, and that question follows the union's array arm into the union.
+  const JSON_T: IrType = { kind: "union", unionId: "u.json" };
+  const OTHER: IrType = { kind: "object", className: "Other" };
+  const mod = tree();
+  mod.unions!.push({ id: "u.json", arms: [{ kind: "string" }, arrayOf(JSON_T)] });
+  mod.classes!.push({ name: "Other", fields: [{ name: "data", type: JSON_T }], loc });
+  mod.functions.push(fn("%Other.constructor", [param("this.1", OTHER)], { kind: "void" }, []));
+  const plan = planTreeClasses(mod, {
+    borrowed: new Map([...FACTS.borrowed, ["%Other.constructor", new Set([0])]]),
+  });
+  expect([...plan.classes]).toEqual(["Node", "Other"]);
+  expect([...plan.rejected]).toEqual([]);
+});
+
+test("a function that holds a node beside a self-reaching union is checked", () => {
+  // The linear-use check asks every local, result and expression type of a
+  // function that mentions the class whether it holds a node. Two unions
+  // that reach each other and never the class answer no.
+  const EVEN: IrType = { kind: "union", unionId: "u.even" };
+  const ODD: IrType = { kind: "union", unionId: "u.odd" };
+  const mod = tree({
+    functions: [
+      fn(
+        "weigh",
+        [param("tree.1", NODE), param("extra.1", EVEN)],
+        F64_T,
+        [
+          { kind: "varDecl", localId: "seen.1", init: at("extra.1", EVEN), loc },
+          ret(call("nodeCount", [at("tree.1")], F64_T)),
+        ],
+        [local("seen.1", EVEN)],
+      ),
+    ],
+  });
+  mod.unions!.push(
+    { id: "u.even", arms: [F64_T, arrayOf(ODD)] },
+    { id: "u.odd", arms: [{ kind: "string" }, arrayOf(EVEN)] },
+  );
+  const plan = planTreeClasses(mod, {
+    borrowed: new Map([...FACTS.borrowed, ["weigh", new Set([0])]]),
+  });
+  expect([...plan.classes]).toEqual(["Node"]);
+  expect([...plan.rejected]).toEqual([]);
+});
+
+test("a module with a self-reaching union and no class is planned without a walk", () => {
+  const JSON_T: IrType = { kind: "union", unionId: "u.json" };
+  const plan = planTreeClasses(
+    {
+      irVersion: 17,
+      sourceFile: loc.file,
+      entry: "%init.0",
+      functions: [fn("%init.0", [], { kind: "void" }, [], [local("j.0", JSON_T)])],
+      unions: [{ id: "u.json", arms: [{ kind: "string" }, arrayOf(JSON_T)] }],
+    },
+    { borrowed: new Map() },
+  );
+  expect([...plan.classes]).toEqual([]);
+  expect([...plan.rejected]).toEqual([]);
 });

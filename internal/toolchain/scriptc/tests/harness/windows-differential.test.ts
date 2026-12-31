@@ -44,17 +44,23 @@ import {
   readFileSync,
   renameSync,
   rmdirSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { emitSource } from "../../packages/compiler/src/frontend/ts7/emit.js";
-import typescript from "typescript/package.json" with { type: "json" };
+import ts5 from "typescript5";
 import { compile } from "@scriptc/compiler";
 import { requiresLibnode } from "./libnode.js";
-import { tscJsxOracleEntry, wantsTscJsx } from "./jsx-oracle.js";
+import { tscOracleEntry, wantsTscOracle } from "./jsx-oracle.js";
+import {
+  legacyDecoratorOracleEntry,
+  wantsDecoratorMetadata,
+  wantsLegacyDecorators,
+} from "./tsc-legacy-decorators.js";
+import { programDefines } from "./define-directive.js";
 
 const execFileAsync = promisify(execFile);
 const enabled = process.env["SCRIPTC_WIN"] === "1";
@@ -233,17 +239,30 @@ function wantsTscDecorators(file: string): boolean {
 /** The downleveled oracle entry's box-side name: unique per program, and
  * .mjs so the box's module detection cannot re-guess. */
 function decOracleName(file: string): string {
+  if (wantsLegacyDecorators(directiveHead(file))) return basename(legacyDecoratorOraclePath(file));
   return `${laneName(file)}.dec-oracle.mjs`;
+}
+
+/** The pinned TypeScript 7 emit of a legacy-decorator program, which the
+ * box runs in the entry's place (single-file programs only). */
+function legacyDecoratorOraclePath(file: string): string {
+  return legacyDecoratorOracleEntry(file, cacheDir, {
+    metadata: wantsDecoratorMetadata(directiveHead(file)),
+  });
 }
 
 /** Materializes the decorator downlevel under the test cache (a pure
  * function of the program bytes and the typescript version) and answers
  * the local path to ship. */
 function decOraclePath(file: string): string {
+  if (wantsLegacyDecorators(directiveHead(file))) return legacyDecoratorOraclePath(file);
   const src = readFileSync(file, "utf8");
-  const out = emitSource(src, "ts", { target: "es2022", module: "esnext" });
+  const out = ts5.transpileModule(src, {
+    compilerOptions: { target: ts5.ScriptTarget.ES2022, module: ts5.ModuleKind.ESNext },
+    fileName: file,
+  }).outputText;
   const key = createHash("sha256")
-    .update(typescript.version)
+    .update(ts5.version)
     .update("\0")
     .update(src)
     .digest("hex")
@@ -349,9 +368,9 @@ async function scpToLane(paths: string[]): Promise<void> {
  * type-strips .ts natively (same pinned version as the macOS lanes). */
 async function runWindowsNode(file: string): Promise<RunResult> {
   const name = laneName(file);
-  const entry = wantsTscJsx(directiveHead(file))
-    ? `${basename(dirname(tscJsxOracleEntry(file, cacheDir)))}\\main.js`
-    : wantsTscDecorators(file)
+  const entry = wantsTscOracle(directiveHead(file))
+    ? `${basename(dirname(tscOracleEntry(file, cacheDir)))}\\main.js`
+    : wantsTscDecorators(file) || wantsLegacyDecorators(directiveHead(file))
       ? decOracleName(file)
       : name === basename(file)
         ? name
@@ -368,16 +387,22 @@ async function runWindowsNode(file: string): Promise<RunResult> {
   const shims = directiveHead(file).includes("// @no-node-shims")
     ? ""
     : "--import ./comptime-shim.mjs ";
-  return runOnBox(`node ${transform}${nodep}${codegen}${shims}${entry}`);
+  return runOnBox(
+    `node ${transform}${nodep}${codegen}${shims}${entry}`,
+    programDefines(directiveHead(file))?.env,
+  );
 }
 
 function programInputs(file: string): string[] {
   if (!/\/main\.(ts|js|mjs|cjs)$/.test(file)) return [file];
+  // Files only: a package directory may be named like one (node_modules/widget.js).
   return [
     ...[...ENTRY_EXTS, "tsx", "jsx"].flatMap((ext) => globSync(join(file, `../**/*.${ext}`))),
     ...globSync(join(file, "../**/tsconfig.json")),
     ...globSync(join(file, "../**/package.json")),
-  ].sort();
+  ]
+    .filter((f) => statSync(f).isFile())
+    .sort();
 }
 
 async function crossCompile(file: string): Promise<string> {
@@ -387,10 +412,12 @@ async function crossCompile(file: string): Promise<string> {
   const outDir = join(cacheDir, key);
   mkdirSync(outDir, { recursive: true });
   const outPath = join(outDir, `${laneName(file)}.exe`);
+  const defines = programDefines(directiveHead(file));
   const result = await compile(file, {
     outPath,
     outDir,
     backend: "llvm",
+    ...(defines ? { define: defines.define } : {}),
   });
   if (!result.ok) {
     throw new Error(
@@ -411,9 +438,9 @@ async function shipProgram(file: string): Promise<void> {
   const programRoot = /\/main\.(ts|js|mjs|cjs)$/.test(file) ? join(file, "..") : file;
   // Decorator programs additionally ship the tsc downlevel the oracle
   // executes (the compiler still eats the real source above).
-  const oracleExtra = wantsTscJsx(directiveHead(file))
-    ? [dirname(tscJsxOracleEntry(file, cacheDir))]
-    : wantsTscDecorators(file)
+  const oracleExtra = wantsTscOracle(directiveHead(file))
+    ? [dirname(tscOracleEntry(file, cacheDir))]
+    : wantsTscDecorators(file) || wantsLegacyDecorators(directiveHead(file))
       ? [decOraclePath(file)]
       : [];
   await scpToLane([binary, programRoot, ...oracleExtra]);

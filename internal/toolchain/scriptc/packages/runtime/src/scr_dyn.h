@@ -1,3 +1,7 @@
+/*
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
+ */
 /* scriptc runtime — dynamic values: the checked-dynamic tree, native handles,
  * dyn promises, the ambient receiver and listener adapters (scr_json.c,
  * scr_dyn_handle.c, scr_async_dyn.c), and the message readers of typed
@@ -121,8 +125,12 @@ typedef enum {
  * always-linked storage or code: a program that never boxes the new handle
  * links byte-identical objects. Raising the capacity is a program-wide
  * layout change; do it in a change of its own, measured as neutral, and
- * only when the tags outgrow it. */
-#define SCR_DYNH_CAPACITY 128
+ * only when the tags outgrow it. 160: the tags added since the last pin (the
+ * URLPattern class's, the WebSocket client's and the compression streams'
+ * among them) took the list
+ * past 128. The tables are thread-local pointer rows, so the capacity
+ * changes no per-value representation. */
+#define SCR_DYNH_CAPACITY 160
 
 /* The handle-type tags the checked-dynamic tree can carry. The set is deliberately the
  * HANDLE kinds whose member surfaces already have complete static
@@ -201,6 +209,7 @@ typedef enum {
   X(MESSAGE_PORT, 36) \
   X(MIME_PARAMS, 81) /* util.MIMEParams (scr_mime.c) */ \
   X(MIME_TYPE, 82) /* util.MIMEType (scr_mime.c) */ \
+  X(MODULE_CLASS, 63) /* node:module's Module class object (scr_module_class.c) */ \
   X(MODULE_NAMESPACE, 79) /* module namespace object read through its exports (scr_module_namespace.c) */ \
   X(NAVIGATOR, 83) /* Node's navigator global (scr_node_builtin.c) */ \
   X(NET_BLOCK_LIST, 48) /* net.BlockList (scr_net.c) */ \
@@ -214,10 +223,14 @@ typedef enum {
   X(SEARCH_PARAMS, 33) /* live WHATWG URLSearchParams */ \
   X(SEGMENTER, 19) /* default Unicode grapheme segmentation */ \
   X(SEGMENTER_REFUSING, 80) /* word or sentence Segmenter whose segment() throws (scr_grapheme.c) */ \
+  X(SEGMENTER_WORD, 97) /* ICU word-granularity Segmenter (scr_intl.c) */ \
   X(SEGMENTS, 20) /* iterable immutable segmentation result */ \
+  X(SEGMENTS_WORD, 98) /* its word segmentation result (scr_intl.c) */ \
   X(SET, 25) /* native Set<unknown>, shared backing map */ \
   X(SHARED_ARRAY_BUFFER, 37) \
   X(SIGN, 67) /* node:crypto Sign (scr_pki.c) */ \
+  X(SPAWN_RES, 99) /* child_process spawnSync result (scr_child.c) */ \
+  X(STAT_WATCHER, 103) /* fs.watchFile's StatWatcher (scr_watch_file.c) */ \
   X(STDIO, 27) /* stable process stdin/stdout/stderr values */ \
   X(STRING_DECODER, 78) /* compiled StringDecoder record (scr_text_codec_dyn.c) */ \
   X(TEXT_DECODER, 76) /* compiled TextDecoder record (scr_text_codec_dyn.c) */ \
@@ -238,6 +251,9 @@ typedef enum {
   X(WEB_WRITABLE, 74) /* a TransformStream's WritableStream (scr_fetch.c) */ \
   X(WEB_WRITER, 75) /* WritableStreamDefaultWriter (scr_fetch.c) */ \
   X(WORKER, 35) \
+  X(WS_BYOB_CONTROLLER, 100) /* ReadableByteStreamController (scr_webstreams.c) */ \
+  X(WS_BYOB_READER, 101) /* ReadableStreamBYOBReader (scr_webstreams.c) */ \
+  X(WS_BYOB_REQUEST, 102) /* ReadableStreamBYOBRequest (scr_webstreams.c) */ \
   X(WS_BYTE_STRATEGY, 85) /* ByteLengthQueuingStrategy (scr_webstreams.c) */ \
   X(WS_COUNT_STRATEGY, 86) /* CountQueuingStrategy (scr_webstreams.c) */ \
   X(WS_RCONTROLLER, 87) /* ReadableStreamDefaultController (scr_webstreams.c) */ \
@@ -251,15 +267,47 @@ typedef enum {
   X(WS_WRITABLE, 95) /* WritableStream for checked-dynamic code (scr_webstreams.c) */ \
   X(WS_WRITER, 96) /* WritableStreamDefaultWriter (scr_webstreams.c) */
 
-/* Tags added since the last pin, by name only (see above). */
+/* Tags added since the last pin, by name only (see above). The byte-stream
+ * objects are pinned above at the values they had (100 to 102), so the two
+ * Intl formatters could join without renumbering them. */
 #define SCR_DYNH_NEW_TAGS(Y) \
-  Y(SEGMENTER_WORD) /* ICU word-granularity Segmenter (scr_intl.c) */ \
-  Y(SEGMENTS_WORD) /* its word segmentation result (scr_intl.c) */
+  Y(ASYNC_HOOK) /* async_hooks AsyncHook (scr_async_dyn.c) */ \
+  Y(ASYNC_RESOURCE) /* async_hooks AsyncResource (scr_async_dyn.c) */ \
+  Y(CHILD_CHANNEL) /* subprocess.channel's Control object (scr_child.c) */ \
+  Y(CLOSE_EVENT) /* CloseEvent (scr_event_target.c) */ \
+  Y(CLUSTER_WORKER) /* node:cluster worker handle (scr_cluster.c) */ \
+  Y(DNS_RESOLVER) /* node:dns Resolver (scr_dns_resolve.c) */ \
+  Y(DNS_RESOLVER_PROMISES) /* node:dns/promises Resolver (scr_dns_resolve.c) */ \
+  Y(ELD_HISTOGRAM) /* monitorEventLoopDelay IntervalHistogram (scr_perf_loop.c) */ \
+  Y(HISTOGRAM) /* createHistogram RecordableHistogram (scr_perf_loop.c) */ \
+  Y(INTL_DATE_TIME_FORMAT) /* Intl.DateTimeFormat (scr_intl.c) */ \
+  Y(INTL_LIST_FORMAT) /* Intl.ListFormat (scr_intl.c) */ \
+  Y(INTL_NUMBER_FORMAT) /* Intl.NumberFormat (scr_intl.c) */ \
+  Y(MAC) /* crypto.createMac's Mac (scr_lib.c) */ \
+  Y(NET_BOUND_SOCKET) /* net.BoundSocket (scr_net.c) */ \
+  Y(PERF_ENTRY_LIST) /* PerformanceObserverEntryList (scr_perf.c) */ \
+  Y(PERF_OBSERVER) /* PerformanceObserver (scr_perf.c) */ \
+  Y(RUN_SCOPE) /* async_hooks RunScope — AsyncLocalStorage.withScope (scr_async_dyn.c) */ \
+  Y(SLIDING_HISTOGRAM) /* perf_hooks SlidingWindowHistogram (scr_perf_loop.c) */ \
+  Y(SOURCE_MAP) /* node:module SourceMap (scr_source_map.c) */ \
+  Y(SQLITE_DB) /* node:sqlite DatabaseSync (scr_sqlite.c) */ \
+  Y(SQLITE_ITERATOR) /* StatementSync.iterate()'s iterator (scr_sqlite.c) */ \
+  Y(SQLITE_LIMITS) /* node:sqlite DatabaseSync#limits (scr_sqlite.c) */ \
+  Y(SQLITE_SESSION) /* node:sqlite Session (scr_sqlite.c) */ \
+  Y(SQLITE_STATEMENT) /* node:sqlite StatementSync (scr_sqlite.c) */ \
+  Y(SQLITE_TAG_STORE) /* node:sqlite SQLTagStore (scr_sqlite.c) */ \
+  Y(TRACING) /* trace_events.Tracing (scr_async_dyn.c) */ \
+  Y(URL_PATTERN) /* the global URLPattern class (scr_urlpattern.c) */ \
+  Y(UTF8_STREAM) /* fs.Utf8Stream (scr_fs_utf8_stream.c) */ \
+  Y(WEAK_REF) /* WeakRef (scr_json.c) */ \
+  Y(WEBSOCKET) /* the global WebSocket client (scr_websocket.c) */ \
+  Y(WS_COMPRESSION) /* CompressionStream (scr_webstream_compress.c) */ \
+  Y(WS_DECOMPRESSION) /* DecompressionStream (scr_webstream_compress.c) */ \
+  Y(X509_CERT) /* node:crypto X509Certificate in dynamic slots (scr_x509.c) */
 
 /* Values below the largest pinned one that no tag holds, each with the
  * reason. Never reuse one without removing it here. */
 #define SCR_DYNH_UNASSIGNED(Z) \
-  Z(63) /* skipped: claimed by a branch that took another number */
 
 /* One member per pinned tag, sized value + 1, so its size is the largest
  * pinned value + 1: the new tags are numbered from there. Never instantiated. */
@@ -366,6 +414,10 @@ typedef enum {
   SCR_MESSAGE_PORT,
   /* A native handle cloned through its unit's ScrDynHandleTransfer. */
   SCR_MESSAGE_HANDLE,
+  /* A Map: entries as decimal-keyed children, key then value per entry. */
+  SCR_MESSAGE_MAP,
+  /* A Set: one child per entry, in insertion order. */
+  SCR_MESSAGE_SET,
 } ScrMessageKind;
 
 /* Readers for compiled 'message' listeners (ScrDynMessageListener), which
@@ -401,6 +453,13 @@ typedef struct {
   /* A namespace object's function member (scr_dyn_namespace_define), which
    * static member calls bypass: a change to its value fences instead. */
   bool fenced : 1;
+  /* An accessor a class instance's checked view installs for one of the
+   * class's accessor-backed members (scr_dyn_class_view_accessors). The
+   * view answers the member with the getter, but the member belongs to the
+   * class: own-property queries (Object.getOwnPropertyNames, a descriptor,
+   * hasOwnProperty) answer as they do on the instance, where the accessor
+   * is a prototype member. */
+  bool class_view : 1;
   /* Ordinary object insertion sets all three attributes true. */
   bool writable;
   bool enumerable;
@@ -459,6 +518,14 @@ typedef struct ScrDynTypedRecordOps {
    * NULL when the program never writes through a dynamic view, and for a
    * field whose storage it cannot replace (an inline union). */
   bool (*set)(void *rec, size_t index, const ScrDyn *value);
+  /* Object.setPrototypeOf's prototype the native record owns: `proto_get`
+   * answers it (+1; a null-kind value for the null prototype) or NULL when
+   * the record has none. `proto_set` stores it: it takes its own reference,
+   * a NULL pointer stores no prototype, and a null-kind value the null
+   * prototype. Emitted only for a shape the program can prototype; NULL in
+   * every other table. */
+  ScrDyn *(*proto_get)(void *rec);
+  void (*proto_set)(void *rec, ScrDyn *prototype);
 } ScrDynTypedRecordOps;
 /* A record capsule's ops while it answers from the native record (no view
  * created yet), or NULL. */
@@ -470,11 +537,27 @@ const ScrDynTypedRecordOps *scr_dyn_typed_ref_live_record(const ScrDyn *d);
  * TypeError before anything changes. */
 void scr_dyn_decl_adopt(ScrDyn *source, ScrDyn *capsule);
 void scr_dyn_adopt_shared(ScrDyn *source, ScrDyn *capsule);
+/* The same for a conversion without an assertion: all of `source` becomes
+ * one object with the value built from it, or nothing changes. */
+void scr_dyn_adopt_whole(ScrDyn *source, ScrDyn *capsule);
+/* The collection key's adoption (dynCheck.keyIdentity): the same whole
+ * walk, refusing (SC2020) a source it cannot make one object with the built
+ * key instead of leaving the copy. */
+void scr_dyn_adopt_key(ScrDyn *source, ScrDyn *capsule);
+/* A key conversion of a source the adopting walk did not take: the built key
+ * must be the source's own object (or a view of it), or the refusal. */
+void scr_dyn_key_check(const ScrDyn *source, const void *key);
+bool scr_dyn_adoptable(const ScrDyn *source);
 /* A checked conversion into a type an npm package declares failed
  * (scr_type_origin.c, linked by programs with such checks): the pending
  * TypeError's message gains the declaration and the type patch that would
  * admit the value. `origin` is the compiler's origin string. */
 void scr_type_origin_note(const char *origin);
+/* A checked conversion failed in a dev build (scr_conversion_trace.c,
+ * linked by executables built with debug sources): with
+ * SCRIPTC_CONVERSION_TRACE set, the pending TypeError and `where`, the
+ * conversion's position as a stack frame line, go to stderr. */
+void scr_conversion_trace(const char *where);
 
 /* Prototype members of a compiled class seen as `unknown`, emitted per
  * class by the compiler: the string names of methods, getters and setters
@@ -492,6 +575,16 @@ typedef struct ScrDynTypedClassOps {
    * instance (+1), or NULL with a pending exception from the getter;
    * NULL when the class has no such getter. */
   ScrStr *(*string_tag)(void *instance);
+  /* The class's accessor-backed members, nearest declaration first: one
+   * entry per name that a `get` accessor at or above the class answers.
+   * The view installs each as a non-enumerable accessor of its own, so a
+   * field copied behind a getter reads the value the getter answers
+   * instead of undefined.
+   *   accessor_get: +1 value member `index` answers for `instance`, or
+   *                 NULL with a pending exception from the getter. */
+  size_t accessor_count;
+  ScrStr *const *accessor_names; /* immortal member-name strings */
+  ScrDyn *(*accessor_get)(void *instance, size_t index);
 } ScrDynTypedClassOps;
 
 /* A compiled JavaScript class whose instances record their own properties
@@ -541,19 +634,40 @@ struct ScrDyn {
     ScrStr *str; /* owned */
     ScrBytes *bytes; /* owned (SCR_DYN_BYTES) */
     ScrBigInt *bigint; /* owned (SCR_DYN_BIGINT) */
-    /* Callbacks keep the optional symbol unit out of symbol-free binaries. */
-    struct { ScrSym *value; void (*release)(ScrSym *); ScrStr *(*render)(ScrSym *); ScrStr *(*description)(ScrSym *); } symbol;
-    struct { size_t len; size_t cap; ScrDyn **items; struct ScrDyn *properties; bool sealed; bool frozen; unsigned char *presence; struct ScrDynRegion *region; } arr; /* owned; NULL presence means dense; region: see ScrDynRegion */
+    /* Callbacks keep the optional symbol unit out of symbol-free binaries.
+     * `registered` marks a `Symbol.for` symbol, which lives in the global
+     * registry and is therefore not a weak target. */
+    struct { ScrSym *value; void (*release)(ScrSym *); ScrStr *(*render)(ScrSym *); ScrStr *(*description)(ScrSym *); bool registered; } symbol;
+    /* `len` is the DENSE prefix: items[0…len-1] are the values a direct
+     * items[i] read may touch, and every consumer of this payload is
+     * written against it. `length` is the array's own length, which
+     * exceeds len only when a write (or a length assignment) named an
+     * index far past the end: those elements live in `properties` under
+     * their index spelling, and reads reach them through the hole
+     * fallback (scr_dyn_arr_at → scr_dyn_arr_named_get). The field is last
+     * so no other payload offset moves, and only the SCR_JS_OBJECT_MODEL
+     * build reads or writes it (scr_dyn_arr_length inlines to len
+     * otherwise). */
+    struct { size_t len; size_t cap; ScrDyn **items; struct ScrDyn *properties; bool sealed; bool frozen; unsigned char *presence; struct ScrDynRegion *region; size_t length; } arr; /* owned; NULL presence means dense; region: see ScrDynRegion */
     struct {
       size_t len; /* own string-keyed properties, in both modes */
       size_t cap; /* capacity of entries (dictionary mode) or slots (layout mode) */
       /* Layout mode (`layout` non-NULL): slots[i] holds the value of the
        * property layout->keys[i] names, a writable, enumerable,
        * configurable data property. Dictionary mode (`layout` NULL):
-       * entries hold keys, values and attributes. See ScrLayout. */
+       * entries hold keys, values and attributes. See ScrLayout.
+       *
+       * A layout slot is one jsval word as scr_js.h defines it, not a
+       * scr_dyn pointer: a number, boolean, null or undefined is its
+       * immediate, and every other value is its cell tag over an owned
+       * scr_dyn node (so a number property costs no box and the compiler's
+       * inline caches read and write the 8-byte word directly). Dictionary
+       * mode keeps plain scr_dyn pointers. Declared void ** because this
+       * header is included from scr_js.h itself; the slot helpers below
+       * convert to and from scr_dyn values at the boundary. */
       union {
         ScrDynEntry *entries;
-        struct ScrDyn **slots;
+        void **slots;
       };
       /* Optional identity of the typed record that produced this ordinary
        * snapshot. Empty records and callback interfaces can retain their
@@ -562,7 +676,11 @@ struct ScrDyn {
        * interfaces may request a fresh snapshot with the true arm. */
       void *source_identity;
       ScrDyn *(*source_access)(void *, bool materialize);
-      struct ScrDynObjectIndex *index; /* dictionary mode: optional wide-object lookup; owns no values */
+      /* Dictionary mode: the optional wide-object lookup. Layout mode with
+       * more than one word of slots: the traced-slot bitmap, a block whose
+       * first word is its capacity in words (NULL when no slot holds a
+       * traced value; the two modes never coexist). Owns no values. */
+      struct ScrDynObjectIndex *index;
       /* On a runtime-built class prototype (e.g. url.Url.prototype) and
        * on a compiled class's prototype object: the constructor name
        * (static or immortal text) util.inspect prints for objects
@@ -660,18 +778,50 @@ _Static_assert(sizeof(((ScrDyn *)0)->v.arr) <= sizeof(((ScrDyn *)0)->v.typed_ref
 _Static_assert(sizeof(void *) != 8 || offsetof(ScrDyn, v.obj.layout) == 80, "v.obj.layout offset");
 _Static_assert(sizeof(void *) != 8 || offsetof(ScrDyn, v.obj.slots) == 32, "v.obj.slots offset");
 _Static_assert(sizeof(void *) != 8 || offsetof(ScrDyn, v.obj.region) == 72, "v.obj.region offset");
+/* The emitter loads the object model build's length at these offsets
+ * (dyn.ts arrLengthOf), so both pointer widths are pinned. */
+_Static_assert(sizeof(void *) != 8 || offsetof(ScrDyn, v.arr.length) == 72, "v.arr.length offset");
+_Static_assert(sizeof(void *) != 4 || offsetof(ScrDyn, v.arr.length) == 44, "v.arr.length offset (wasm32)");
+
+/* An array's own length. Equal to the dense prefix length `len` unless the
+ * JavaScript object model build stored an element past it (see the arr
+ * payload's comment). Without that build the field is never touched, and
+ * the macro is the same read the call sites made before it existed. The
+ * emitted keyed read's `length` answer loads the field directly at its
+ * offset in that build, which the assert above pins. */
+#ifdef SCR_JS_OBJECT_MODEL
+#define scr_dyn_arr_length(d) ((d)->v.arr.length)
+#else
+#define scr_dyn_arr_length(d) ((d)->v.arr.len)
+#endif
+
+/* Moves the dense prefix, and with it the array's length. A dense mutation
+ * only runs while the two agree (a length past the prefix sends the call to
+ * the property table), so every dense path keeps them equal: a pop, shift or
+ * splice that shrank only `len` would leave a length no element back.
+ * Macros rather than functions: without that build they expand to the same
+ * assignments the call sites made before the length existed, so the default
+ * build's code is unchanged. */
+#ifdef SCR_JS_OBJECT_MODEL
+#define scr_dyn_arr_set_len(d, n) ((d)->v.arr.length = (n), (d)->v.arr.len = (n))
+/* One shorter, as an expression: the value the prefix and length move to. */
+#define scr_dyn_arr_dec_len(d) ((d)->v.arr.length = --(d)->v.arr.len)
+#else
+#define scr_dyn_arr_set_len(d, n) ((d)->v.arr.len = (n))
+#define scr_dyn_arr_dec_len(d) (--(d)->v.arr.len)
+#endif
 
 /* ── layouts ───────────────────────────────────────────────────────────
  * An ordinary object (SCR_DYN_OBJ) is in one of two modes.
  *
  * Layout mode: v.obj.layout names the object's key sequence, a node of the
- * thread's interned transition tree, and v.obj.slots holds one value per
- * key (8 bytes per property). Every property of a layout-mode object is a
- * writable, enumerable, configurable data property; objects of one key
- * sequence share one layout, so a layout pointer proves which key sits at
- * each slot and which keys the object lacks (the dynamic tier's inline
- * caches key on it). New objects start in layout mode at the thread's
- * empty layout.
+ * thread's interned transition tree, and v.obj.slots holds one jsval word
+ * per key (8 bytes per property; scr_json.c's slot conversions). Every
+ * property of a layout-mode object is a writable, enumerable, configurable
+ * data property; objects of one key sequence share one layout, so a layout
+ * pointer proves which key sits at each slot and which keys the object
+ * lacks (the dynamic tier's inline caches key on it). New objects start in
+ * layout mode at the thread's empty layout.
  *
  * Dictionary mode: v.obj.layout is NULL and v.obj.entries holds keys,
  * values and attributes (ScrDynEntry). An object moves there, once and for
@@ -684,7 +834,11 @@ _Static_assert(sizeof(void *) != 8 || offsetof(ScrDyn, v.obj.region) == 72, "v.o
  * Layouts belong to one thread and live until its runtime state is torn
  * down; they are never owned by a parse region. Each holds one reference
  * to its key's bytes (scr_json.c's shared key storage). */
-#define SCR_LAYOUT_MAX_KEYS (8 * sizeof(size_t))
+/* One byte of ScrLayout.lookup stores slot + 1, so the last index (count - 1)
+ * is 254 and the cap is 255. Wide JSON/CSV rows (128 columns and up) stay in
+ * layout mode, where a property costs one slot word instead of a 48-byte
+ * dictionary entry. */
+#define SCR_LAYOUT_MAX_KEYS 255
 
 typedef struct ScrLayoutKey {
   char *key; /* shared key bytes; one reference belongs to the layout that added it */
@@ -762,16 +916,34 @@ static inline __attribute__((always_inline)) const char *scr_dyn_obj_key_at(cons
   return o->v.obj.entries[i].key;
 }
 
+/* Layout-slot conversion (scr_json.c). A layout slot is a jsval word (see
+ * the obj payload's comment): these read one as a scr_dyn value and write
+ * one from a scr_dyn value, so code that works on scr_dyn values is
+ * blind to the narrower representation. */
+/* The slot's value, owned (+1). */
+ScrDyn *scr_dyn_slot_take(void *word);
+/* `value` (moved, +1) as the word a slot holds. */
+void *scr_dyn_slot_from_value(ScrDyn *value);
+/* Releases a slot word the caller no longer stores. */
+void scr_dyn_slot_release(void *word);
+/* The slot's value, borrowed. An immediate is boxed into the object once,
+ * so the borrowed value stays valid as long as the object lives. */
+ScrDyn *scr_dyn_slot_borrow(ScrDyn *o, size_t i);
+/* Stores `value` (moved, +1) in the slot and returns the previous value
+ * (owned +1). */
+ScrDyn *scr_dyn_slot_exchange(ScrDyn *o, size_t i, ScrDyn *value);
+
 /* The value of data property i (borrowed); the undefined value for an
  * accessor property, whose functions scr_dyn_obj_prop_at answers. */
 static inline __attribute__((always_inline)) ScrDyn *scr_dyn_obj_value_at(const ScrDyn *o, size_t i) {
-  return o->v.obj.layout ? o->v.obj.slots[i] : o->v.obj.entries[i].value;
+  return o->v.obj.layout ? scr_dyn_slot_borrow((ScrDyn *)o, i) : o->v.obj.entries[i].value;
 }
 
 static inline __attribute__((always_inline)) ScrDynProp scr_dyn_obj_prop_at(const ScrDyn *o, size_t i) {
   const ScrLayout *layout = o->v.obj.layout;
   if (layout)
-    return (ScrDynProp){layout->keys[i].key, layout->keys[i].len, o->v.obj.slots[i], NULL, NULL,
+    return (ScrDynProp){layout->keys[i].key, layout->keys[i].len,
+                        scr_dyn_slot_borrow((ScrDyn *)o, i), NULL, NULL,
                         false, true, true, true};
   const ScrDynEntry *e = &o->v.obj.entries[i];
   return (ScrDynProp){e->key, e->key_len, e->value, e->getter, e->setter,
@@ -783,9 +955,9 @@ static inline __attribute__((always_inline)) ScrDynProp scr_dyn_obj_prop_at(cons
  * the layout pointer, so exit-time teardown can use it after the layouts
  * are freed. */
 static inline ScrDyn *scr_dyn_obj_exchange_value_at(ScrDyn *o, size_t i, ScrDyn *value) {
-  ScrDyn **slot = o->v.obj.layout ? &o->v.obj.slots[i] : &o->v.obj.entries[i].value;
-  ScrDyn *previous = *slot;
-  *slot = value;
+  if (o->v.obj.layout) return scr_dyn_slot_exchange(o, i, value);
+  ScrDyn *previous = o->v.obj.entries[i].value;
+  o->v.obj.entries[i].value = value;
   return previous;
 }
 
@@ -923,12 +1095,26 @@ static inline const ScrDynTypedArrayOps *scr_dyn_typed_ref_array_ops(const ScrDy
              : d->v.typed_ref.array;
 }
 
-/* BORROWED member lookup on a SCR_DYN_OBJ; NULL when the key is absent. */
+/* BORROWED own-member lookup on a SCR_DYN_OBJ; NULL when the key is absent.
+ * Own DATA properties answer their value. An own ACCESSOR answers this
+ * object model's placeholder for it (the undefined value): it is present,
+ * but a reader that wants its value must take a semantic Get
+ * (scr_dyn_option_read) so the getter runs with the right receiver, exactly
+ * once per read. A member a class view synthesizes is not an own property of
+ * the view and answers NULL. This is the lookup compiler-emitted presence
+ * probes call, so it deliberately never runs code. */
 ScrDyn *scr_dyn_obj_get(const ScrDyn *d, const char *key, size_t key_len);
+/* A member read for the iterator protocols (next/return): a property Get
+ * (accessors run once, as Node's does), a compiled generator's own method
+ * table first. +1, or NULL with the exception pending. */
+ScrDyn *scr_dyn_iterator_member(const ScrDyn *value, const char *key);
+/* V8's GetIterator TypeError for a value with no Symbol.iterator. Throws. */
+void scr_dyn_throw_not_iterable(const ScrDyn *value);
 /* Own-enumerable check on a SCR_DYN_OBJ. */
 bool scr_dyn_obj_enumerable(const ScrDyn *d, const char *key, size_t key_len);
 /* Stores own property `entry` of `source` on `target` with its attributes:
- * plain data properties by an ordinary write, others by their descriptor. */
+ * plain data properties by an ordinary write; the others, and an own
+ * `__proto__`, which an ordinary write would not store, by their descriptor. */
 void scr_dyn_copy_entry(ScrDyn *target, const ScrDyn *source, const ScrDynEntry *entry);
 /* Literal discriminator tests used before selecting a typed record layout.
  * Missing fields and different primitive kinds never match. Borrowed args. */
@@ -939,8 +1125,9 @@ bool scr_dyn_field_eq_bool(const ScrDyn *d, const ScrStr *key, bool value);
  * index in `values` of the string `d`'s own data property `key` holds, or
  * -1 when every literal test above fails (`d` is not an object, or its own
  * data property `key` holds no string among `values`), or -2 when only the
- * tests themselves can tell (a typed capsule, an accessor, or a property
- * `d` does not own). Borrowed args. */
+ * tests themselves can tell (an accessor, a property `d` does not own, a
+ * typed capsule that is not a record, or an island object, whose members
+ * live in Node). Borrowed args. */
 int32_t scr_dyn_discriminant_case(const ScrDyn *d, const ScrStr *key, ScrStr *const *values,
                                   size_t count);
 
@@ -949,12 +1136,28 @@ int32_t scr_dyn_discriminant_case(const ScrDyn *d, const ScrStr *key, ScrStr *co
  * member nodes. null/undefined receivers throw Node's catchable
  * TypeError. */
 ScrDyn *scr_dyn_obj_keys(const ScrDyn *v);
+/* A checked conversion's view of a value an island made (scr_json.c): the
+ * array's elements read through the handle into a native array, holes left
+ * absent; the object's own enumerable string keys read into a native object,
+ * leaving out the record's declared fields (`names`, `lens`, `count`) because
+ * the conversion reads those as ordinary property reads, so a getter runs
+ * once. Both answer +1, or NULL with an exception pending from a getter or a
+ * proxy trap. An array view of a value that is not an array answers NULL with
+ * nothing pending. */
+ScrDyn *scr_dyn_island_array(ScrDyn *value);
+ScrDyn *scr_dyn_island_object(ScrDyn *value, const char *const *names, const size_t *lens,
+                              size_t count);
 ScrDyn *scr_dyn_for_in_keys(const ScrDyn *v);
 /* for-in keys as a native string[] (+1); NULL with an exception pending. */
 ScrArr *scr_dyn_for_in_key_strs(const ScrDyn *v);
 bool scr_dyn_for_in_stable(const ScrDyn *v);
 /* Object.keys as a native string[] (+1); NULL with an exception pending. */
 ScrArr *scr_dyn_obj_key_strs(const ScrDyn *v);
+
+/* The own string keys a property copy snapshots (Node's [[OwnPropertyKeys]],
+ * strings only and without the enumerable filter). +1; NULL with the
+ * exception pending. */
+ScrArr *scr_dyn_own_key_strs_all(const ScrDyn *v);
 /* Object.entries as owned (key, value) pairs: compiled code moves each
  * pair into a native [string, any] row, then frees the snapshot with
  * scr_dyn_entry_pairs_free. NULL with an exception pending. */
@@ -980,6 +1183,9 @@ ScrDyn *scr_dyn_get_own_property_symbols(const ScrDyn *value);
 /* The own property stored under a symbol key on an object (borrowed), or
  * NULL when it has none. */
 ScrDynEntry *scr_dyn_own_symbol_entry(const ScrDyn *object, const ScrDyn *key);
+/* Whether `object` owns a callable Symbol.toPrimitive member (Node's
+ * hasBuiltInToString consults it before the toString owner). */
+bool scr_dyn_has_own_to_primitive(const ScrDyn *object);
 /* The own symbol-keyed property `key` of `object` as a property view
  * (scr_dyn_obj_prop_at; `key` and `key_len` name its private storage
  * key); false when there is none. */
@@ -994,8 +1200,8 @@ static inline bool scr_dyn_own_symbol_prop(const ScrDyn *object, const ScrDyn *k
 static inline void scr_dyn_copy_prop_at(ScrDyn *target, const ScrDyn *source, size_t i) {
   if (source->v.obj.layout) {
     ScrDynProp prop = scr_dyn_obj_prop_at(source, i);
-    ScrDynEntry entry = {(char *)prop.key, prop.key_len, prop.value, NULL, NULL,
-                         false, false, false, true, true, true};
+    ScrDynEntry entry = {.key = (char *)prop.key, .key_len = prop.key_len, .value = prop.value,
+                         .writable = true, .enumerable = true, .configurable = true};
     scr_dyn_copy_entry(target, source, &entry);
     return;
   }
@@ -1049,8 +1255,41 @@ ScrDyn *scr_dyn_new_null(void);
 ScrDyn *scr_dyn_new_bool(bool b);
 ScrDyn *scr_dyn_new_num(double n);
 ScrDyn *scr_dyn_native_set_new(const ScrDyn *seed);
+/* The bulk insert of a constructor seed into an existing native Set or Map
+ * handle, for a collection the checked-dynamic constructor created before it
+ * read the adder. False with the exception pending. */
+bool scr_dyn_native_collection_insert_seed(ScrDyn *collection, const ScrDyn *seed);
 ScrDyn *scr_dyn_native_set(ScrMap *value); /* borrowed backing, +1 box */
 bool scr_dyn_native_set_is(const ScrDyn *value);
+/* The ES2025 compositions over a set-like argument (scr_dyn_collections.c):
+ * the receiver is brand-checked, `other` runs GetSetRecord and the keys
+ * iterator. +1, or NULL with the exception pending. */
+ScrDyn *scr_dyn_set_combine(ScrDyn *receiver, const ScrStr *name, ScrDyn *other);
+/* Set(iterable) and Map(iterable) for a JavaScript source: the spec's
+ * constructor, which reads the class's adder (`add`/`set`) off the new
+ * collection (a program's own <Class>.prototype member runs per element)
+ * and closes the iterable when that call throws. A program that never
+ * materialized %<Class>.prototype%, or left the adder as the builtin, keeps
+ * the native constructor's bulk path. +1, or NULL with the exception
+ * pending. */
+ScrDyn *scr_dyn_collection_construct(const ScrStr *klass, ScrDyn *seed);
+/* The values of a Set handle as a checked-dynamic array in insertion order
+ * (scr_dyn_collections.c): the typed `new Set(seed)` path adds what a
+ * program's own `add` inserted to the native set it keeps. +1, or NULL with
+ * the exception pending. */
+ScrDyn *scr_dyn_set_values(ScrDyn *set);
+/* <Class>.prototype.forEach with an unchecked callback: Node's
+ * `<value> is not a function` for a non-callable one, and (value, key,
+ * collection) visits for a Map. +1 undefined or NULL. */
+ScrDyn *scr_dyn_collection_for_each(ScrDyn *receiver, const ScrStr *klass, ScrDyn *callback,
+                                    ScrDyn *this_arg);
+/* The interned method value of one <Class>.prototype member, and the interned
+ * %<Class>.prototype% object itself (+1). */
+ScrDyn *scr_dyn_collection_method(const ScrStr *klass, const ScrStr *name);
+ScrDyn *scr_dyn_collection_prototype(const ScrStr *klass);
+/* Object.getPrototypeOf: %<Class>.prototype% for a collection handle, else
+ * the ordinary prototype read. +1, or NULL with the exception pending. */
+ScrDyn *scr_dyn_collection_get_prototype(ScrDyn *value);
 ScrDyn *scr_dyn_native_map(ScrMap *value); /* borrowed backing, +1 box */
 /* `new Map(entries)` over a checked-dynamic seed: +1, or NULL with the
  * exception pending. */
@@ -1058,6 +1297,7 @@ ScrDyn *scr_dyn_native_map_new(const ScrDyn *seed);
 bool scr_dyn_native_map_is(const ScrDyn *value);
 void scr_regex_reset_last_index(ScrRegex *re, double index);
 ScrRegex *scr_regex_new_checked(const ScrDyn *pattern, const ScrDyn *flags);
+ScrRegex *scr_regex_call_checked(const ScrDyn *pattern, const ScrDyn *flags);
 ScrDyn *scr_dyn_native_url(ScrUrl *value);
 bool scr_dyn_native_url_is(const ScrDyn *value);
 ScrDyn *scr_dyn_native_search_params(ScrSearchParams *value);
@@ -1161,17 +1401,30 @@ void scr_dyn_symbol_key_placeholder(ScrDyn *value, ScrDyn *key);
 bool scr_dyn_has_key_computed(const ScrDyn *value, const ScrDyn *key);
 /* Reflect.has's target check: Node's TypeError pending for a primitive. */
 void scr_dyn_reflect_has_target(const ScrDyn *target);
+/* Reflect.getPrototypeOf's target check: Node's TypeError for any primitive. */
+void scr_dyn_reflect_get_prototype_target(const ScrDyn *target);
 bool scr_dyn_has_own_computed(const ScrDyn *value, const ScrDyn *key);
 bool scr_dyn_property_is_enumerable_computed(const ScrDyn *value, const ScrDyn *key);
 void scr_dyn_key_delete_computed(ScrDyn *value, const ScrDyn *key, bool strict);
 bool scr_dyn_reflect_delete_property(ScrDyn *target, const ScrDyn *key);
 ScrStr *scr_dyn_string_constructor(const ScrDyn *value);
+
+/* Publishes the consumer table (scr_dyn_ops.h). Call it before handing a
+ * checked-dynamic value to a unit that classifies it by comparing its
+ * retain/release function against the table. */
+void scr_dyn_publish_consumers(void);
 ScrDyn *scr_dyn_property_key_value(const ScrDyn *value);
 ScrDyn *scr_dyn_to_numeric(const ScrDyn *value);
 ScrDyn *scr_dyn_increment(const ScrDyn *value, bool increment);
+/* Unary minus: ToNumeric, then the negation of that number or BigInt. */
+ScrDyn *scr_dyn_negate(const ScrDyn *value);
 /* Internal constructor consumes a retained symbol with its native operations. */
 ScrDyn *scr_dyn_symbol_ref(ScrSym *value, void (*release)(ScrSym *), ScrStr *(*render)(ScrSym *), ScrStr *(*description)(ScrSym *));
 ScrDyn *scr_dyn_new_str(ScrStr *s);
+/* Throws Node's DataCloneError for a value the clone cannot carry:
+ * "<rendered> could not be cloned." with the structured clone's rendering
+ * (defined in scr_json.c). */
+void scr_clone_value_error(const ScrDyn *v);
 ScrDyn *scr_dyn_new_arr(void);
 ScrDyn *scr_dyn_array_constructor(void);
 /* Gives a builtin constructor value (Object, Array, Error) its builtin
@@ -1181,12 +1434,41 @@ void scr_dyn_fn_seed_prototype(ScrDyn *function, ScrDyn *prototype);
 /* The interned builtin constructor `name` (Object, Date, RegExp, Map, Set,
  * Promise, WeakMap, WeakSet) as a dynamic function value: +1. */
 ScrDyn *scr_dyn_global_constructor(const ScrStr *name);
-#ifdef SCR_JS_OBJECT_MODEL
-/* That table as the object model build reaches it: this unit installs the
- * hook when a program links both builds, and scr_json.c keeps its named
- * refusal where it is NULL. */
+/* The same lookup by C string; NULL when Node has no interned constructor
+ * of that name (no trap). */
+ScrDyn *scr_dyn_global_constructor_opt(const char *name);
+extern ScrDyn *(*scr_dyn_global_constructor_opt_hook)(const char *name);
+/* That table as another unit reaches it: scr_dyn_invoke.c installs the hook
+ * at startup when a program links it, and scr_json.c answers a value's
+ * `constructor` (a DataView's, a DOMException's) with the global's own value
+ * where it is set and keeps its named refusal where it is NULL. */
 extern ScrDyn *(*scr_dyn_global_constructor_hook)(const ScrStr *name);
-#endif
+/* The constructors a dynamic `new` of an interned global builds, installed
+ * by the compiler from main() only for programs whose features reach the
+ * family (date / mapSet / weakCollections / nodeIsland). A NULL hook answers
+ * the same TypeError a class whose implementing unit is not linked raises;
+ * a program that never constructs one keeps the family's unit out of the
+ * link through section collection. `args` is the argument array and `argc`
+ * its length, exactly as dyn_global_construct receives them. */
+typedef ScrDyn *(*ScrDynGlobalCtorFn)(const ScrDyn *args, size_t argc);
+/* Installs the handle `.constructor` hooks scr_json.c reads. Emitted from
+ * main() for every program that links this unit (features.dynInvoke), which
+ * is exactly when the startup constructor used to run. */
+void scr_dyn_global_constructor_install(void);
+/* Installs one constructor family. The install functions live here, in the
+ * optional unit, and ask the family's unit for its hook: the only symbol
+ * edge is from this unit to an always-linked base unit (scr_lib.c) or to
+ * scr_json.c, so no always-linked unit carries an undefined reference to an
+ * optional one on any object format. Emitted from main() only when the
+ * program links this unit and can reach the family. */
+void scr_dyn_ctor_date_install(void);
+/* Map, Set, WeakMap, WeakSet and WeakRef (all five live in scr_json.c). */
+void scr_dyn_ctor_collections_install(void);
+/* The family's hook, defined by the unit that builds it (scr_lib.c's Date,
+ * scr_json.c's collections). */
+ScrDynGlobalCtorFn scr_dyn_ctor_date_vtable(void);
+/* Fills `out` in order: Map, Set, WeakMap, WeakSet, WeakRef. */
+void scr_dyn_ctor_collections_vtable(ScrDynGlobalCtorFn *out);
 /* The interned function value of an error constructor ("TypeError"), or
  * NULL for other names. */
 ScrDyn *scr_dyn_error_constructor(const char *name);
@@ -1210,9 +1492,23 @@ void scr_dyn_fence_member(ScrDyn *object, const ScrStr *key);
  * ordinary read's +1 result and answers the inherited member in place of
  * an undefined one (scr_dyn_invoke.c). */
 ScrDyn *scr_dyn_inherited_read(const ScrDyn *d, const ScrStr *key, ScrDyn *read);
+/* The same answer for a program's non-constant-key read of an ordinary
+ * object (the backend's keyed-read helper), through the dyn-invoke unit's
+ * table when the program links it (scr_json.c). Takes `read`; +1, or NULL
+ * with the exception pending. The runtime's own reads do not call it. */
+ScrDyn *scr_dyn_computed_inherited_read(const ScrDyn *d, const ScrStr *key, ScrDyn *read);
 /* The member `key` read on Object.prototype itself, or NULL for any other
  * receiver (scr_dyn_invoke.c). */
 ScrDyn *scr_dyn_object_prototype_member(const ScrDyn *d, const ScrStr *key);
+/* Object.prototype.isPrototypeOf called with the receiver it was read on
+ * and one argument: Node's ToObject TypeError on a nullish receiver, false
+ * for a primitive argument, otherwise a walk of the argument's prototype
+ * chain comparing each link with the receiver by identity (scr_dyn_invoke.c).
+ * +1 answer, or NULL with the exception pending. */
+ScrDyn *scr_dyn_is_prototype_of(ScrDyn *receiver, ScrDyn *argument);
+/* scr_dyn_is_prototype_of as the bool a compiled call answers (false with
+ * the exception pending when it threw). */
+bool scr_dyn_is_prototype_of_bool(ScrDyn *receiver, ScrDyn *argument);
 bool scr_dyn_arr_has_index(const ScrDyn *arr, size_t index);
 void scr_dyn_arr_push_hole(ScrDyn *arr);
 ScrDyn *scr_dyn_new_obj(void);
@@ -1239,6 +1535,9 @@ ScrDyn *scr_dyn_open_iterator(const ScrDyn *value, int *kind, bool generators);
  * for-of protocol reads it. +1, or NULL with the error pending. */
 ScrDyn *scr_dyn_iterator_result_get(const ScrDyn *result, const char *key, size_t len);
 void scr_dyn_install_iterator_symbol(ScrDyn *key);
+/* Whether key is Symbol.iterator (false before the symbol unit registered
+ * it). Handle symbol_get ops outside that unit use it for their iterators. */
+bool scr_dyn_is_iterator_symbol(const ScrDyn *key);
 /* Symbol.for('nodejs.util.inspect.custom'): the symbol unit installs it
  * when the registry creates it; NULL (borrowed) until then. */
 void scr_dyn_install_inspect_custom_symbol(ScrDyn *key);
@@ -1249,6 +1548,11 @@ ScrDyn *scr_dyn_inspect_custom_symbol(void);
  * as a value (RuntimeFeatures bufferPrototypeObject). Borrows key; +1. */
 extern ScrSym *(*scr_sym_for_fn)(ScrStr *key);
 void scr_sym_for_install(void);
+/* Makes the well-known symbol `name` (Symbol.<name>), installing it as a
+ * program's own read does; set by the symbol unit's constructor, NULL in a
+ * program without the unit. A Proxy conversion makes Symbol.toPrimitive and
+ * Symbol.toStringTag through it. */
+extern void (*scr_sym_well_known_make_hook)(const char *name, size_t len);
 /* Installs ToNumber's Symbol.toPrimitive step (scr_dyn_number_coerce_js).
  * The program calls it before its entry when it reads Symbol.toPrimitive
  * (RuntimeFeatures toPrimitiveNumber). */
@@ -1256,6 +1560,7 @@ void scr_dyn_to_primitive_number_install(void);
 void scr_dyn_install_has_instance_symbol(ScrDyn *key);
 void scr_dyn_install_async_iterator_symbol(ScrDyn *key);
 void scr_dyn_install_async_dispose_symbol(ScrDyn *key);
+void scr_dyn_install_dispose_symbol(ScrDyn *key);
 void scr_dyn_install_species_symbol(ScrDyn *key);
 /* Records each well-known symbol the symbol unit creates. */
 void scr_dyn_install_well_known_symbol(ScrDyn *key);
@@ -1270,6 +1575,12 @@ ScrDyn *scr_dyn_async_iterator_symbol_value(void);
 /* True when key is Symbol.asyncDispose (registered by the symbol unit when
  * the program names it); handle symbol_get ops outside that unit use it. */
 bool scr_dyn_is_async_dispose_symbol(const ScrDyn *key);
+/* Symbol.asyncDispose as the symbol unit installed it (borrowed), or NULL
+ * before the program names it. */
+ScrDyn *scr_dyn_async_dispose_symbol_value(void);
+/* Whether key is Symbol.dispose (registered by the symbol unit when the
+ * program names it). */
+bool scr_dyn_is_dispose_symbol(const ScrDyn *key);
 ScrDyn *scr_dyn_array_values_function(void);
 ScrDyn *scr_dyn_array_from_iterator(const ScrDyn *value);
 ScrDyn *scr_dyn_iterator_result(ScrDyn *value);
@@ -1289,11 +1600,18 @@ double scr_dyn_collection_iterator_index(const ScrDyn *iterator);
  * than 2 and 3) and the index its next step reads from. */
 void scr_dyn_native_iterator_state(const ScrDyn *iterator, unsigned *kind, unsigned *selection,
                                    ScrMap **collection, double *index);
+/* For util.inspect: a retained (+1) reference to the collection a Map or Set
+ * iterator reads, or NULL once the iterator is exhausted. A render invokes
+ * program code between entries, and that code can consume the iterator, which
+ * drops the iterator's own reference to the collection; a render that keeps
+ * reading the collection holds it through this accessor. */
+ScrDyn *scr_dyn_native_iterator_source(const ScrDyn *iterator);
 /* A compiled program that boxes generators and calls iterator helpers on
  * untyped values registers the checked functions that read a generator
  * capsule's next and return methods (each takes the capsule). The
  * iterator helpers below then drive compiled generators. */
-void scr_dyn_set_generator_members(ScrDyn *next_getter, ScrDyn *return_getter);
+void scr_dyn_set_generator_members(ScrDyn *next_getter, ScrDyn *return_getter,
+                                   ScrDyn *throw_getter);
 /* An iterator helper method called on a synchronous generator capsule:
  * true with *out set (+1, or NULL with the exception pending) when
  * `method` is one. NULL until the program registers its generator
@@ -1318,13 +1636,25 @@ void *scr_dyn_obj_source_cast(const ScrDyn *d,
  * null_proto flavor flag above). */
 ScrDyn *scr_dyn_new_obj_null_proto(void);
 ScrDyn *scr_dyn_obj_create(ScrDyn *prototype);
+/* The same for a prototype the compiler built and registered for a class:
+ * its chain is fixed and it is never a typed capsule, so the checks that
+ * exist for user-supplied prototypes (validity, the reflection fence, the
+ * typed-capsule view) are skipped. Object creation in a loop pays them once
+ * per record otherwise (untyped-validate). */
+ScrDyn *scr_dyn_obj_create_class(ScrDyn *prototype);
 ScrDyn *scr_dyn_obj_create_with_properties(ScrDyn *prototype, ScrDyn *descriptors);
 /* The same, where each descriptor may be any object (scr_dyn_descriptor_snapshot). */
 ScrDyn *scr_dyn_obj_create_with_properties_shapes(ScrDyn *prototype, ScrDyn *descriptors);
 ScrDyn *scr_dyn_get_prototype_for_identity(ScrDyn *object);
+/* The prototype read of a class test's walk (scr_dyn_class_test.c, a gated
+ * unit): answers for every value, null where no program class's prototype
+ * can be on the chain, and scr_dyn_get_prototype_for_identity's answer for
+ * the values that have a chain. */
+ScrDyn *scr_dyn_class_test_prototype(ScrDyn *object);
 bool scr_dyn_bag_create_field(ScrDyn *bag, const ScrStr *key);
 bool scr_dyn_is_class_capsule(const ScrDyn *d);
 ScrDyn *scr_dyn_get_prototype(ScrDyn *object);
+bool scr_dyn_is_plain_object(ScrDyn *value);
 ScrDyn *scr_dyn_get_own_property_descriptors(ScrDyn *object);
 ScrDyn *scr_dyn_set_prototype(ScrDyn *object, ScrDyn *prototype);
 ScrDyn *scr_dyn_prevent_extensions(ScrDyn *object);
@@ -1358,6 +1688,12 @@ bool scr_bytes_instanceof_at(const ScrDyn *value, const ScrDyn *callee, const Sc
 bool scr_dyn_data_view_is(const ScrDyn *value);
 ScrDyn *scr_dyn_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what);
 ScrDyn *scr_bytes_construct(const ScrDyn *callee, const ScrDyn *args, const ScrStr *what);
+/* A Node module class value (`http.IncomingMessage`, `http2.Http2ServerRequest`,
+ * …): one ordinary function with a prototype object per (module, name) per
+ * program, so `instanceof` and `constructor` identity compare one value.
+ * Answers +1; NULL with the exception pending when the allocation failed.
+ * scr_json.c. */
+ScrDyn *scr_dyn_builtin_class_value(const ScrStr *module, const ScrStr *name, double arity);
 /* Installed by scr_dyn_invoke.c when it interns a builtin constructor value
  * (scr_dyn_global_constructor): false when `callee` is not one of them;
  * otherwise true with `new callee(...args)` in *result (+1, or NULL with
@@ -1407,6 +1743,10 @@ ScrDyn *scr_dyn_new_typed_ref_traced(
     const char *type_key, size_t type_key_len,
     ScrDyn *(*materialize)(void *),
     void (*commit)(void *, const ScrDyn *));
+/* Intern a type key built at run time (a stack buffer): the typed reference
+ * stores the returned pointer, which lives as long as the process. */
+const char *scr_dyn_type_key_intern(const char *key, size_t len);
+
 ScrDyn *scr_dyn_new_typed_ref_observed(
     void *ptr, void *(*retain)(void *), void (*release)(void *),
     const char *type_key, size_t type_key_len,
@@ -1415,6 +1755,9 @@ ScrDyn *scr_dyn_new_typed_ref_observed(
 bool scr_dyn_typed_ref_is(
     const ScrDyn *d, const char *type_key, size_t type_key_len);
 bool scr_dyn_typed_ref_is_key(const ScrDyn *d, const ScrStr *type_key);
+bool scr_dyn_typed_ref_brand_is_key(const ScrDyn *d, const ScrStr *type_key);
+bool scr_dyn_prototypes_replaced(void);
+bool scr_dyn_prototype_replaced(const ScrDyn *d);
 void *scr_dyn_typed_ref_unbox(const ScrDyn *d); /* +1 */
 /* Record views (scr_json.c): a checked conversion's view of the record a
  * capsule holds, or NULL. */
@@ -1448,6 +1791,16 @@ ScrDyn *scr_dyn_typed_ref_peek(const ScrDyn *d); /* +1 */
  * toString, the "[object EventTarget]" / "[object Event]" string of its
  * inherited @@toStringTag. */
 ScrDyn *scr_dyn_typed_ref_string_view(const ScrDyn *d);
+/* Registers the compiled String(instance) of a class (the method its
+ * conversion runs: [Symbol.toPrimitive]("string") or toString) under the
+ * type key of the class's instance capsules. The program registers them
+ * before it runs; an instance of a class the runtime has no function for
+ * keeps the conversion's refusal. */
+void scr_dyn_register_class_to_string(ScrStr *type_key, ScrDyn *fn);
+/* Whether the program registered a compiled String(instance) for the
+ * value's class (a conversion the program defines: Symbol.toPrimitive or
+ * toString). */
+bool scr_dyn_class_to_string_registered(const ScrDyn *d);
 void scr_dyn_typed_ref_commit(ScrDyn *d);
 /* Attach per-element access to a live array capsule (idempotent). Indexed
  * reads, `length`, in-range writes, `in`, own-property probes, and array
@@ -1471,6 +1824,11 @@ void scr_dyn_conversion_clear(void);
 void scr_record_source_note(void *rec, const ScrDyn *src, const char *const *names,
                             const size_t *lens, size_t count);
 bool scr_record_source_has(const void *rec);
+/* Whether the record answers reflection from its declared fields alone: no
+ * kept source, no link to a wider source (looked for when `may_link`), and
+ * no live capsule with a view, a prototype or symbol-keyed members of its
+ * own (scr_json.c). */
+bool scr_record_reflects_static(const void *rec, bool may_link);
 /* A conversion of a native record into a narrower record type links the
  * copy to its source when the source has properties the copy's type does
  * not declare (scr_json.c): `source` moves in and is released with the
@@ -1489,6 +1847,13 @@ void *scr_record_link_source(const void *copy);
  * that order. Undeclared keys are not copied, as the literal copies none. */
 void scr_record_source_spread(void *dst, const void *src, const char *const *names,
                               const size_t *lens, size_t count);
+/* `delete rec.key` of a key the record's declared layout does not hold
+ * (scr_record_source_delete.c, a gated unit): removes the own property
+ * from the record's kept source (a record view deletes from the record it
+ * views). Answers `delete`'s boolean: true when the property is gone, false
+ * when it survives — a frozen or non-configurable property, which strict
+ * code (`strict`) refuses with Node's TypeError instead. Borrows both. */
+bool scr_record_source_delete(void *rec, const char *key, size_t key_len, bool strict);
 /* Object.freeze of a record a program may freeze: sets SCR_RC_FROZEN in its
  * rc word (immortal records are left as they are). */
 void scr_record_freeze(void *record);
@@ -1512,6 +1877,61 @@ ScrStr *scr_dyn_typed_ref_class_tag(const ScrDyn *d);
 /* Attach the bag and prototype hooks of a capsule of a bag-tracked class
  * instance (idempotent). */
 void scr_dyn_typed_ref_bind_bag_class(ScrDyn *d, const ScrDynTypedBagClassOps *ops);
+/* A native stream seen as `unknown`, filled in by the stream unit with its
+ * first stream and NULL before. A capsule whose snapshot adapter is `view`
+ * itself holds a stream whose view is exactly the object `view` builds, so
+ * a question about one member of it needs no view.
+ *   get:    scr_typed_ref_stream_get, the read of one member.
+ *   has:    scr_typed_ref_stream_has, `in` and Reflect.has.
+ *   member: what the view of `stream` holds under `key`: 0 nothing, 1 a
+ *           data property (its value +1 in *value when `value` is not
+ *           NULL), 2 a method, -1 when only the view can say.
+ * The two questions are reached through the record and named by the stream
+ * unit alone, so a program without a stream links neither: all it carries
+ * is the comparison with `view`.
+ * One record for the process, not one per thread: the functions are the
+ * same for every thread, and a capsule that is no stream then pays one
+ * comparison with `view` and no thread-local read. The fields are atomic
+ * because every thread that makes its first stream while they are still
+ * NULL stores the same addresses; `view` goes in last, so a thread that
+ * reads it set reads the others set. */
+typedef struct ScrStreamRefHooks {
+  ScrDyn *(*_Atomic view)(void *stream);
+  ScrDyn *(*_Atomic get)(const ScrDyn *capsule, const ScrStr *key);
+  /* ScrStreamRefHooks.get with the caller's `receiver` (Reflect.get's third
+   * argument): a defined hook getter runs with that receiver as `this`. */
+  ScrDyn *(*_Atomic get_with_receiver)(const ScrDyn *capsule, const ScrStr *key,
+                                       const ScrDyn *receiver);
+  int (*_Atomic has)(const ScrDyn *capsule, const ScrStr *key);
+  int (*_Atomic member)(void *stream, const char *key, size_t key_len, ScrDyn **value);
+  /* The symbol-keyed member a live stream answers itself (its
+   * [Symbol.asyncIterator] method), +1, or NULL for the view to answer, and
+   * whether a capsule's payload is a live stream (a real type test; the
+   * address is in the unit's set only while the stream is allocated). */
+  ScrDyn *(*_Atomic symbol)(void *stream, const ScrDyn *key);
+  bool (*_Atomic is_stream)(const void *ptr);
+  /* A checked-dynamic member write on a live stream's capsule
+   * (`stream._flush = fn` after construction): true when the unit stored
+   * the value for the hook it names. */
+  bool (*_Atomic set)(ScrDyn *capsule, const ScrStr *key, const ScrDyn *value);
+  /* A checked-dynamic `delete stream._flush`: true when the unit removed
+   * the hook it names, as Node's own property delete does. */
+  bool (*_Atomic delete_key)(ScrDyn *capsule, const ScrStr *key);
+  /* Object.defineProperty on a live stream's capsule for a hook name: true
+   * when the unit stored the descriptor's value or accessor getter. */
+  bool (*_Atomic define)(ScrDyn *capsule, const ScrStr *key, const ScrDyn *descriptor);
+} ScrStreamRefHooks;
+extern ScrStreamRefHooks scr_stream_ref_hooks;
+/* ScrStreamRefHooks.get: what the view of live stream capsule `capsule`
+ * answers a read of `key`, which is no name of Object.prototype: +1, or
+ * NULL when the read needs the view. */
+ScrDyn *scr_typed_ref_stream_get(const ScrDyn *capsule, const ScrStr *key);
+/* ScrStreamRefHooks.has: whether the view of live stream capsule `capsule`
+ * holds `key`, as its own data property or as a method it inherits: 1 or
+ * 0, or -1 when the view must answer. */
+int scr_typed_ref_stream_has(const ScrDyn *capsule, const ScrStr *key);
+/* scr_stream_dyn_view as a capsule's snapshot adapter. */
+ScrDyn *scr_stream_ref_view(void *stream);
 /* The method `key` that a call on a bag-tracked class instance capsule
  * reads from its view, +1, when an ordinary data property answers it: an
  * own one (a declared field's value from its native slot, or another bag
@@ -1533,9 +1953,15 @@ const ScrStr *scr_dyn_typed_ref_class_name(const ScrDyn *d);
 /* Whether a class instance capsule's class prototype chain defines a
  * method or accessor named key; false for other values. */
 bool scr_dyn_typed_ref_class_has(const ScrDyn *d, const ScrStr *key);
-/* Fast keyed read on a live array capsule: +1 value for `length` and for
- * present or explicitly-undefined elements; NULL when the answer needs the
- * snapshot (holes, out-of-range, non-index names, or no bound ops). */
+/* The own member `key` of a live capsule, from its native value: +1 value
+ * for a present record field, an array's `length` and its present or
+ * explicitly-undefined elements; NULL when the capsule has no such member
+ * or the answer needs the snapshot (holes, out-of-range, or no bound ops). */
+ScrDyn *scr_dyn_typed_ref_own_get(const ScrDyn *d, const ScrStr *key);
+/* The keyed read d[key] of a capsule without its snapshot: the own member
+ * (scr_dyn_typed_ref_own_get), or undefined for a name that the snapshot of
+ * a live record or array would not own and nothing it inherits answers;
+ * NULL when the read needs the snapshot. */
 ScrDyn *scr_dyn_typed_ref_key_get(const ScrDyn *d, const ScrStr *key);
 /* +1 view of an own element of a bound live array capsule; NULL for a hole
  * or an index at or past its length. */
@@ -1546,6 +1972,31 @@ ScrDyn *scr_dyn_typed_ref_element(const ScrDyn *d, size_t index);
  * (other receivers, holes, out-of-range and non-index numbers), and the
  * caller takes the keyed path. Never throws. */
 ScrDyn *scr_dyn_index_get(const ScrDyn *d, double index);
+/* d[index] on a dynamic string (+1): the one-character string at an
+ * in-range integral UTF-16 index. NULL otherwise (out of range and
+ * non-integral numbers), and the caller takes the keyed path. Never
+ * throws. */
+ScrDyn *scr_dyn_string_index_get(const ScrDyn *d, double index);
+/* d[index] on a typed array or Buffer (+1): the element at an in-range
+ * integral index. NULL for a DataView (numeric keys name properties), out
+ * of range and non-integral numbers. Never throws. */
+ScrDyn *scr_dyn_bytes_index_get(const ScrDyn *d, double index);
+/* The answers of scr_dyn_index_set: the shortcut stored the element (or
+ * ignored an index the receiver does not have), raised while coercing the
+ * value or while fencing a receiver, or does not apply and the string-key
+ * path must answer. */
+typedef enum {
+  SCR_DYN_INDEX_NOT_HANDLED = 0,
+  SCR_DYN_INDEX_STORED = 1,
+  SCR_DYN_INDEX_THREW = 2,
+} ScrDynIndexSet;
+/* d[index] = value for a Number key (+0 control): the element store of a
+ * typed array or a dense array, without forming the key string. A number
+ * spells itself as the string-key path spells it, so the index -0 is the
+ * element 0. Borrows both operands; anything outside those receivers and
+ * their plain element stores answers SCR_DYN_INDEX_NOT_HANDLED, and the
+ * caller takes the keyed path (whose mode decides an assignment failure). */
+int scr_dyn_index_set(ScrDyn *recv, double index, ScrDyn *value);
 void *scr_dyn_typed_ref_cached_cast(
     const ScrDyn *d, const char *type_key, size_t type_key_len); /* +1/NULL */
 void scr_dyn_typed_ref_cache_cast(
@@ -1557,6 +2008,10 @@ ScrBytes *scr_dyn_bytes_unbox(const ScrDyn *d);
 bool scr_dyn_bytes_is(const ScrDyn *d, int elem);
 bool scr_dyn_typed_array_is(const ScrDyn *d, int elem);
 bool scr_dyn_util_type_is(const ScrDyn *value, const ScrStr *probe);
+/* isModuleNamespaceObject's brand over this thread's boxed namespaces. Set
+ * by scr_module_namespace_dyn.c (linked only into programs that box one);
+ * NULL means no value on this thread has the brand. */
+extern SCR_TL bool (*scr_module_namespace_dyn_is)(const ScrDyn *value);
 
 /* Primitive wrapper objects (scr_js_wrapper.c, linked only into programs
  * that create one): `new String/Number/Boolean` (kind 0/1/2) and ToObject,
@@ -1572,6 +2027,41 @@ bool scr_js_wrapper_instance_of(ScrDyn *value, double kind);
 ScrStr *scr_js_wrapper_object_tag(ScrDyn *value);
 bool scr_js_wrapper_type_is(ScrDyn *value, ScrStr *probe);
 ScrDyn *scr_js_wrapper_guard(ScrDyn *value, ScrStr *consumer);
+/* structuredClone's clone of a wrapper (scr_json.c's hook): +1 the same kind
+ * over the same primitive, or NULL when `value` is not a wrapper. Installed
+ * by the wrapper unit, so a program without one keeps the refusal. */
+extern SCR_TL ScrDyn *(*scr_js_wrapper_clone_hook)(const ScrDyn *value);
+/* The wrapper unit's primitive prototype of a kind (0 String, 1 Number,
+ * 2 Boolean), +1: the object X.prototype reads, so Object.getPrototypeOf(prim)
+ * answers it. NULL when the program links no wrapper unit. */
+extern ScrDyn *(*scr_js_wrapper_primitive_proto_hook)(double kind);
+/* The collection unit's class prototype of a Map, Set, WeakMap or WeakSet
+ * value (+1), NULL for any other value. Installed by scr_dyn_collections.c. */
+extern ScrDyn *(*scr_dyn_collection_proto_hook)(ScrDyn *value);
+/* Function.prototype as a value (+1), installed by the untyped-invoke unit
+ * (scr_dyn_invoke.c), which owns it; NULL when the program links no unit
+ * that can hold a function prototype. */
+extern ScrDyn *(*scr_dyn_function_proto_hook)(void);
+/* Stores Function.prototype's call, apply, bind and toString in the function
+ * prototype closure's reserved capture slot; installed by
+ * scr_dyn_builtin_methods.c, which owns those values, so a program that
+ * links no such unit leaves it NULL. A dynamic function-member read calls it
+ * before reading the slot, so a `fn.apply` read that precedes the program's
+ * first Function.prototype value read still answers the one interned object
+ * the later read answers. */
+extern void (*scr_dyn_function_members_hook)(void);
+/* Date.prototype as a value (+1), installed by scr_dyn_stdlib_prototype.c,
+ * which owns it; NULL when the program links no standard-library prototype
+ * unit (it cannot name Date.prototype then). */
+extern ScrDyn *(*scr_dyn_date_proto_hook)(void);
+/* ArrayBuffer.prototype as a value (+1), installed by
+ * scr_dyn_stdlib_prototype.c, which owns it; NULL when the program links no
+ * standard-library prototype unit (it cannot name ArrayBuffer.prototype
+ * then). */
+extern ScrDyn *(*scr_dyn_array_buffer_proto_hook)(void);
+/* Object.getPrototypeOf's answer for a primitive: its wrapper prototype
+ * where the program has one, else the per-kind cached ordinary object. +1. */
+ScrDyn *scr_dyn_primitive_prototype(double kind);
 ScrArr *scr_js_wrapper_guard_list(ScrArr *values, ScrStr *consumer);
 bool scr_js_wrapper_is_string_method(ScrDyn *member, ScrStr *name);
 ScrDyn *scr_js_wrapper_this_string(ScrDyn *value, ScrStr *name);
@@ -1627,9 +2117,24 @@ ScrDyn *scr_dyn_destructure_rest(const ScrDyn *src, const ScrStr *msg);
  * `spell` is the compile-time not-iterable wording, or NULL. +1, or NULL
  * with the error pending. */
 ScrDyn *scr_dyn_iter_take(const ScrDyn *src, size_t n, const char *spell);
+/* A WebIDL sequence conversion's values: true with *out a fresh array (+1) of
+ * what `src` yields — packed for arrays, typed arrays and native collections,
+ * stepped through the iterator protocol for any other object with
+ * Symbol.iterator (a compiled generator included). False with *out untouched
+ * when `src` is not an object with an iterator (the caller's record branch or
+ * its own not-iterable message), or with the exception pending from reading
+ * the iterator. */
+bool scr_dyn_sequence_values(const ScrDyn *src, ScrDyn **out);
 /* True for typed capsules that iterate through the protocol (a compiled
  * synchronous generator) rather than through their materialized view. */
 bool scr_dyn_iterates_by_protocol(const ScrDyn *value);
+/* Whether a collection constructor's seed yields its values without running
+ * program code: dense arrays, strings, bytes, dense typed views and
+ * collections pack, a native iterator over internal slots drains. Every
+ * other iterable steps through the iterator protocol, so the constructor
+ * inserts one entry per step. An array seed with a hole reads it through the
+ * prototype chain, where an inherited indexed getter runs, so it steps. */
+bool scr_dyn_seed_packs_natively(const ScrDyn *seed);
 /* Map constructor seeds: retain array inputs for live iteration, accept
  * nullish inputs as empty, and validate each entry before reading 0/1. */
 ScrDyn *scr_dyn_map_seed_entries(const ScrDyn *src);
@@ -1640,6 +2145,14 @@ ScrDyn *scr_weak_map_new(ScrDyn *entries);
 ScrDyn *scr_finalization_registry_new(ScrDyn *cleanup);
 bool scr_finalization_registry_is(const ScrDyn *value);
 ScrDyn *scr_weak_set_new(ScrDyn *values);
+/* WeakRef keeps its target alive; deref answers it, as Node answers a
+ * target the collector has not freed. */
+ScrDyn *scr_weak_ref_new(ScrDyn *target);
+bool scr_weak_ref_is(const ScrDyn *value);
+/* Ends this thread's weak-collection entries whose key or collection only
+ * the entries' own values keep alive; returns how many. A collector pass
+ * runs it by itself as the heap grows. */
+size_t scr_weak_collect_entries(void);
 ScrDyn *scr_dyn_from_entries(ScrDyn *entries);
 ScrDyn *scr_dyn_mark_snapshot(ScrDyn *value); /* consumes and returns +1 */
 /* Optional non-owning observers, installed by weak collections (worker
@@ -1649,13 +2162,38 @@ extern SCR_TL void (*scr_weak_dispose_hook)(void *);
 #endif
 void scr_weak_dispose(void *object);
 /* The for-of-over-dyn pack accessors (the emitted index loop drives them
- * over a scr_dyn_iter_pack result, which is ARR by construction).
- * scr_dyn_arr_len answers 0 for non-ARR kinds; scr_dyn_arr_at answers the
- * undefined singleton past the end (both never throw). scr_dyn_arr_at is
- * +1. */
+ * over a scr_dyn_iter_pack result, which is ARR by construction), and the
+ * element read of a computed-read helper: an integer index below the length
+ * reads the element. They answer for an ARR and for a live array capsule
+ * (the receiver scr_dyn_index_get answers; its elements come back in the
+ * keyed read's boxing, a hole through its plain view). scr_dyn_arr_len
+ * answers 0 for every other kind; scr_dyn_arr_at answers the undefined
+ * singleton for every other kind and past the end. scr_dyn_arr_at is +1. */
 double scr_dyn_arr_len(const ScrDyn *d);
 ScrDyn *scr_dyn_arr_at(const ScrDyn *d, double i);
+/* The dynamic arrays whose callback loop (forEach, map, ...) is running on
+ * this thread. A checked conversion of one of them to a typed array must not
+ * adopt it in place: the suspended loop reads the dynamic payload, which the
+ * adoption replaces. Enter and leave around the loop; active answers whether
+ * `arr` is one of them. */
+void scr_dyn_arr_iter_enter(ScrDyn *arr);
+void scr_dyn_arr_iter_leave(void);
+bool scr_dyn_arr_iter_active(const ScrDyn *arr);
 ScrDyn *scr_dyn_arr_named_get(const ScrDyn *d, const ScrStr *key);
+#ifdef SCR_JS_OBJECT_MODEL
+/* Writes canonical index `idx` past the array's dense prefix as an own
+ * property under its index spelling, growing the array's length to idx + 1.
+ * Borrows value. False with the exception pending when the array's
+ * attributes refuse the write. */
+bool scr_dyn_arr_sparse_put(ScrDyn *arr, size_t idx, ScrDyn *value);
+/* The canonical array index a property name spells (0…2^32-2, no leading
+ * zero), the same rule the index write applies. */
+bool scr_dyn_arr_index_key(const char *data, size_t len, size_t *out);
+/* Array.prototype.pop's element when the length extends past the dense
+ * prefix: the +1 element at last-1 (a hole reads through the prototype), or
+ * NULL with the exception pending when the own element refuses the delete. */
+ScrDyn *scr_dyn_arr_sparse_pop(ScrDyn *arr);
+#endif
 /* Whether the builtin Array.prototype object exists and carries `key`
  * before the method table installs; the inherited-read fallback leaves a
  * name it owns alone, since the read that reached it already answered. */
@@ -1665,6 +2203,10 @@ bool scr_dyn_array_prototype_owns(const ScrStr *key);
  * NULL when the chain reaches Array.prototype without it. +1. */
 ScrDyn *scr_dyn_arr_custom_member(const ScrDyn *d, const char *key, size_t key_len);
 void scr_dyn_obj_set(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value);
+/* An own data property on a function value: the closure's property table,
+ * created on first use (the compiler's function values share it). Moves
+ * `value`. */
+void scr_dyn_fn_set_prop(ScrDyn *function, const char *key, size_t key_len, ScrDyn *value);
 void scr_dyn_obj_set_field(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *value);
 ScrDyn *scr_dyn_define_property(ScrDyn *target, ScrDyn *key, ScrDyn *descriptor);
 /* The same, where the descriptor may be any object (scr_dyn_descriptor_snapshot). */
@@ -1693,10 +2235,20 @@ ScrDyn *scr_dyn_array_proto_call(ScrDyn *target, ScrStr *method, ScrDyn *args);
  * (scr_dyn_array_like.c, linked only into programs that call them from a
  * JavaScript source): +1, or NULL with the exception pending. */
 ScrDyn *scr_dyn_array_like_call(ScrDyn *recv, ScrStr *method, ScrDyn *args);
-/* Number.prototype or Boolean.prototype as a value, one object per thread
- * (scr_dyn_builtin_prototype.c, linked only into programs that read them
- * from a JavaScript source); `kind` is "Number" or "Boolean". +1. */
-ScrDyn *scr_dyn_builtin_prototype(const ScrStr *kind);
+/* Number.prototype or Boolean.prototype as a value, from the primitive
+ * wrapper unit that owns it (scr_js_wrapper.c): ONE object per kind, also
+ * the compiled constructor's `prototype` member (linked only into programs
+ * that read the values from a JavaScript source or create wrappers).
+ * `kind` is "Number" or "Boolean"; `constructor` is the compiled
+ * constructor value (borrowed). +1. */
+ScrDyn *scr_dyn_builtin_prototype(const ScrStr *kind, ScrDyn *constructor);
+/* A builtin prototype method as a function value (scr_dyn_builtin_methods.c,
+ * linked only into programs that read one from a JavaScript source).
+ * `owner` is "String" or "RegExp" and `member` its canonical spelling — the
+ * String trims ("trim", "trimStart", "trimEnd", so trimLeft/trimRight
+ * answer the same object as their standard twin) and RegExp's "exec",
+ * "test" and "toString". +1, one function per (owner, member) and thread. */
+ScrDyn *scr_dyn_builtin_method_value(const ScrStr *owner, const ScrStr *member);
 ScrDyn *scr_dyn_array_prototype(void); /* +1, installs native method adapters */
 ScrDyn *scr_dyn_array_prototype_base(void); /* +1, shared native array identity */
 /* Names the prototype object of a compiled class `name` for util.inspect
@@ -1715,9 +2267,27 @@ bool scr_dyn_is_error_prototype(const ScrDyn *d);
  * non-object kinds throw Node's catchable TypeErrors (strict-mode
  * wording). All three operands BORROWED (the value is retained in). */
 void scr_dyn_key_set(ScrDyn *recv, ScrStr *key, ScrDyn *value);
+/* The same write at a site whose name is known only at run time, tried
+ * first for a receiver of kind OBJ: true when the member was assigned to a
+ * plain record (layout mode, no prototype object, extensible) through its
+ * layout; false, with nothing done and nothing thrown, when the site must
+ * call scr_dyn_key_set. All three operands BORROWED. */
+bool scr_dyn_key_set_record(ScrDyn *recv, ScrStr *key, ScrDyn *value);
+/* A property DEFINITION (a member of a JavaScript object literal, dynObjLit):
+ * it creates or updates the own data property and never runs an inherited
+ * accessor, so a `__proto__` member is an ordinary own member instead of
+ * Object.prototype's prototype setter. A computed member coerces its key
+ * first (scr_dyn_key_define_computed). Every other key behaves as
+ * scr_dyn_key_set. All three operands BORROWED (the value is retained in). */
+void scr_dyn_key_define(ScrDyn *recv, ScrStr *key, ScrDyn *value);
+void scr_dyn_key_define_computed(ScrDyn *recv, ScrDyn *key, ScrDyn *value);
 /* The same in sloppy-mode code: an assignment strict mode refuses with a
  * TypeError is ignored. */
 void scr_dyn_key_set_sloppy(ScrDyn *recv, ScrStr *key, ScrDyn *value);
+/* A gated unit's write path that raises the strict-mode refusal notes it,
+ * right after the throw, so a sloppy-mode write drops exactly that
+ * exception (scr_dyn_key_set_sloppy) and propagates any other. */
+void scr_dyn_assign_failure_note(void);
 void scr_dyn_key_set_computed_sloppy(ScrDyn *recv, ScrDyn *key, ScrDyn *value);
 /* A named (non-index) property of an extensible, unfrozen ARR, stored as
  * scr_dyn_key_set stores it. Takes ownership of value. */
@@ -1746,13 +2316,22 @@ ScrDyn *scr_global_object(void);
 void scr_global_host_absent_install(ScrArr *names);
 /* True when the name is one of them — the error is pending in that case. */
 bool scr_global_host_absent_check(const char *key, size_t length);
-/* `key in <global object>`: the check above, then the global object's answer. */
-bool scr_global_host_absent_has(ScrStr *key);
+/* `key in <global object>`: the check above, then the global object's
+ * answer: the program's own properties and the names of Node's global
+ * object (`present`, the compiler's table). */
+bool scr_global_host_absent_has(ScrStr *key, ScrArr *present);
 /* The program's builtin-global lookup, a dyn function (borrowed); the first
  * installation stands. */
 void scr_global_values_install(ScrDyn *lookup);
 /* An object whose keys are what `for (key in globalThis)` visits (+1). */
 ScrDyn *scr_global_for_in_object(void);
+/* A read of a name no declaration binds (+1): the global object's own
+ * property of that name, or Node's ReferenceError (NULL, pending). */
+ScrDyn *scr_global_binding_read(ScrStr *name);
+/* The same property for `typeof name` (+1): undefined when absent. */
+ScrDyn *scr_global_binding_value(ScrStr *name);
+/* Whether the global object has that own property. */
+bool scr_global_binding_has(ScrStr *name);
 /* Node's navigator global (+1, one box per thread) and its members:
  * navigator.language (+1), navigator.languages (+1, one frozen array per
  * thread) and navigator.platform (+1). */
@@ -1775,20 +2354,62 @@ bool scr_dyn_in(const ScrDyn *v, const ScrStr *key);
 ScrStr *scr_dyn_typeof(const ScrDyn *d);
 /* Object.prototype.toString.call over the native checked-dynamic tree; +1. */
 ScrStr *scr_dyn_object_tag(const ScrDyn *d);
+/* The member `key` an ordinary object of `d`'s kind inherits from its
+ * builtin prototype (Object.prototype, Array.prototype, ...), or NULL when
+ * its own chain defines the name or nothing builtin does. +1. */
+ScrDyn *scr_dyn_inherited_member(const ScrDyn *d, const ScrStr *key);
+/* That table as scr_json.c reaches it: this unit installs the hook at
+ * startup when a program links it, and a JSON-only program keeps the
+ * undefined read. */
+extern ScrDyn *(*scr_dyn_inherited_member_hook)(const ScrDyn *d, const ScrStr *key);
+/* ToString of a native Proxy: ToPrimitive with the string hint runs
+ * through the Proxy's traps, as Node's does — @@toPrimitive first, then
+ * OrdinaryToPrimitive over 'toString' and 'valueOf', each member read with
+ * the get trap and called with the Proxy as `this`. Borrows; +1, or NULL
+ * with the exception pending (a trap threw, or no method answered a
+ * primitive). */
+ScrStr *scr_dyn_proxy_to_string(const ScrDyn *proxy);
 /* Receiver-kind-dispatched toString() (Buffer-flavored bytes decode per
  * enc — utf8 default; strings/numbers/booleans/arrays/objects answer
  * JS-exactly; undefined/null throw the catchable TypeError). Borrows; +1. */
 ScrStr *scr_dyn_to_string(const ScrDyn *d, const ScrStr *enc);
+/** V8's side-effect-free string of a value, the text Node quotes in an
+ * unhandled-rejection message and in Intl.ListFormat's element TypeError:
+ * primitives as String() answers, an array as [object Array], an object with
+ * its own toString as [object Object], any other object as #<Constructor>,
+ * and the builtins V8 never exposes as a toString tag as #<Name>. +1. */
+ScrStr *scr_dyn_side_effect_free_string(const ScrDyn *value);
 /* The method-call spelling `d.toString(enc?)`: identical, except a
  * null-prototype dictionary throws "<what> is not a function" — its
  * prototype chain has no toString (Node's answer). */
 ScrStr *scr_dyn_to_string_method(const ScrDyn *d, const ScrStr *enc, const ScrStr *what);
+/* Function.prototype.toString over the program's own functions: the module
+ * emits its functions' printed text keyed by closure entry point and
+ * installs the lookup at startup (function-source-text.ts in the compiler,
+ * scr_closure_source in dyn.ts). scr_dyn_fn_source_text answers the text for
+ * a function box with a row, NULL for one without (a builtin, which prints
+ * the native-code form). Neither throws; the text is static storage. */
+typedef const char *(*ScrDynFnSourceLookup)(const void *closure);
+void scr_dyn_fn_source_install(ScrDynFnSourceLookup lookup);
+const char *scr_dyn_fn_source_text(const ScrDyn *fn);
 ScrDyn *scr_dyn_object_prototype(void);
+/* Function.prototype as a value: the anonymous function (length 0, empty
+ * name) every function's prototype chain links to, and `Function.prototype`
+ * reads answer. +1, one function per thread. */
+ScrDyn *scr_dyn_function_prototype(void);
 ScrDyn *scr_dyn_error_prototype(void);
+/* The prototype object of the standard error class `kind` (SCR_ERR_*), or
+ * Error.prototype for kinds without a modelled standard class. +1. */
+ScrDyn *scr_dyn_error_prototype_for_kind(int kind);
 bool scr_dyn_inherits_error_prototype(const ScrDyn *value);
 ScrDyn *scr_dyn_error_capture_stack_trace_function(void);
 ScrDyn *scr_dyn_function_apply(void);
 ScrDyn *scr_dyn_reflect_apply(ScrDyn *target, ScrDyn *receiver, ScrDyn *arguments_list);
+/* Reflect.construct(target, argumentsList, newTarget): Node's construction
+ * with an explicit newTarget's prototype on the receiver. +1 or NULL with
+ * the exception pending. */
+ScrDyn *scr_dyn_reflect_construct(const ScrDyn *target, const ScrDyn *arguments,
+                                  const ScrDyn *new_target, bool explicit_new_target);
 ScrDyn *scr_dyn_apply_array_like(const ScrDyn *target, const ScrDyn *receiver, const ScrDyn *arguments, const char *what);
 bool scr_dyn_same_value(const ScrDyn *left, const ScrDyn *right);
 ScrDyn *scr_dyn_builtin_method(const ScrStr *prototype, const ScrStr *method);
@@ -1797,6 +2418,13 @@ ScrDyn *scr_dyn_builtin_method(const ScrStr *prototype, const ScrStr *method);
  * `prototype` is the same object). Named by the constructor whose interface
  * it carries; dyn.stdlibPrototype's implementation. */
 ScrDyn *scr_dyn_stdlib_prototype(const ScrStr *name);
+/* `DataView.prototype` as a value (+1, one object per thread): the
+ * getter/setter family, the buffer/byteLength/byteOffset accessors, the
+ * constructor and [[@@toStringTag]] = "DataView", over the view's brand
+ * check. `tag_key` is the Symbol.toStringTag key (borrowed), which the
+ * frontend passes so this unit needs no symbol entry points.
+ * dyn.dataViewPrototype's implementation (scr_data_view_proto.c). */
+ScrDyn *scr_data_view_prototype(ScrDyn *tag_key);
 ScrStr *scr_dyn_to_string_argument(const ScrDyn *d, const ScrDyn *argument, const ScrStr *what);
 ScrDyn *scr_dyn_value_of(const ScrDyn *d, const ScrStr *what);
 ScrStr *scr_dyn_error_string(const ScrDyn *d);
@@ -1808,6 +2436,19 @@ ScrStr *scr_dyn_string_coerce(const ScrDyn *d);
  * called, their throws propagating) — the WHATWG USVString conversions.
  * Borrows; +1 or NULL with the exception pending. */
 ScrStr *scr_dyn_string_coerce_js(const ScrDyn *d);
+/* Buffer.from's Symbol.toPrimitive lookup for a Date, with the receiver held
+ * across the getter. Node's from() reads the member once for its typeof and,
+ * only when that answer is callable, reads it a second time to call it, so an
+ * accessor runs twice and the second answer is the one called. *present
+ * reports whether the value owns the member at all: a Date without one
+ * inherits Date.prototype's conversion and keeps its class text, while any
+ * own member — a non-callable value, undefined, null, or a getter answering
+ * one of those — shadows it and leaves from()'s own argument validation in
+ * charge. +1 callable second answer; NULL with *present false for an absent
+ * member; NULL with *present true and no exception for a non-callable first
+ * answer; or NULL with the exception pending (a getter threw, or the second
+ * read was no longer callable and threw Node's "is not a function"). */
+ScrDyn *scr_dyn_to_primitive_method(const ScrDyn *value, bool *present);
 ScrStr *scr_regex_replace_callback(ScrStr *subject, ScrRegex *regex, ScrDyn *callback, bool all);
 bool scr_dyn_number_coerce_js(const ScrDyn *d, double *out);
 /* Direct-return ABI wrapper for compiler libCalls: JS ToNumber, or NaN
@@ -1826,10 +2467,31 @@ ScrDyn *scr_dyn_bitwise(const ScrDyn *left, const ScrDyn *right, const ScrStr *o
  * back to its runtime error and the class's stamped preorder interval
  * answers. A dyn value that never came from an error answers false. */
 bool scr_dyn_err_instanceof(const ScrDyn *d, double kind);
+/* The `instanceof` operator's answer against a built-in error class: the
+ * brand test above, or an object whose [[Prototype]] chain reaches the
+ * class's prototype (Object.create over an error prototype). */
+bool scr_dyn_err_instanceof_ordinary(const ScrDyn *d, double kind);
 /* Property read on a checked-dynamic object. Own fields take precedence;
  * runtime Error instances inherit their exact builtin constructor token.
  * The result is owned. */
 ScrDyn *scr_dyn_obj_read(const ScrDyn *d, const char *key, size_t key_len);
+/* The same read with an explicit receiver: an accessor found on `d` runs
+ * with `receiver` as `this`. The keyed collection constructor reads the
+ * class's adder off %<Class>.prototype% while the new collection is the
+ * receiver, so a getter-installed member sees the collection. The result is
+ * owned. */
+ScrDyn *scr_dyn_obj_read_with_receiver(const ScrDyn *d, const char *key, size_t key_len,
+                                       const ScrDyn *receiver);
+/* A runtime reader's semantic read of an OPTION object: an own data property
+ * answers directly (the fast path), an own accessor runs its getter with the
+ * option object as receiver, an inherited member is found on the prototype
+ * chain the same way, an exotic object answers through its own trap (a
+ * Proxy's get), and a checked-dynamic typed reference is materialized first.
+ * Missing members answer the undefined value. +1, or NULL with the exception
+ * pending, so a throwing getter stays catchable where the runtime call is.
+ * Runtime-internal: no compiler-emitted caller, so the compiler-facing ABI
+ * is unchanged. */
+ScrDyn *scr_dyn_option_read(const ScrDyn *options, const char *key, size_t key_len);
 /* A compiler-emitted read site with a constant key keeps one of these in
  * zero-initialized thread-local storage: the entry position where the key
  * was last found as an own data property and a reference to the interned
@@ -1876,6 +2538,8 @@ extern SCR_TL size_t scr_uncloneable_count;
 /* An %Error as the boundary's dyn shape ({name, message[, code]}).
  * Borrows; +1. */
 ScrDyn *scr_dyn_from_error(const ScrError *e);
+/* The Error a dynamic error box was built from (+1), or NULL. */
+ScrError *scr_dyn_error_value(const ScrDyn *d);
 void scr_error_register_dyn(const ScrVt *vt, ScrDyn *(*box)(void *));
 ScrDyn *scr_error_dyn_fields(const ScrError *e);
 /* The `stack` member an error view reads as a non-empty string, for
@@ -1899,6 +2563,15 @@ void scr_error_dyn_follow_bag(ScrDyn *view, const ScrDyn *bag, const ScrError *e
 void scr_dyn_obj_set_accessor(ScrDyn *obj, const char *key, size_t key_len, ScrDyn *getter, ScrDyn *setter);
 /* The getter or setter of an own accessor property, +1 (undefined when none). */
 ScrDyn *scr_dyn_obj_accessor_fn(const ScrDyn *obj, const char *key, size_t key_len, bool setter);
+/* A class instance's checked view answers the class's accessor-backed
+ * members through their getters: every member `ops` lists that the view
+ * does not already hold as an own property gets a non-enumerable accessor
+ * entry whose getter runs the member's getter on `instance` (the view keeps
+ * the instance alive, ±1 through `retain`/`release`). Own data fields are
+ * set before this runs, so a field that shadows a getter keeps its value.
+ * `view` borrowed; `instance` borrowed, NULL leaves the view unchanged. */
+void scr_dyn_class_view_accessors(ScrDyn *view, const ScrDynTypedClassOps *ops, void *instance,
+                                  void *(*retain)(void *), void (*release)(void *), ScrTraceFn trace);
 void scr_error_commit_dyn(ScrError *e, const ScrDyn *view);
 /* The reverse extraction, riding the same identity cache: a dyn error
  * that came from a runtime ScrError answers THAT instance (+1;
@@ -1913,6 +2586,17 @@ void scr_errdyn_put(ScrError *e, ScrDyn *d);  /* retains both sides */
 /* Sets an own property on an error: its checked-dynamic node, which casts
  * and util.inspect read. Moves value. */
 void scr_error_set_prop(ScrError *e, const char *key, size_t key_len, ScrDyn *value);
+/* The next error view built on this thread takes this own property before
+ * its class name. AssertionError's constructor assigns generatedMessage
+ * before name, and the view's shape is still being laid out when the first
+ * extra property is attached. Moves value; a pending seed is dropped when
+ * replaced. */
+void scr_error_seed_own_prop(const char *key, size_t key_len, ScrDyn *value);
+/* The seed if no view consumed it (+1), else NULL. */
+ScrDyn *scr_error_take_seed(void);
+/* Exit-cleanup registrations the seed made on this thread: one, however
+ * many assertions seed (the runtime tests pin it). */
+size_t scr_error_seed_registration_count(void);
 /* scr_throw_node_coded with an own `url` property (error.nodeThrow's
  * fourth argument). Borrows the strings; always throws. */
 SCR_COLD void scr_throw_node_coded_url(double kind, const ScrStr *code, const ScrStr *msg,
@@ -1923,7 +2607,16 @@ bool scr_dyn_truthy(const ScrDyn *d);
 /* Math.max/Math.min(...src) over an untyped iterable; `what` names the
  * source in V8's null/undefined spread TypeError. NaN with it pending. */
 double scr_dyn_math_fold(const ScrDyn *src, bool max, const ScrStr *what);
+/* Math.max/Math.min/Math.hypot over a call's argument pack, whose spread
+ * operands only the run time knows: every value converts through ToNumber
+ * once, in pack order; mode 0 max, 1 min, 2 hypot. NaN with an exception
+ * pending when a conversion throws. */
+double scr_dyn_math_fold_many(const ScrDyn *pack, double mode);
 int scr_dyn_has_instance_hook(const ScrDyn *value, const ScrDyn *callee);
+/* Whether `callee` defines Symbol.hasInstance anywhere on its static chain,
+ * without calling it (an island class crossing asks before it registers a
+ * representative that would replace the hook). */
+int scr_dyn_has_instance_property(const ScrDyn *callee);
 /* JS String() over a dyn value (arrays join, [object Object], the error
  * encoding renders "name: message"); borrowed, result +1, never throws. */
 ScrStr *scr_dyn_display(const ScrDyn *d);
@@ -1938,6 +2631,12 @@ bool scr_dyn_strict_eq(const ScrDyn *a, const ScrDyn *b);
  * function"; OBJ receivers call the own member. recv/args borrowed,
  * result owned (+1). MAY THROW (NULL with the exception pending). */
 ScrDyn *scr_dyn_prepare_method(ScrDyn *recv, const char *method);
+/* scr_dyn_prepare_method for a call site named Object.prototype.
+ * isPrototypeOf: answers the inherited method when the receiver's chain
+ * does not define the name (see scr_dyn_is_prototype_of). The compiler
+ * emits it only at such a site. Borrowed recv, result owned (+1), MAY
+ * THROW (NULL with the exception pending). */
+ScrDyn *scr_dyn_prepare_method_inherited(ScrDyn *recv, const char *method);
 ScrDyn *scr_dyn_invoke_prepared(ScrDyn *recv, ScrDyn *callee, const char *method, ScrDyn *const *args, size_t argc, const char *what);
 /* scr_dyn_invoke_prepared for a call site whose method name is a constant:
  * *mid_slot, the site's -1-initialized slot, caches the name's method id
@@ -1957,6 +2656,14 @@ ScrDyn *scr_dyn_invoke_buffer_search(ScrDyn *recv, ScrDyn *callee, const char *m
 ScrDyn *scr_dyn_invoke_buffer(ScrDyn *recv, ScrDyn *callee, const char *method, int32_t *mid_slot, ScrDyn *const *args, size_t argc, const char *what);
 ScrDyn *scr_dyn_invoke_buffer_wide(ScrDyn *recv, ScrDyn *callee, const char *method, int32_t *mid_slot, ScrDyn *const *args, size_t argc, const char *what);
 ScrDyn *scr_dyn_invoke(ScrDyn *recv, const char *method, ScrDyn *const *args, size_t argc, const char *what);
+/* The invoke unit installs itself here when it links: units that may call a
+ * dynamic method only for a value form (the wrapper prototype's generic
+ * string methods called through their function value) reach it through this
+ * pointer, so they do not make the whole invoke unit a link dependency of
+ * every program that boxes a primitive. NULL means the program links no
+ * untyped-call support, and the caller raises its own refusal. */
+extern ScrDyn *(*scr_dyn_invoke_fn)(ScrDyn *recv, const char *method, ScrDyn *const *args,
+                                    size_t argc, const char *what);
 /* A %TypedArray%.prototype method called on a checked typed array (not a
  * DataView): its answer (+1, or NULL with the exception pending), with
  * *handled false for a name it does not implement. */
@@ -1976,15 +2683,26 @@ ScrDyn *scr_dyn_fn_get(const ScrDyn *d, const char *key, size_t key_len);
 ScrDyn *scr_dyn_function_properties(const ScrDyn *function);
 /* The table a function value already has. +1, or NULL. */
 ScrDyn *scr_dyn_function_properties_existing(const ScrDyn *function);
-/* Object.defineProperties over dyn values (targets: OBJ and FUNC): each
- * descriptor's `value` becomes an own data property. OBJ targets preserve
- * writable/enumerable/configurable; FUNC targets still use plain properties.
- * get/set throw the "not supported yet" Error.
+/* The [[Prototype]] a function's own property table carries once
+ * Object.setPrototypeOf replaced it (+1, null included as the null value), or
+ * NULL while the function still links to Function.prototype. */
+ScrDyn *scr_dyn_function_prototype_override(const ScrDyn *function);
+/* Object.defineProperties over dyn values: every descriptor of the map is
+ * read and converted (scr_dyn_define_props_pending), then each is defined
+ * through scr_dyn_define_property, which decides what a target accepts.
+ * The map and a descriptor may be typed records held by reference.
  * Returns the target (+1, JS's return), or NULL with a pending catchable
- * TypeError (non-object target/descriptor — Node's messages). */
+ * TypeError (primitive target, bad map or descriptor: Node's messages). */
 ScrDyn *scr_dyn_define_props(ScrDyn *target, ScrDyn *descs);
 /* The same, where each descriptor may be any object (scr_dyn_descriptor_snapshot). */
 ScrDyn *scr_dyn_define_props_shapes(ScrDyn *target, ScrDyn *descs);
+/* Object.defineProperties' read-and-convert half, for the entry points that
+ * define the properties themselves (the handle property table): an array of
+ * [key, descriptor] pairs (+1), every descriptor read and converted before
+ * any definition, or NULL with the exception pending. `read_any` admits
+ * descriptor objects of any shape (scr_dyn_descriptor_snapshot); NULL keeps
+ * the plain-object rule. */
+ScrDyn *scr_dyn_define_props_pending(ScrDyn *descs, ScrDyn *(*read_any)(const ScrDyn *descriptor));
 ScrDyn *scr_dyn_define_prototype_props(ScrDyn *target, ScrDyn *descs, ScrDyn *protected_keys);
 /* Boxes a closure as a callable dyn value. Ownership of `clo` MOVES in
  * (callers retain first when they keep their own reference); `sig`/`name`
@@ -2042,11 +2760,21 @@ struct ScrStream *scr_dyn_builtin_stream_unbox(const ScrDyn *value, const ScrStr
 /* stream.unboxDynStage in those programs (scr_stream_unbox_dyn_stage's
  * contract, also taking constructor-function streams). */
 struct ScrStream *scr_dyn_builtin_stream_unbox_stage(const ScrDyn *value, const ScrStr *message);
+/* stream/consumers' source (the sc.source libCall) in those programs:
+ * scr_stream_consumer_source's contract, also taking constructor-function
+ * streams. */
+struct ScrStream *scr_dyn_builtin_stream_consumer_source(const ScrDyn *value, const ScrStr *message);
 /* stream.dynNative in those programs: scr_stream_dyn_native's contract,
  * also taking constructor-function streams that keep the runtime's write
  * and end (+1 or NULL). */
 struct ScrStream *scr_dyn_builtin_stream_dyn_native(const ScrDyn *value, double side);
+/* stream.isDyn in those programs: scr_stream_util_is_dyn's contract, also
+ * taking constructor-function streams (+1 or NULL with the error). */
+ScrDyn *scr_dyn_builtin_stream_util_is(const ScrDyn *value, double which);
 bool scr_dyn_class_is_key(const ScrDyn *value, const ScrStr *type_key);
+/* The class-value table slot `value`'s key selects over `bits` slot bits
+ * (ir/class-key-index.ts classValueSlot), or -1. */
+int scr_dyn_class_value_slot(const ScrDyn *value, int bits);
 bool scr_dyn_class_is(const ScrDyn *value, const char *type_key);
 /* Calls a dyn value: a non-function kind throws the catchable TypeError
  * "<what> is not a function" (Node's wording — `what` is the call site's
@@ -2058,6 +2786,12 @@ ScrDyn *scr_dyn_call(const ScrDyn *d, ScrDyn *const *args, size_t argc, const ch
  * `f(...args)` after the emitted argument array is built): argv IS the
  * array's items. Borrows both; result owned (+1), or NULL pending. */
 ScrDyn *scr_dyn_apply(const ScrDyn *d, const ScrDyn *args, const char *what);
+/* The timerified wrapper's construct form (scr_perf.c installs it): answers
+ * true when `callee` is such a wrapper and stores the construction in
+ * *result. NULL until a wrapper exists, so a program without timerify never
+ * reaches the perf unit. */
+extern SCR_TL bool (*scr_dyn_timerified_construct_fn)(const ScrDyn *callee,
+                                                      const ScrDyn *args, ScrDyn **result);
 /* Function.bind borrows its target and arguments, returns a fresh callable. */
 ScrDyn *scr_dyn_bind(ScrDyn *target, ScrDyn *const *args, size_t argc);
 
@@ -2156,13 +2890,29 @@ bool scr_dyn_trusted_build(void);
  * (tag, method) that calls invoke on its `this`. length is the method's
  * Function.prototype.length; rejects marks a method whose call on another
  * receiver answers a rejected promise instead of throwing (the async
- * WebIDL operations: Body's json(), ReadableStream's cancel()). */
+ * WebIDL operations: Body's json(), ReadableStream's cancel()).
+ * same_as names another entry of the same table whose function this entry
+ * is: Node aliases a prototype method by assignment (`MIMEType.prototype
+ * .toJSON = MIMEType.prototype.toString`), so both reads answer one
+ * function and `mime.toJSON === mime.toString` holds. NULL = own
+ * function. */
 typedef struct ScrDynHandleMethod {
   const char *name;
   uint32_t length;
   bool rejects;
   const char *invalid_this; /* NULL = the class's (ScrDynHandleOps) */
+  const char *same_as;      /* NULL = this entry's own function */
 } ScrDynHandleMethod;
+
+/* A member name with the length it has, so a lookup compares by length and
+ * memcmp without a strlen walk. The runtime asks these tables on every
+ * property write of a handle; SCR_DYN_HANDLE_NAME folds the length of a
+ * string literal at compile time. */
+typedef struct ScrDynHandleName {
+  const char *name;
+  size_t len;
+} ScrDynHandleName;
+#define SCR_DYN_HANDLE_NAME(s) { s, sizeof s - 1 }
 
 typedef struct ScrDynHandleOps {
   const char *cls; /* Node's constructor name — error texts and dynCheck's "got ..." */
@@ -2248,17 +2998,146 @@ typedef struct ScrDynHandleOps {
    * stream unit builds the handle's Transform from these operations on its
    * first stream use. NULL = the class is not a stream. */
   const struct ScrDynHandleTransform *transform;
+  /* A handle that is also a Node Writable (Sign, Verify): the stream unit
+   * builds the handle's Writable from these operations on its first stream
+   * use. NULL = the class is not a stream. */
+  const struct ScrDynHandleWritable *writable;
   /* The class's methods as values, terminated by a NULL name; NULL = a
    * property read answers no methods (member calls still reach invoke).
    * See ScrDynHandleMethod. */
   const ScrDynHandleMethod *methods;
+  /* The class's prototype accessors, terminated by a NULL name. A write of
+   * one adds no own property: strict code throws V8's getter-only TypeError
+   * (a definition still shadows it), and it is the set the fetch classes
+   * answer from their interfaces. NULL = the class declares no accessors. */
+  const ScrDynHandleName *attributes;
+  /* Reflect.get on a class accessor with an explicit receiver that is not
+   * an instance of the class raises this TypeError (`key` is the accessor's
+   * name). NULL = V8's text: "Illegal invocation", or "Cannot convert
+   * undefined or null to object" for a nullish receiver. */
+  void (*accessor_brand_error)(const char *key, size_t key_len, const ScrDyn *receiver);
+  /* The accessors that answer a rejected promise, not a throw, when a
+   * Reflect.get receiver is not an instance of the class (a WebIDL `rejects`
+   * attribute such as a reader's closed). NULL = none. */
+  const ScrDynHandleName *rejecting_names;
+  /* The class name V8's property TypeErrors print when it differs from
+   * cls: undici's constructors are `_Request` and `_Response`, which V8
+   * shows as `#<_Request>`. NULL = cls. */
+  const char *error_cls;
   /* The TypeError (code ERR_INVALID_THIS) a method value called on another
    * receiver raises; NULL = WebIDL's "Illegal invocation". */
   const char *invalid_this;
   /* A promise rejected with the pending exception (+1), for the rejects
    * methods; the owning unit supplies it, since promises are a gated unit. */
   ScrDyn *(*rejected)(void);
-} ScrDynHandleOps;
+  /* stream.isDestroyed / isErrored / isDisturbed / isReadable /
+   * isWritable over a handle of this class (Node's duck-typed predicates):
+   * `which` is scr_stream.c's order — 0 destroyed, 1 errored, 2 disturbed,
+   * 3 readable, 4 writable. Answers +1, or NULL when the class is not a
+   * stream whose state the predicates report (the caller keeps its own
+   * answer). The web stream classes answer Node's symbol getters here;
+   * only they set it. */
+  ScrDyn *(*stream_predicate)(void *h, ScrDynHandleTag tag, double which);
+  /* The class's own string keys as a fresh array (+1), in enumeration
+   * order, or NULL when the class has none. Object.getOwnPropertyNames,
+   * for-in, Object.hasOwn and Object.keys read it; it answers without
+   * touching native state, so it also works when that state is gone (a
+   * closed database). NULL hook = the class has no own properties. */
+  ScrDyn *(*own_names)(void *h);
+  /* The class's own enumerable properties as a fresh ordinary object (+1;
+   * a snapshot built on the call), or NULL when the class has none. The
+   * keys, values, descriptors and serialization of such a handle read it,
+   * so they follow the object's own attributes. NULL hook = none. */
+  ScrDyn *(*own_view)(void *h);
+  /* The descriptor of the class's own property `key` (+1), using the same
+   * attributes the view would have: the undefined value when `key` names
+   * no own property, or NULL with an exception pending (a closed
+   * database's native limits). NULL hook = descriptors read own_view. */
+  ScrDyn *(*own_descriptor)(void *h, const char *key, size_t key_len);
+  /* `delete handle[key]`: true when the property was removed or never
+   * existed, false for a non-configurable own property (the caller throws
+   * in strict code). NULL hook = the delete is refused. */
+  bool (*delete_key)(void *h, const char *key, size_t key_len);
+  /* The owning unit takes the own-property table (+1) of a handle whose
+   * properties its native object holds and traces, so the cycle collector
+   * sees the table's references like any other edge of the object (the
+   * fetch classes). NULL = scr_dyn_handle_props.c's slot table owns the
+   * table. See ScrDynHandlePropsHooks.table. */
+  void (*adopt_props)(void *h, ScrDyn *props);
+  /* The class's own symbol-keyed properties as a fresh ordinary object
+   * (+1) whose own properties are symbol-keyed data properties with the
+   * class's attributes (DatabaseSync's Symbol(sqlite-type) brand), or NULL
+   * when the class has none. Object.getOwnPropertySymbols,
+   * getOwnPropertyDescriptors, hasOwn and `in` read it; NULL hook = none. */
+  ScrDyn *(*own_symbols)(void *h);
+  /* The class's own enumerable string keys as a fresh array (+1), in
+   * enumeration order, answered without reading native state (so a closed
+   * database's Object.keys and for-in keep working). NULL hook = the
+   * own_names list, all of whose properties are enumerable. */
+  ScrDyn *(*own_enumerable_names)(void *h);
+  /* A JSON value for the class (+1) whose serialization is a primitive or
+   * a value of another kind — the X509Certificate's PEM string, which its
+   * toJSON() gives: JSON.stringify writes this value in place of the
+   * handle. NULL hook = the own-property walk above answers. */
+  ScrDyn *(*json_value)(void *h);
+  /* Object.defineProperty and Reflect.defineProperty on the class's own
+   * properties, `descriptor` read as any descriptor object: the class
+   * applies the definition (an added property, or a class accessor's
+   * identity rule) or raises Node's TypeError. True when handled (defined
+   * or threw); false to leave the definition to the ordinary path. */
+  bool (*define_own)(void *h, const char *key, size_t key_len, ScrDyn *descriptor);
+  /* The properties a program set on the handle as a checked object
+   * (Node's expando), borrowed; NULL when it has none. The WebIDL stream
+   * classes keep their expando here; own-property reflection reads its
+   * names after the class's declared ones. NULL hook = the unit keeps no
+   * such object; `tag` is the handle's installed class tag, so a unit whose
+   * states have several shapes can tell which ones keep an expando. */
+  ScrDyn *(*own_props)(void *h, ScrDynHandleTag tag);} ScrDynHandleOps;
+
+/* The own-property tables of runtime handles (scr_dyn_handle_props.c),
+ * consulted by scr_json.c's JavaScript object model build (SCR_JS_OBJECT_MODEL).
+ * Each answers true when it handled the operation (its result in the out
+ * parameter; NULL results mean an exception is pending) and false to leave
+ * the handle to the ordinary path. NULL until the program's first
+ * handle.propsInstall. */
+typedef struct ScrDynHandlePropsHooks {
+  /* The handle's table (borrowed), or NULL when it has none. A table the
+   * owning unit adopted (ScrDynHandleOps.adopt_props) is owned and traced
+   * by that native object; the slot only maps the handle to it. */
+  ScrDyn *(*table)(const ScrDyn *handle);
+  /* scr_dyn_handle_install: the ops to install for `tag` in place of
+   * `ops` (the wrapped ops when the tag has tables). */
+  const ScrDynHandleOps *(*install)(ScrDynHandleTag tag, const ScrDynHandleOps *ops);
+  /* The class's own member read for a handle of `tag`, skipping the
+   * handle's own-property table: Reflect.get invokes an inherited getter on
+   * an explicit receiver, and the receiver's own properties do not take
+   * part. NULL result without a pending exception = the class has no such
+   * member. */
+  ScrDyn *(*class_get)(const ScrDyn *handle, const char *key, size_t key_len);
+  /* The table a write of `key` lands in (borrowed, made on first use), or
+   * NULL when the write is not a table write (a modeled property, or a
+   * member key the slice refuses). */
+  ScrDyn *(*write_table)(ScrDyn *handle, const ScrStr *key);
+  bool (*in)(const ScrDyn *handle, const ScrStr *key, bool *out);
+  bool (*has_own)(const ScrDyn *handle, const ScrStr *key, bool enumerable_only, bool *out);
+  bool (*delete_key)(ScrDyn *handle, const ScrStr *key, bool strict);
+  bool (*own_descriptor)(ScrDyn *handle, ScrDyn *key, ScrDyn **out);
+  bool (*define)(ScrDyn *handle, ScrDyn *key, ScrDyn *descriptor, ScrDyn **out);
+  bool (*own_names)(const ScrDyn *handle, ScrDyn **out);
+  /* The ScrObjWalk modes private to scr_json.c: keys 0, values 1, entries 2. */
+  bool (*objwalk)(const ScrDyn *handle, int mode, ScrDyn **out);
+  bool (*for_in_keys)(const ScrDyn *handle, ScrDyn **out);
+  /* A handle of a tag whose table does not retain it is being freed: drop
+   * the slot now. The owning unit calls it from the release that frees the
+   * object (a fetch Request, Response or Headers list), so the slot never
+   * names a freed object. A table the unit adopted is released by the
+   * unit itself (the slot does not own it). */
+  void (*released)(const void *handle);
+  /* op: 0 preventExtensions, 1 seal, 2 freeze (out_value = the handle +1);
+   * 3 isExtensible, 4 isSealed, 5 isFrozen (out_bool). */
+  bool (*integrity)(ScrDyn *handle, int op, ScrDyn **out_value, bool *out_bool);
+} ScrDynHandlePropsHooks;
+extern SCR_TL const ScrDynHandlePropsHooks *scr_dyn_handle_props_hooks;
 
 /* ToPrimitive hints (scr_ni_to_primitive, Node island objects). */
 enum { SCR_DYN_HINT_DEFAULT = 0, SCR_DYN_HINT_NUMBER = 1, SCR_DYN_HINT_STRING = 2 };
@@ -2302,6 +3181,13 @@ typedef struct ScrDynHandleClass {
    * replace. NULL = ScrDynHandleOps.invoke. */
   ScrDyn *(*method_invoke)(void *h, ScrDyn *self, const char *method, ScrDyn *const *args, size_t argc,
                            const char *what);
+  /* Whether Node's instances of this class own no properties (the WebIDL
+   * stream classes): getOwnPropertyNames answers an empty list and for-in
+   * visits the class prototype's members alone. False leaves the class's
+   * own-property reflection unmodelled, which keeps the named refusal: a
+   * class whose instances do own properties (node:dns Resolver's
+   * enumerable `_handle`) must model them here before reflection answers. */
+  bool no_own_properties;
 } ScrDynHandleClass;
 
 /* Installs a tag's ops with the class its handles belong to; both outlive
@@ -2343,8 +3229,14 @@ ScrDyn *scr_dyn_handle_class_member(ScrDynHandleTag tag, void *h, const char *ke
  * NULL with the exception pending. */
 ScrDyn *scr_dyn_handle_class_method_call(const ScrDynHandleOps *ops, ScrDyn *self, const char *method,
                                          ScrDyn *const *args, size_t argc);
-/* The class operations scr_json.c's handle paths reach (instanceof, and a
- * method value's receiver and call). scr_dyn_handle_class.c installs them
+/* The native method value whose call is running (a method read from a handle
+ * and called, possibly after being stored): the handle's implementation
+ * consults these to answer the method rather than a property of the same
+ * name that happens to hold that very value. NULL between calls. */
+extern SCR_TL void *scr_dyn_method_value_target;
+extern SCR_TL const char *scr_dyn_method_value_name;
+/* The class operations scr_json.c's handle paths reach (instanceof, a method
+ * value's receiver and call, and `in`); scr_dyn_handle_class.c installs them
  * from a constructor, so scr_json.c builds one object whether or not a
  * program links that unit; NULL in programs without handle classes. */
 typedef struct ScrDynHandleClassOps {
@@ -2352,7 +3244,23 @@ typedef struct ScrDynHandleClassOps {
   bool (*receiver)(ScrDynHandleTag klass_tag, ScrDyn *self, ScrDyn **out);
   ScrDyn *(*method_call)(const ScrDynHandleOps *ops, ScrDyn *self, const char *method,
                          ScrDyn *const *args, size_t argc);
-} ScrDynHandleClassOps;
+  /* The class's getters (its ScrDynHandleClass accessors), or NULL for a
+   * handle whose class declares none; an alias tag answers its class's
+   * table. */
+  const ScrDynHandleAccessor *(*accessors)(const ScrDyn *handle);
+  /* The class's own method function for `name` (+1), or NULL: the value a
+   * handle read answers, so a property that was written back with it is
+   * recognised as the method rather than as a replacement. */
+  ScrDyn *(*method_value)(ScrDynHandleTag tag, const char *name);
+  /* Whether the handle's class declares that its instances own no
+   * properties (ScrDynHandleClass.no_own_properties): the one answer
+   * own-property reflection takes from the class. False for a class whose
+   * instances own properties it does not model, so the reflection keeps
+   * its refusal instead of answering an incomplete list. */
+  bool (*owns_nothing)(const ScrDyn *handle);
+  /* The properties a program added to the handle (borrowed), or NULL: the
+   * expando a declared class's instances keep beside their prototype. */
+  ScrDyn *(*own_properties)(const ScrDyn *handle);} ScrDynHandleClassOps;
 extern const ScrDynHandleClassOps *scr_dyn_handle_class_ops;
 
 /* The operations a Transform handle gives the stream unit (scr_stream.c):
@@ -2367,6 +3275,20 @@ typedef struct ScrDynHandleTransform {
   struct ScrBytes *(*final)(void *h);
   ScrTraceFn trace;
 } ScrDynHandleTransform;
+
+/* A handle that is a Node Writable (Sign, Verify): the stream unit builds
+ * the handle's Writable from these operations on its first stream use, and
+ * each write() hands update() the chunk's bytes exactly as Node's _write
+ * does. There is no _final: Node's Sign and Verify finish as soon as their
+ * last write completes. The steps hold the handle, so the handle is a
+ * collector-headered object whose trace visits its stream (the pair is
+ * reclaimed as a cycle). */
+typedef struct ScrDynHandleWritable {
+  void *(*stream)(void *h);
+  void (*set_stream)(void *h, void *stream, void (*release)(void *));
+  void (*write)(void *h, struct ScrBytes *chunk);
+  ScrTraceFn trace;
+} ScrDynHandleWritable;
 
 /* Checked-dynamic member calls and property reads on a Transform handle,
  * installed by the stream unit (scr_stream_install); NULL in a program
@@ -2485,6 +3407,10 @@ typedef struct ScrDynTypedRefRecipe {
   int view;
   const void *ops;
 } ScrDynTypedRefRecipe;
+/* The live checked-dynamic view of `ptr` boxed with `recipe` (+1): the same
+ * interned capsule eager boxing of that value answers, with the recipe's
+ * array, record or class view bound. ptr is BORROWED. */
+ScrDyn *scr_dyn_typed_box(void *ptr, const ScrDynTypedRefRecipe *recipe);
 /* A class instance as the window's receiver, boxed with its recipe only when
  * read. ptr is BORROWED: the caller holds the instance across the window. */
 void scr_dyn_this_push_typed(void *ptr, const ScrDynTypedRefRecipe *recipe);
@@ -2494,6 +3420,8 @@ void scr_dyn_this_pop(void);
  * handle whose tag has no installed ops — a unit that fires without its
  * dyn half never binds). */
 ScrDyn *scr_dyn_this_get(void);
+/* The receiver the current generator's spawn recorded
+ * (scr_gen_capture_receiver), or undefined (+1). */
 ScrDyn *scr_gen_receiver(void);
 
 /* The data-chunk encoding window (setEncoding — scr_json.c's note): the
@@ -2515,6 +3443,9 @@ ScrStr *scr_dyn_format_j(const ScrDyn *d);
  * exception stays pending and the result is NULL. */
 ScrStr *scr_util_format_j(const ScrDyn *d);
 ScrStr *scr_util_format_j_text(ScrStr *text); /* borrows text */
+/* util.format's %j over the value a toJSON hook returned, +1: the write
+ * step alone, so the hook does not run over its own result. */
+ScrStr *scr_util_format_j_value(const ScrDyn *d);
 /* Node's ERR_INVALID_ARG_TYPE listener gate over a dyn value — shared by
  * the emitter unit's checked-dynamic registrations and the handle
  * dispatchers' .on(...) paths (both render errors.js's
@@ -2525,6 +3456,14 @@ void scr_dyn_check_listener(const ScrDyn *cb, const char *argname);
  * generic ERR_INVALID_ARG_TYPE thrower over it (`expected` is the whole
  * "of type ..." clause). The handle dispatchers' per-arg gates. */
 const char *scr_dyn_specific_type(const ScrDyn *v, char *buf, size_t cap);
+/* The same tail with its true length in *len: a string value keeps the NUL
+ * bytes %s would stop at, so the message builders append it by length. */
+const char *scr_dyn_specific_type_len(const ScrDyn *v, char *buf, size_t cap, size_t *len);
+/* Registers a namespace object built by scr_module_namespace_dyn.c, whose
+ * objects are ordinary dyn objects; util.types.isModuleNamespaceObject
+ * tests the registry (V8's private-slot brand). The registry borrows the
+ * object, which the builder caches for the program's lifetime. */
+void scr_dyn_mark_module_namespace(ScrDyn *object);
 /* ERR_INVALID_ARG_TYPE with the runtime-rendered Received tail (the
  * error.argTypeThrow libCall). Borrows all three; always throws. */
 SCR_COLD void scr_throw_arg_type(const ScrStr *argname, const ScrStr *expected, const ScrDyn *got);
@@ -2535,6 +3474,16 @@ SCR_COLD void scr_dyn_arg_type_fail(const char *argname, const char *expected, c
  * in order and answers them as a string[]. Borrows both. */
 ScrStr *scr_value_string(const ScrDyn *value, ScrStr *name);
 ScrArr *scr_value_strings(const ScrDyn *args, ScrStr *name);
+/* getValidatedPath over an untyped path argument of a synchronous fs
+ * function: the path (+1) of a string, a URL or a Uint8Array, or NULL with
+ * Node's ERR_INVALID_ARG_TYPE pending under `name`. `descriptor` marks a
+ * parameter where Node first asks for a file descriptor: the value converts
+ * to a number as that test does (a symbol throws), and a number keeps a
+ * named refusal. Borrows both. */
+ScrStr *scr_value_fs_path(const ScrDyn *value, ScrStr *name, bool descriptor);
+/* getValidatedPath as a value for the fs.promises functions: the path
+ * string, or the error the conversion would throw. Borrows both. */
+ScrDyn *scr_value_fs_path_value(const ScrDyn *value, ScrStr *name);
 /* The property flavor ("The \"options.x\" property must be ...") — the
  * option-bag validators' gate (error.propTypeThrow). Always throws. */
 SCR_COLD void scr_throw_prop_type(const ScrStr *name, const ScrStr *expected, const ScrDyn *got);
@@ -2546,6 +3495,10 @@ SCR_COLD void scr_dyn_arg_value_fail(const char *name, const char *reason, const
 /* The ERR_INVALID_ARG_VALUE/%j "Received" renderer (inspect-lite:
  * strings quote, scalars print plain, deep shapes sketch). */
 const char *scr_dyn_inspect_lite(const ScrDyn *v, char *buf, size_t cap);
+/* Node's inspect of an empty ArrayBufferView (`<Buffer >`, `Uint16Array(0)
+ * []`, or the DataView body), cut to 128 characters plus "..." — the
+ * "Received" half of the empty-view ERR_INVALID_ARG_VALUE messages (+1). */
+ScrStr *scr_dyn_empty_view_inspect(const ScrDyn *value);
 ScrStr *scr_str_inspect_quoted(const ScrStr *s, bool truncate);
 /* A ladder's post-validation refuse: throws the compiler-rendered SC2020
  * statement-fence text verbatim (Node's validation errors run first). */
@@ -2597,5 +3550,35 @@ ScrDyn *scr_dyn_tier_unshaped_get(const ScrDyn *receiver, const ScrStr *key);
  * its layout, adds, taking ownership of `value`, exactly as an ordinary
  * insertion would. */
 void scr_dyn_tier_append(ScrDyn *obj, const ScrLayout *next, ScrDyn *value);
+
+/* Record views of record types whose values may also be frozen
+ * (scr_record_view_frozen.c; compiler record-views.ts). A view is marked by
+ * the frozen bit of its rc word, so a marked value of such a type is a view
+ * or a frozen record, and the record-source table tells which. */
+/* Whether a marked value is a view. */
+bool scr_record_marked_is_view(void *obj);
+/* The slot of field `position` of a marked value whose own slot is `own`:
+ * the viewed record's for a view (NULL for a field a partial view's record
+ * does not declare), `own` for a frozen record. */
+void *scr_record_marked_slot(void *obj, size_t position, void *own);
+/* scr_record_view_field for such a type: any value of it. */
+void *scr_record_marked_field(void *value, size_t offset, size_t position);
+/* Whether a marked value is frozen: a view answers for the record it views. */
+bool scr_record_marked_frozen(void *obj);
+/* Object.freeze of a value of such a type: a view freezes the record it
+ * views. */
+void scr_record_marked_freeze(void *record);
+/* scr_dyn_record_view that answers the view a capsule already has also once
+ * its record is frozen. */
+void *scr_dyn_record_view_kept(ScrDyn *d, const ScrRecordViewSource *sources, size_t count,
+                               const char *key, size_t key_len, void *(*alloc)(void));
+
+/* `fn.constructor = value` where the compiler sees a function receiver
+ * (dyn.fnOwnSet): the write into the function's own property table, past
+ * the refusal scr_dyn_key_set keeps for a receiver known only at run time
+ * (scr_dyn_fn_own.c, linked only into programs with such a write).
+ * Declared last: a line added above would move every later line of this
+ * header in the units that include it. */
+void scr_dyn_fn_own_set(ScrDyn *recv, ScrStr *key, ScrDyn *value);
 
 #endif /* SCR_DYN_H */

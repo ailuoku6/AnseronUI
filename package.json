@@ -110,8 +110,8 @@
     "yoga-wasm-web": "0.3.3"
   },
   "optionalDependencies": {
-    "@scriptc/runtime-darwin-arm64": "0.4.8",
-    "@scriptc/runtime-wasm32-wasi": "0.4.8"
+    "@scriptc/runtime-darwin-arm64": "0.6.0",
+    "@scriptc/runtime-wasm32-wasi": "0.6.0"
   },
   "version": "0.2.3",
   "description": "Create and build AnseronUI apps for iOS, Android, macOS, HarmonyOS and Web from shared TSX pages",
@@ -144,7 +144,7 @@
     "json5": "2.2.3",
     "pngjs": "7.0.0",
     "pnpm": "11.21.0",
-    "scriptc": "0.4.8",
+    "scriptc": "0.6.0",
     "ts2lean": "0.2.5",
     "tsx": "4.22.4",
     "typescript": "7.0.2",

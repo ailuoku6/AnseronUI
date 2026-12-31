@@ -8,6 +8,7 @@ import { LlvmUnsupportedError } from "./unsupported.js";
 import type { LlvmEmitterContext, ExprOf, LlValue } from "./expr-context.js";
 import { f64Lit } from "./common.js";
 import { emitRecordKeyGetOr } from "./expr-records.js";
+import { emitLocalArrayRead } from "./local-array-reads.js";
 import { NULLABLE_NULL, SHAPE_WORD_INDEX, shapeWordHeader } from "./nullable-unions.js";
 import { emitUnionTag } from "./union-repr.js";
 
@@ -61,7 +62,12 @@ function emitDynDestrCheck(host: LlvmEmitterContext, e: ExprOf<"dynDestrCheck">)
   // RequireObjectCoercible with V8's destructuring TypeError. dyn
   // values check in the runtime helper and pass through unchanged.
   const v = host.emitExpr(e.value);
-  const first = e.firstProp !== undefined ? host.cstr(e.firstProp) : "null";
+  // The first property is message TEXT: a quoted key may hold an embedded
+  // NUL (`{ "a\u0000b": x } = null`), which V8 prints verbatim, so the key
+  // travels as an immortal interned ScrStr — its length, not a terminator,
+  // bounds it. The source spelling is lowered source text and stays a C
+  // string.
+  const first = e.firstProp !== undefined ? host.internLiteral(e.firstProp) : "null";
 
   const helper = host.dyn.dynDestrCheckHelper();
   B.line(`call void @${helper}(ptr ${v.name}, ptr ${host.cstr(e.spelling)}, ptr ${first})`);
@@ -126,6 +132,20 @@ function emitLogical(host: LlvmEmitterContext, e: ExprOf<"logical">): LlValue {
 
 function emitTernary(host: LlvmEmitterContext, e: ExprOf<"ternary">): LlValue {
   const B = host.B;
+  // An element of a nullable-union array read as another such union is
+  // one state guard and the loaded pointer itself, mapped to the result's
+  // unit encoding (local-array-reads.ts); the general arms below would
+  // guard the same slot twice.
+  const mapped = host.optionalArrayReads.get(e);
+  if (mapped?.retype) {
+    const slot = B.slot();
+    B.entryAllocas.push(`${slot} = alloca ptr`);
+    const owner = emitLocalArrayRead(host, { ...mapped, borrow: false }, slot);
+    if (!owner) throw new InternalCompilerError("llvm emitter bug: unmapped optional read");
+    const value = B.tmp();
+    B.line(`${value} = load ptr, ptr ${slot}`);
+    return host.own({ name: value, type: e.type });
+  }
   // Exactly one arm evaluates; each arm runs in its own frame and
   // moves the chosen value into the result slot.
   const ty = host.llType(e.type);

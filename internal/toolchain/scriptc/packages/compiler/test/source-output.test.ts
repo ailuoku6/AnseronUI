@@ -60,6 +60,24 @@ test("detached exit refuses non-executable compiler output", async () => {
   await expect(readFile(outPath)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+test("stdout buffering refuses non-executable compiler output", async () => {
+  const { entry, outDir } = await fixture();
+  const outPath = join(outDir, "main.ll");
+  const result = await compile(entry, {
+    outDir,
+    outPath,
+    outputKind: "llvm",
+    stdoutBuffering: true,
+  });
+  expect(result).toMatchObject({
+    ok: false,
+    diagnostics: [
+      { code: "SC3002", message: expect.stringContaining("only supported for executable output") },
+    ],
+  });
+  await expect(readFile(outPath)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
 test("large pages refuse non-executable compiler output", async () => {
   const { entry, outDir } = await fixture();
   const outPath = join(outDir, "main.ll");
@@ -269,11 +287,15 @@ values.sort(erased() as undefined);
   const result = await compile(entry, { outDir, outputKind: "llvm" });
   expect(result.ok).toBe(false);
   if (result.ok) return;
+  // The program preflight refuses the void-typed call's result being read
+  // (`erased()`) before the sort's own erased-comparator check can run
+  // (program.ts voidCallResultReadDiags7, SC1090); the refusal is a build
+  // error at the same argument. The sort-specific SC2020 remains for shapes
+  // the preflight leaves to lowering.
   expect(result.diagnostics).toEqual([
     expect.objectContaining({
-      code: "SC2020",
-      message: expect.stringContaining("erased comparator result"),
-      hint: expect.stringContaining("void expression"),
+      code: "SC1090",
+      message: expect.stringContaining("the result of a void-typed call is read as a value"),
     }),
   ]);
 });

@@ -20,7 +20,7 @@ AnseronUI 的原生产物构建基于 **scriptc**，共享布局计算基于 **F
 
 | 层 | 实现与范围 |
 | --- | --- |
-| 编译器与原生运行时 | scriptc 0.4.8，固定提交 `3d1888ae5e82a01434edd49f59bff5fab7c5a9c7`；编译 TS、生成原生/Wasm 代码并提供内存和基础语言运行时。框架增加定向 async embedding 补丁，最终平台链接/打包由 SDK 工具完成 |
+| 编译器与原生运行时 | scriptc 0.6.0，固定提交 `1d5dca96bc375774e3ef75cbaf3e417380bcdfc3`；编译 TS、生成原生/Wasm 代码并提供内存和基础语言运行时。框架增加定向 async embedding 补丁，最终平台链接/打包由 SDK 工具完成 |
 | 布局算法 | Flexily 0.8.5，固定提交 `4850f1fb475f8147458059b45fb4f148d14a6ab4`；使用静态入口和已适配源码计算 Flex frame。`@anseronui/layout` 负责 surface 内节点所有权，平台负责字体测量 |
 | 框架与宿主 | AnseronUI 实现组件 API、TSX lowering、Hooks、协调、协议、跨端事件/服务、Renderer、路由和生命周期管理 |
 

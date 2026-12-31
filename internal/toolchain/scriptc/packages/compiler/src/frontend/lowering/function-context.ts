@@ -12,6 +12,19 @@ export interface FnCtx {
   /** Lexical this has no checker symbol and one binding per function.
    * Direct parameters and threaded captures use this same slot. */
   thisLocal: IrLocal | null;
+  /** A constructor whose `this` a base constructor's returned instance may
+   * rebind: the statements it runs where it finishes (a bare `return`
+   * included), which publish the instance it ends with
+   * (constructor-returns.ts publishConstructorResult). `site` is the
+   * completion the statements run at: the constructor's own `return`, or
+   * the end of a `finally` block, where a construction nested in the block
+   * may have published its own result. */
+  constructorEpilogue?: (site: "return" | "finally") => IrStmt[];
+  /** Set for a constructor that can answer a value of its own: records that
+   * such a return published the instance it answers, so a `finally` that
+   * runs afterwards does not publish this constructor's `this` over it
+   * (constructor-returns.ts lowerConstructorReturn). */
+  constructorValueReturn?: IrLocal;
   /** Set when a lookup of `this` returned thisLocal, from this function's
    * body or from a nested function that captures it. */
   thisRead?: true;
@@ -21,6 +34,20 @@ export interface FnCtx {
   superInitialized?: IrLocal;
   superCall?: (call: ts.CallExpression) => unknown;
   localCounters: Map<string, number>;
+  /** Local IDs are unique only within this function: which of its bindings
+   * hold a named closure that never reads its call receiver. Scoped per
+   * function so a same-numbered local in another function cannot make an
+   * unrelated value look receiver-free. */
+  localClosureFunctions: Map<string, string>;
+  /** Which record fields of each `const` row binding hold a receiver-free
+   * function value (a closure that never reads `this`). A record width copy
+   * adapts those fields' signatures without a dynamic call receiver, so the
+   * adapter stays static under --strict. Scoped per function like
+   * `localClosureFunctions`. */
+  localReceiverFreeFields: Map<string, ReadonlySet<string>>;
+  /** Parameter bindings known to hold a function the runtime calls without a
+   * receiver (a Promise executor's resolve and reject). */
+  receiverFreeLocals: Set<string>;
   /** Bindings belong to this lowering of the body. Generic specializations
    * share checker symbols and AST declarations, but never local storage. */
   hoistedVars: Map<ts.Symbol, IrLocal>;
@@ -35,6 +62,9 @@ export interface FnCtx {
   /** Parent-function localIds feeding each capture, parallel to captures. */
   captureSources: string[];
   captureBySymbol: Map<ts.Symbol, IrLocal>;
+  /** The same capture entries keyed by the enclosing context's local, for
+   * slots that have no checker symbol (lowering-owned hidden locals). */
+  captureByLocal: Map<IrLocal, IrLocal>;
   /** Named function expressions/declarations: the function's own name
    * symbol. Self-references become `selfRef` (NOT a capture — a box holding
    * its own closure would be an RC cycle and leak). */
@@ -72,6 +102,11 @@ export interface FnCtx {
    * and record themselves here; the post-pass unifies the types and wraps
    * each return onto the settled one. `returnType` holds the DYN pin. */
   inferReturn?: { entries: { stmt: IrStmt; node: ts.Expression | null }[] } | null;
+  /** Set on an async arrow that an enclosing field initializer calls on the
+   * spot: `in this` tests nested inside it may sit on either side of a
+   * suspension, so they answer from this flag, which every await in the
+   * arrow sets. */
+  suspendedFlag?: IrLocal;
   /** Enclosing jump targets, innermost last. `labels` carries the source
    * statement's JS label names so labeled break/continue resolve. Finally
    * regions do not appear here: the backends route every abrupt completion
@@ -91,12 +126,16 @@ export function newFnCtx(
     scopes: [new Map()],
     thisLocal: null,
     localCounters: new Map(),
+    localClosureFunctions: new Map(),
+    localReceiverFreeFields: new Map(),
+    receiverFreeLocals: new Set(),
     hoistedVars: new Map(),
     hoistedFnDecls: new Set(),
     tdzPredeclared: new Map(),
     captures: lifted ? [] : null,
     captureSources: [],
     captureBySymbol: new Map(),
+    captureByLocal: new Map(),
     pureTuples: new Map(),
     selfSymbol,
     selfType,
@@ -222,6 +261,44 @@ export function captureContextBinding(
     return { local: parentEntry, origin, error: null };
   }
   return { local: null, origin: null, error: null };
+}
+
+/** Thread a function-scope slot that has no checker symbol (a value the
+ * lowering keeps for itself, such as a condition saved at a declaration)
+ * into the current function, the way captureContextBinding threads a source
+ * binding: the slot is boxed at its owner and one capture per function in
+ * between is allocated. Returns null when the owner is not an enclosing
+ * context or an intermediate function cannot capture. */
+export function captureContextLocal(stack: FnCtx[], origin: IrLocal, owner: FnCtx): IrLocal | null {
+  const current = stack[stack.length - 1];
+  if (current === undefined) return null;
+  if (current === owner) return origin;
+  const depth = stack.lastIndexOf(owner);
+  if (depth < 0) return null;
+  origin.boxed = true;
+  let parentEntry = origin;
+  for (let j = depth + 1; j < stack.length; j++) {
+    const ctx = stack[j]!;
+    let entry = ctx.captureByLocal.get(origin);
+    if (!entry) {
+      if (ctx.captures === null) return null;
+      entry = declareContextLocal(
+        ctx,
+        origin.name,
+        origin.type,
+        origin.mutable,
+        undefined,
+        origin.source,
+      );
+      entry.boxed = true;
+      if (origin.tdz) entry.tdz = true;
+      ctx.captureByLocal.set(origin, entry);
+      ctx.captures.push({ localId: entry.id, name: entry.name, type: entry.type });
+      ctx.captureSources.push(parentEntry.id);
+    }
+    parentEntry = entry;
+  }
+  return parentEntry;
 }
 
 export function captureContextArguments(stack: FnCtx[]): IrLocal | null {

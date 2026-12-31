@@ -35,7 +35,7 @@ import {
   type NodeIslandReport,
   type UserModuleIsland,
 } from "./summary.js";
-import type { IslandPackage, NodeIslandSet } from "./boundary.js";
+import { type IslandPackage, nodeIslandSet, type NodeIslandSet } from "./boundary.js";
 import { packageDirOf, packageVersionOf } from "./origin.js";
 import { isMarkedUserModule, type NodeIslandPolicy } from "./policy.js";
 import { classRank, reportRank, ruleInfo } from "./rules.js";
@@ -106,7 +106,7 @@ export function reportIslandSet(
       reason: island.reason,
     });
   }
-  return { packages, modules: new Map() };
+  return nodeIslandSet(packages, new Map());
 }
 
 export function buildNodeIslandReport(input: NodeIslandReportInput): NodeIslandReport {
@@ -146,7 +146,13 @@ export function buildNodeIslandReport(input: NodeIslandReportInput): NodeIslandR
     if (m.origin !== "npm" || m.packageName === null) continue;
     if (ignored(m.packageName)) continue;
     const s = state(m.packageName, m.packageDir);
-    for (const marker of m.markers) addReason(s, classifyMarker(marker));
+    for (const marker of m.markers) {
+      // Code generation from strings in a package compiles natively, but it
+      // throws EvalError where it runs (SC6010) while Node compiles the code
+      // there: the package diverges from Node, so it is a would-be runtime
+      // island even though the build does not refuse it.
+      addReason(s, classifyMarker(marker));
+    }
   }
   // Import edges. A marked user module is an island owner of its own
   // (unless islands are off, where it is a violation and stays native).

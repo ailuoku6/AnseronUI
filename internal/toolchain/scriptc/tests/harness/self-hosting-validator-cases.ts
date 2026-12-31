@@ -329,8 +329,10 @@ export function validatorCases(): ValidatorCase[] {
           const reference: IrType = { kind: "record", shapeId: "key" };
           const key: IrType = { kind: "union", unionId: "keys" };
           m.records = [{ id: "key", fields: [{ name: "id", type: F64 }] }];
-          const other =
-            domain === "identity" ? arrayOf(F64) : domain === "mixed" ? STRING : mapOf(STRING, F64);
+          // A Map arm is an identity key now: the unsupported arm is the
+          // regular-expression kind, which has no key representation.
+          const other: IrType =
+            domain === "identity" ? arrayOf(F64) : domain === "mixed" ? STRING : { kind: "regex" };
           m.unions = [{ id: "keys", arms: [reference, other] }];
           const expr: IrExpr =
             collection === "map"
@@ -346,7 +348,14 @@ export function validatorCases(): ValidatorCase[] {
       );
     }
   }
-  for (const value of [F64, mapOf(STRING, F64)]) {
+  // A spawned child is one handle for its whole life and compares by
+  // identity, so it is a supported Set element and Map key since #4447
+  // (the validator accepts it); the regular-expression kind has no key
+  // representation, and the validator rejects it with the element-kind
+  // diagnostic.
+  const supportedElement: IrType = { kind: "child" };
+  const unsupportedElement: IrType = { kind: "regex" };
+  for (const value of [F64, mapOf(STRING, F64), supportedElement, unsupportedElement]) {
     add(
       `map valueSet ${value.kind}`,
       (m) => {
@@ -362,7 +371,9 @@ export function validatorCases(): ValidatorCase[] {
           }),
         ];
       },
-      value.kind === "f64" ? undefined : "mapIntrinsic valueSet element kind map",
+      value.kind === "f64" || value.kind === "map" || value.kind === "child"
+        ? undefined
+        : `mapIntrinsic valueSet element kind ${value.kind}`,
     );
   }
   add(

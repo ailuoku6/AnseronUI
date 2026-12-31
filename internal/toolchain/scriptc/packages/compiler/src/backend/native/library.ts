@@ -1,7 +1,6 @@
 /*
- * Modified by AnseronUI contributors in 2026 for async embedding.
- * Distributed under Apache-2.0; see the scriptc LICENSE and
- * internal/toolchain/async-embedding.patch in the AnseronUI distribution.
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
  */
 import {
   toolchainEnvironmentCachePolicy,
@@ -24,6 +23,7 @@ import { emitNativeArtifact } from "../native-codegen.js";
 import { type LibArchiveOptions } from "./contracts.js";
 import { clearCcCaches, ensureRuntimeObjects, stageRuntimeObjects } from "./runtime-objects.js";
 import { runtimeSrcDir, LIB_RUNTIME_SOURCES, runtimeFingerprint } from "./runtime-inputs.js";
+import { SANITIZER_FLAG } from "../sanitizer-checks.js";
 import {
   resolveCc,
   targetPlatform,
@@ -98,7 +98,6 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
   const regex = opts.regex ?? false;
   const sources = [
     ...LIB_RUNTIME_SOURCES,
-    ...(opts.declAdopt ? ["scr_decl_adopt.c"] : []),
     ...(opts.asyncEmbedding ? ["scr_async.c", "scr_async_dyn.c"] : []),
     // win32 targets compile the libc-shim TU into the archive (stpcpy,
     // arc4random_buf — scr_number.c/scr_lib.c/scr_bytes_io.c call them and
@@ -114,25 +113,40 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(isMuslTarget(driver) ? ["scr_musl.c"] : []),
     ...(regex ? ["scr_regex.c", "scr_glob.c", "scr_path_win32_relative.c"] : []),
     ...(opts.assert || regex || opts.symbol ? ["scr_assert.c"] : []),
-    ...(opts.inspect ? ["scr_inspect.c", "scr_console_native.c"] : []),
+    // The inspect unit reads inspect.colors from the style unit's table
+    // (scr_util_style.h), so the archive carries it with inspect.
+    ...(opts.inspect || opts.assertIfErrorDyn
+      ? ["scr_inspect.c", "scr_console_native.c", "scr_util_style.c"]
+      : []),
     ...(opts.symbol ? ["scr_symbol.c"] : []),
     ...(opts.assert && opts.bigint ? ["scr_bigint_assert.c"] : []),
     ...(opts.emitter ? ["scr_events_emitter.c", "scr_dyn_handle.c"] : []),
     ...(opts.dynInvoke ? ["scr_dyn_invoke.c"] : []),
     ...(opts.dynInvoke && opts.dynBuffer ? ["scr_bytes_dyn.c"] : []),
     ...(opts.dynTier === true ? ["scr_js_value.c", "scr_js_object.c"] : []),
+    // A computed global-object read: the host-absent answer and the
+    // SCR_GLOBAL_HOST_ABSENT build of the builtin lookup unit.
+    ...(opts.hostAbsentGlobals === true ? ["scr_global_host_absent.c"] : []),
     // The buffer views registry: only a program that resizes, grows or
     // detaches a buffer installs its ops table.
     ...(opts.mutableBuffers === true ? ["scr_js_buffers.c"] : []),
     ...(opts.zlib ? ["scr_zlib.c"] : []),
     ...(opts.x509 ? ["scr_x509.c"] : []),
     ...(opts.copying ? ["scr_copying.c"] : []),
+    ...(opts.recordSourceGet === true ? ["scr_record_source_get.c"] : []),
+    ...(opts.arrJoinStr === true ? ["scr_arr_join_str.c"] : []),
+    // A checked cast of a dynamic value adopts the object through
+    // scr_decl_adopt.c, and an instanceof on one reads its prototype through
+    // scr_dyn_class_test.c. The program object names both, so an archive
+    // that leaves them out links undefined from the embedder.
+    ...(opts.declAdopt === true ? ["scr_decl_adopt.c"] : []),
+    ...(opts.classTestPrototype === true ? ["scr_dyn_class_test.c"] : []),
   ];
   const cflags = [
     "-std=c11",
     ...driver.targetArgs,
     ...(sanitize
-      ? ["-O1", "-fsanitize=address", "-DSCR_RC_AUDIT"]
+      ? ["-O1", SANITIZER_FLAG, "-DSCR_RC_AUDIT"]
       : [optimization === "dev" ? "-O0" : "-O2"]),
     ...executableSectionEliminationFlags(targetPlatform(driver)).compile,
     "-fno-math-errno",
@@ -148,6 +162,13 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
     ...(opts.jsObjectModel || opts.bigintBytes || opts.mutableBuffers
       ? ["-DSCR_JS_OBJECT_MODEL"]
       : []),
+    // A function's own call/apply/bind and the other inherited members a
+    // data property shadows: the same build the executable lane compiles.
+    ...(opts.fnMemberProps === true ? ["-DSCR_FN_MEMBER_PROPS"] : []),
+    // assert.ifError's inspection table lives only in this build of
+    // scr_inspect.c, which the initializer installs.
+    ...(opts.assertIfErrorDyn === true ? ["-DSCR_ASSERT_INSPECT_OPS"] : []),
+    ...(opts.hostAbsentGlobals === true ? ["-DSCR_GLOBAL_HOST_ABSENT"] : []),
     "-I",
     rtDir,
     ...(regex ? ["-I", vendorEngineDir()] : []),
@@ -169,7 +190,9 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
   // search variables cannot affect it, but any mutable compilation input or
   // opaque compiler wrapper makes every persistent tier unsafe to reuse. An
   // opaque archiver narrows only the completed-archive tier below.
-  const cacheIdentity = opts.asyncEmbedding ? undefined : opts.cacheIdentity;
+  // The async program uses a separate LLVM helper (or Android clang).
+  // Only C runtime objects are covered by the selected driver's identity.
+  const cacheIdentity = opts.cacheIdentity;
   let persistentCache: { root: string; identity: string } | null =
     cacheIdentity === undefined || configuredCacheRoot === null || !persistentDriverCache
       ? null
@@ -231,6 +254,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
   // fingerprint. The runtime-object tier still serves them (localization
   // consumes the same per-flavor objects).
   const cacheCompleteArchive =
+    !opts.asyncEmbedding &&
     opts.localizeSymbols === undefined &&
     persistentCache !== null &&
     (await archiverSupportsPersistentCache(arArgv, driver));
@@ -431,6 +455,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
       }
       let cachedProgramObject: string | null = null;
       if (
+        !opts.asyncEmbedding &&
         persistentCache !== null &&
         cachedProgramBytes !== null &&
         compilerVersion !== "" &&
@@ -488,6 +513,7 @@ export async function compileLibArchive(opts: LibArchiveOptions): Promise<void> 
             const staged = join(buildDir, `${stem}.program-${index.toString().padStart(3, "0")}.o`);
             let cachePath: string | null = null;
             if (
+              !opts.asyncEmbedding &&
               persistentCache !== null &&
               compilerVersion !== "" &&
               implicitCompileToolchain !== null &&

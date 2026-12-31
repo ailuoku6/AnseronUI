@@ -1,5 +1,6 @@
 /* Focused LLVM expression emission extracted from emitter.ts. */
 import { InternalCompilerError } from "../../errors.js";
+import { llvmCommentText } from "./common.js";
 import {
   type IrType,
   UNDEFINED_T,
@@ -65,7 +66,7 @@ export function raceAdapterFor(host: LlvmEmitterContext, from: IrType, to: IrTyp
     host.declare(`declare void @scr_trap(ptr)`);
     const msg = host.cstr("scriptc: a Promise<never> race entry fulfilled\n");
     host.resolveThunkDefs.push(
-      `define internal void @${sym}(ptr %dst, ptr %src) ${FN_ATTRS} { ; race ${key}`,
+      `define internal void @${sym}(ptr %dst, ptr %src) ${FN_ATTRS} { ; race ${llvmCommentText(key)}`,
       `entry:`,
       `  call void @scr_trap(ptr ${msg})`,
       `  unreachable`,
@@ -92,7 +93,7 @@ export function raceAdapterFor(host: LlvmEmitterContext, from: IrType, to: IrTyp
   const fulfill = (value: string): string =>
     `call void @scr_promise_fulfill_ref(ptr %dst, ptr ${value}, ptr ${rv.retain}, ptr ${rv.release}, ptr ${traceArg(host.shapeHost, to)})`;
   const d: string[] = [
-    `define internal void @${sym}(ptr %dst, ptr %src) ${FN_ATTRS} { ; race ${key}`,
+    `define internal void @${sym}(ptr %dst, ptr %src) ${FN_ATTRS} { ; race ${llvmCommentText(key)}`,
     `entry:`,
   ];
   if (from.kind === "void") {
@@ -276,7 +277,7 @@ export function genResultThunkFor(
       ];
     };
     const d: string[] = [
-      `define internal ptr @${sym}(ptr %g) ${FN_ATTRS} { ; IteratorResult<${typeKey(genT)}> (dyn channel)`,
+      `define internal ptr @${sym}(ptr %g) ${FN_ATTRS} { ; IteratorResult<${llvmCommentText(typeKey(genT))}> (dyn channel)`,
       `entry:`,
       `  %vslot = alloca ptr`,
       `  %r = call ptr @${mangleRecordNew(recT.shapeId)}()`,
@@ -309,7 +310,12 @@ export function genResultThunkFor(
     host.journal?.built();
     return sym;
   }
-  if (valueT.kind !== "union") throw new LlvmUnsupportedError(`genResume:${valueT.kind}`);
+  if (valueT.kind !== "union")
+    throw new LlvmUnsupportedError(
+      `genResume:${valueT.kind}`,
+      undefined,
+      `a generator resumed with a value of type ${typeKey(valueT)}`,
+    );
   const def = host.unionsById.get(valueT.unionId);
   if (!def) throw new InternalCompilerError("llvm emitter bug: genResume value union unknown");
   const tagOf = (t: IrType): number => {
@@ -328,7 +334,7 @@ export function genResultThunkFor(
   host.declare(`declare zeroext i1 @scr_gen_done(ptr)`);
   host.declare(`declare zeroext i1 @scr_gen_out_has(ptr)`);
   const d: string[] = [
-    `define internal ptr @${sym}(ptr %g) ${FN_ATTRS} { ; IteratorResult<${typeKey(genT)}>`,
+    `define internal ptr @${sym}(ptr %g) ${FN_ATTRS} { ; IteratorResult<${llvmCommentText(typeKey(genT))}>`,
     `entry:`,
     `  %vslot = alloca ptr`,
     `  %r = call ptr @${mangleRecordNew(recT.shapeId)}()`,
@@ -468,7 +474,48 @@ export function genResultThunkFor(
   return sym;
 }
 
+/** What a held 'exit'/'close' listener that declares its code as `number`
+ * is told when Node passes null (a signal ended the child). */
+const CHILD_EXIT_NULL_CODE =
+  "an 'exit' or 'close' listener declaring a number exit code received null (a signal ended the child; declare the parameter as 'number | null')";
+
+/** The block that throws CHILD_EXIT_NULL_CODE and returns: the listener is
+ * not called with a number it does not have. */
+function childExitNullCodeLines(host: LlvmEmitterContext, label: string): string[] {
+  host.declare(`declare void @scr_throw_error_msg(i32, ptr, ${host.sizeType})`);
+  return [
+    `${label}:`,
+    `  call void @scr_throw_error_msg(i32 1, ptr ${host.cstr(CHILD_EXIT_NULL_CODE)}, ${host.sizeType} ${Buffer.byteLength(CHILD_EXIT_NULL_CODE, "utf8")})`,
+    `  ret void`,
+  ];
+}
+
 export function childExitThunkFor(host: LlvmEmitterContext, param: IrType): string {
+  if (param.kind === "f64") {
+    // A held listener typed `(code: number) => void`: the code as it is,
+    // a TypeError for the null of a signal's end.
+    const f64Key = "cx:f64";
+    let f64Sym = host.resolveThunks.get(f64Key);
+    if (f64Sym) return f64Sym;
+    f64Sym = host.contentSymbol("sc_cx_", f64Key);
+    host.resolveThunks.set(f64Key, f64Sym);
+    host.journal?.allocated(f64Sym, "childExitThunkFor", [param]);
+    host.resolveThunkDefs.push(
+      `define internal void @${f64Sym}(ptr %cb, i1 zeroext %has, double %code, ptr %sig) ${FN_ATTRS} { ; child exit → number`,
+      `entry:`,
+      `  br i1 %has, label %go, label %none`,
+      ...childExitNullCodeLines(host, "none"),
+      `go:`,
+      `  %fnp = getelementptr inbounds %ScrClosure, ptr %cb, i64 0, i32 1`,
+      `  %fn = load ptr, ptr %fnp`,
+      `  call void %fn(ptr %cb, double %code)`,
+      `  ret void`,
+      `}`,
+      ``,
+    );
+    host.journal?.built();
+    return f64Sym;
+  }
   if (param.kind !== "union")
     throw new InternalCompilerError("llvm emitter bug: exit listener param not a union");
   const key = `cx:${param.unionId}`;
@@ -484,7 +531,7 @@ export function childExitThunkFor(host: LlvmEmitterContext, param: IrType): stri
     throw new InternalCompilerError("llvm emitter bug: exit listener union lacks its arms");
   host.declare(`declare ptr @scr_union_new_f64(i32, double)`);
   host.resolveThunkDefs.push(
-    `define internal void @${sym}(ptr %cb, i1 zeroext %has, double %code, ptr %sig) ${FN_ATTRS} { ; child exit → ${param.unionId}`,
+    `define internal void @${sym}(ptr %cb, i1 zeroext %has, double %code, ptr %sig) ${FN_ATTRS} { ; child exit → ${llvmCommentText(param.unionId)}`,
     `entry:`,
     `  %slot = alloca ptr`,
     `  br i1 %has, label %num, label %none`,
@@ -513,22 +560,25 @@ export function childExitSignalThunkFor(
   codeParam: IrType,
   sigParam: IrType,
 ): string {
-  if (codeParam.kind !== "union" || sigParam.kind !== "union") {
+  if ((codeParam.kind !== "union" && codeParam.kind !== "f64") || sigParam.kind !== "union") {
     throw new InternalCompilerError("llvm emitter bug: exit listener params not unions");
   }
-  const key = `cx2:${codeParam.unionId}+${sigParam.unionId}`;
+  // A code declared `number` (a held listener) passes as it is; its null
+  // is a TypeError (childExitThunkFor).
+  const bareCode = codeParam.kind === "f64";
+  const key = `cx2:${bareCode ? "f64" : codeParam.unionId}+${sigParam.unionId}`;
   let sym = host.resolveThunks.get(key);
   if (sym) return sym;
   sym = host.contentSymbol("sc_cx_", key);
   host.resolveThunks.set(key, sym);
   host.journal?.allocated(sym, "childExitSignalThunkFor", [codeParam, sigParam]);
-  const codeDef = host.unionsById.get(codeParam.unionId);
+  const codeDef = bareCode ? undefined : host.unionsById.get(codeParam.unionId);
   const f64Tag = codeDef ? codeDef.arms.findIndex((a) => a.kind === "f64") : -1;
   const codeNullTag = codeDef ? codeDef.arms.findIndex((a) => a.kind === "nullT") : -1;
   const sigDef = host.unionsById.get(sigParam.unionId);
   const strTag = sigDef ? sigDef.arms.findIndex((a) => a.kind === "string") : -1;
   const sigNullTag = sigDef ? sigDef.arms.findIndex((a) => a.kind === "nullT") : -1;
-  if (f64Tag < 0 || codeNullTag < 0 || strTag < 0 || sigNullTag < 0) {
+  if ((!bareCode && (f64Tag < 0 || codeNullTag < 0)) || strTag < 0 || sigNullTag < 0) {
     throw new InternalCompilerError("llvm emitter bug: exit listener unions lack their arms");
   }
   host.declare(`declare ptr @scr_union_new_f64(i32, double)`);
@@ -542,14 +592,18 @@ export function childExitSignalThunkFor(
     `entry:`,
     `  %uslot = alloca ptr`,
     `  %sslot = alloca ptr`,
-    `  br i1 %has, label %num, label %nonum`,
-    `num:`,
-    `  %u1 = call ptr @scr_union_new_f64(i32 ${f64Tag}, double %code)`,
-    `  store ptr %u1, ptr %uslot`,
-    `  br label %sigq`,
-    `nonum:`,
-    `  store ptr ${host.unitInstanceRef(codeParam.unionId, codeNullTag)}, ptr %uslot`,
-    `  br label %sigq`,
+    ...(bareCode
+      ? [`  br i1 %has, label %sigq, label %nonum`, ...childExitNullCodeLines(host, "nonum")]
+      : [
+          `  br i1 %has, label %num, label %nonum`,
+          `num:`,
+          `  %u1 = call ptr @scr_union_new_f64(i32 ${f64Tag}, double %code)`,
+          `  store ptr %u1, ptr %uslot`,
+          `  br label %sigq`,
+          `nonum:`,
+          `  store ptr ${host.unitInstanceRef(codeParam.unionId, codeNullTag)}, ptr %uslot`,
+          `  br label %sigq`,
+        ]),
     `sigq:`,
     `  %hassig = icmp ne ptr %sig, null`,
     `  br i1 %hassig, label %sigs, label %signull`,
@@ -563,11 +617,13 @@ export function childExitSignalThunkFor(
     `  store ptr ${host.unitInstanceRef(sigParam.unionId, sigNullTag)}, ptr %sslot`,
     `  br label %go`,
     `go:`,
-    `  %u = load ptr, ptr %uslot`,
+    ...(bareCode ? [] : [`  %u = load ptr, ptr %uslot`]),
     `  %s = load ptr, ptr %sslot`,
     `  %fnp = getelementptr inbounds %ScrClosure, ptr %cb, i64 0, i32 1`,
     `  %fn = load ptr, ptr %fnp`,
-    `  call void %fn(ptr %cb, ptr %u, ptr %s)`,
+    bareCode
+      ? `  call void %fn(ptr %cb, double %code, ptr %s)`
+      : `  call void %fn(ptr %cb, ptr %u, ptr %s)`,
     `  ret void`,
     `}`,
     ``,
@@ -609,7 +665,7 @@ export function execFileThunkFor(host: LlvmEmitterContext, cbT: IrType & { kind:
   }
   if (cbT.params.length < 3) host.declare(`declare void @scr_str_release(ptr)`);
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb, ptr %err, ptr %out, ptr %stderr) ${FN_ATTRS} { ; execFile callback ${typeKey(cbT)}`,
+    `define internal void @${sym}(ptr %cb, ptr %err, ptr %out, ptr %stderr) ${FN_ATTRS} { ; execFile callback ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
   ];
   if (errorParam !== undefined) {
@@ -657,7 +713,7 @@ export function ipcMessageThunkFor(
   host.journal?.allocated(sym, "ipcMessageThunkFor", [cbT]);
   const param = cbT.params[0];
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb, ptr %message) ${FN_ATTRS} { ; IPC message ${typeKey(cbT)}`,
+    `define internal void @${sym}(ptr %cb, ptr %message) ${FN_ATTRS} { ; IPC message ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
   ];
   let passed = "";
@@ -680,7 +736,22 @@ export function ipcMessageThunkFor(
         `invoke:`,
       );
     }
+    // The message is owned by the callee after this conversion.
     passed = `, ${ty} %value`;
+  }
+  // Node's second listener parameter, the handle sent with the message:
+  // handle transfer is not lowered, so it is always undefined. Only a
+  // listener that declares it receives the value (the callee owns its
+  // parameter), and a listener without it reads through the same
+  // two-argument signature.
+  if (cbT.params[1] !== undefined) {
+    host.declare(`declare ptr @scr_dyn_undefined()`);
+    host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+    d.push(
+      `  %handleUnit = call ptr @scr_dyn_undefined()`,
+      `  %handle = call ptr @scr_dyn_retain_v(ptr %handleUnit)`,
+    );
+    passed += `, ptr %handle`;
   }
   d.push(
     `  %fnp = getelementptr inbounds %ScrClosure, ptr %cb, i64 0, i32 1`,
@@ -708,7 +779,7 @@ export function ipcSendThunkFor(host: LlvmEmitterContext, cbT: IrType & { kind: 
   host.journal?.allocated(sym, "ipcSendThunkFor", [cbT]);
   const param = cbT.params[0];
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb, ptr %error) ${FN_ATTRS} { ; IPC send callback ${typeKey(cbT)}`,
+    `define internal void @${sym}(ptr %cb, ptr %error) ${FN_ATTRS} { ; IPC send callback ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
   ];
   if (param === undefined) {
@@ -777,7 +848,7 @@ export function childDataThunkFor(host: LlvmEmitterContext, param: IrType): stri
   host.declare(`declare ptr @scr_bytes_retain_v(ptr)`);
   host.declare(`declare void @scr_bytes_release_v(ptr)`);
   host.resolveThunkDefs.push(
-    `define internal void @${sym}(ptr %cb, ptr %chunk) ${FN_ATTRS} { ; child 'data' → ${param.unionId}`,
+    `define internal void @${sym}(ptr %cb, ptr %chunk) ${FN_ATTRS} { ; child 'data' → ${llvmCommentText(param.unionId)}`,
     `entry:`,
     `  %r = call ptr @scr_bytes_retain_v(ptr %chunk)`,
     `  %u = call ptr @scr_union_new_ref(i32 ${bytesTag}, ptr %r, ptr @scr_bytes_retain_v, ptr @scr_bytes_release_v, ptr null)`,
@@ -805,7 +876,7 @@ export function childDataDynThunkFor(host: LlvmEmitterContext, chunk: "bytes" | 
   const box = chunk === "bytes" ? "scr_dyn_new_buffer" : "scr_dyn_new_str";
   host.declare(`declare ptr @${box}(ptr)`);
   host.resolveThunkDefs.push(
-    `define internal void @${sym}(ptr %cb, ptr %chunk) ${FN_ATTRS} { ; child 'data' → dyn (${chunk})`,
+    `define internal void @${sym}(ptr %cb, ptr %chunk) ${FN_ATTRS} { ; child 'data' → dyn (${llvmCommentText(chunk)})`,
     `entry:`,
     `  %d = call ptr @${box}(ptr %chunk)`,
     `  %fnp = getelementptr inbounds %ScrClosure, ptr %cb, i64 0, i32 1`,
@@ -841,7 +912,7 @@ export function emitterFixedAdapter(
   host.declare(`declare void @scr_closure_release(ptr)`);
   const params = cursor ? "ptr %args" : cbT.params.map((_, i) => `ptr %a${i}`).join(", ");
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb${params ? ", " + params : ""}) ${FN_ATTRS} { ; emitter listener adapter ${typeKey(cbT)}`,
+    `define internal void @${sym}(ptr %cb${params ? ", " + params : ""}) ${FN_ATTRS} { ; emitter listener adapter ${llvmCommentText(typeKey(cbT))}`,
     `entry:`,
     `  %capsp = getelementptr inbounds %ScrClosure, ptr %cb, i64 1`,
     `  %bx = load ptr, ptr %capsp`,
@@ -913,7 +984,7 @@ export function emitterOnceAdapter(
   host.declare(`declare void @${fire}(ptr, ptr)`);
   const params = cursor ? "ptr %args" : boxerT.params.map((_, i) => `ptr %a${i}`).join(", ");
   const d: string[] = [
-    `define internal void @${sym}(ptr %cb${params ? ", " + params : ""}) ${FN_ATTRS} { ; events.once adapter ${typeKey(boxerT)}`,
+    `define internal void @${sym}(ptr %cb${params ? ", " + params : ""}) ${FN_ATTRS} { ; events.once adapter ${llvmCommentText(typeKey(boxerT))}`,
     `entry:`,
     `  %capsp = getelementptr inbounds %ScrClosure, ptr %cb, i64 1`,
     `  %bx = load ptr, ptr %capsp`,
@@ -1257,7 +1328,7 @@ export function settledStoreFor(
     valueLines = [`  %fv = call ptr @scr_promise_payload_ref(ptr %src)`];
   }
   host.resolveThunkDefs.push(
-    `define internal void @${sym}(ptr %a, double %i, ptr %src) ${FN_ATTRS} { ; settled ${key}`,
+    `define internal void @${sym}(ptr %a, double %i, ptr %src) ${FN_ATTRS} { ; settled ${llvmCommentText(key)}`,
     `entry:`,
     `  %rej = call zeroext i1 @scr_promise_is_rejected(ptr %src)`,
     `  br i1 %rej, label %rejected, label %fulfilled`,

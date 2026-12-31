@@ -42,12 +42,15 @@ extern SCR_TL ScrStrScan scr_str_scan;
  * [0, length) — note charCodeAt(1.5) is index 1, matching Node. */
 double scr_str_char_code_at(ScrStr *s, double i);
 
-/* Converts a non-ASCII s up to the units cap to UTF-16 at once and
+/* Converts a non-ASCII s whose units fit the budget to UTF-16 at once and
  * publishes it in scr_str_scan, for a loop about to read it between the
  * indexes `from` and `to` (NaN: no bound), when that range has at least
- * one unit per 16 bytes. A shorter loop counts as one indexed read. Leaves
- * scr_str_scan unchanged for any other s. */
-void scr_str_scan_units_for(ScrStr *s, double from, double to);
+ * one unit per 16 bytes. `step` is the loop counter's stride (NaN when the
+ * trip count is unknown), which weighs a strided loop's read rate. A
+ * shorter loop counts as one indexed read; a strided loop that reads less
+ * often than that leaves s as it is. Leaves scr_str_scan unchanged for any
+ * other s. */
+void scr_str_scan_units_for(ScrStr *s, double from, double to, double step);
 
 /* indexOf(needle, fromIndex): UTF-16 index of the first occurrence at or
  * after fromIndex (clamped to [0, length]), or -1. Empty needle returns the
@@ -145,6 +148,9 @@ ScrStr *scr_idna_to_unicode(const char *p, size_t n);
  * astral pair → that lone surrogate. Returns +1. */
 ScrStr *scr_str_char_at(ScrStr *s, double i);
 
+/* The immortal one-character ASCII string for `code` (0-127). Borrowed. */
+ScrStr *scr_str_ascii_char(unsigned code);
+
 /* The string iterator's step (for-of over strings): the full code-POINT
  * character starting at UTF-16 index i — astral chars come back whole
  * (two units); the consuming loop advances by the result's length.
@@ -188,6 +194,9 @@ const char *scr_str_find_bytes(const char *hay, size_t hay_len, const char *need
                                size_t needle_len);
 struct ScrArr *scr_str_split(ScrStr *s, ScrStr *sep);
 struct ScrArr *scr_str_split_limit(ScrStr *s, ScrStr *sep, double limit);
+/* The piece count scr_str_split_limit would produce, without building the
+ * array: the length of a split whose result never escapes. */
+double scr_str_split_count(ScrStr *s, ScrStr *sep, uint32_t limit);
 /* Internal dense split traversal. The cursor borrows input strings, returns
  * one owned piece per step, and uses NULL only for exhaustion. Its layout
  * is shared with generated stack storage, including wasm32. */
@@ -244,6 +253,10 @@ ScrStr *scr_regexp_escape(ScrStr *s);
  * longest digit prefix, exact value correctly rounded (overflow →
  * ±Infinity). The frontend completes an omitted radix to 0. Borrows s. */
 double scr_parse_int(ScrStr *s, double radix);
+/* parseInt over a slice range, read from the receiver without copying it:
+ * the parseInt(slice(...)) form (bounds and the substring flag as the
+ * string method takes them). */
+double scr_parse_int_slice(ScrStr *s, double start, double end, bool substring, double radix);
 /* parseInt over a borrowed UTF-8 byte span. */
 double scr_parse_int_bytes(const char *p, size_t n, double radix);
 /* parseInt(p, 10) when p is 1..15 ASCII digits and nothing else: exact in

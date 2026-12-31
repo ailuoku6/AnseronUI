@@ -1,3 +1,7 @@
+/*
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
+ */
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { tsgoExecutable } from "./rpc-api.js";
@@ -14,8 +18,8 @@ export interface Ts7TestServer {
 const require = createRequire(import.meta.url);
 
 /** tsc 7.0.2 from the pinned `typescript` package and tsc 7.1.0-beta from
- * the `typescript-7.1` test dependency, so the client's protocol 5 and
- * protocol 9 paths answer the same cases. For tests only. */
+ * the `typescript-7.1` test dependency, so the client's protocol 9 and
+ * protocol 5 paths answer the same cases. For tests only. */
 export function ts7TestServers(): Ts7TestServer[] {
   const root = dirname(require.resolve("typescript-7.1/package.json"));
   const { default: getExePath } = require(join(root, "lib/getExePath.js")) as {

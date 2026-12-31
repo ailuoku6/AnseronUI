@@ -201,6 +201,7 @@ static ScrError *op_unsupported(const char *what) {
   ScrStr *m = scr_str_new(msg, (size_t)n);
   ScrError *e = scr_error_new(SCR_ERR_ERROR, m);
   scr_str_release(m);
+  scr_error_set_code(e, "SC2020");
   return e;
 }
 
@@ -209,6 +210,27 @@ static ScrError *op_unsupported(const char *what) {
 static ScrDyn *op_get(const ScrDyn *obj, const char *key) {
   if (!obj) return NULL;
   size_t n = strlen(key);
+  if (obj->kind == SCR_DYN_TYPED_REF) {
+    /* A program class instance reaches the operator as the capsule over
+     * its layout. Node reads the instance's own fields and its class's
+     * accessors, so follow the keyed-read protocol: the capsule's own fast
+     * members first, else the property read on its materialized view. */
+    ScrStr *k = scr_str_new(key, n);
+    ScrDyn *v = scr_dyn_typed_ref_key_get(obj, k);
+    scr_str_release(k);
+    if (!v) {
+      ScrDyn *view = scr_dyn_typed_ref_materialize(obj);
+      if (!view) return NULL;
+      v = scr_dyn_obj_read(view, key, n);
+      scr_dyn_release(view);
+    }
+    if (v && v->kind == SCR_DYN_TYPED_REF) {
+      ScrDyn *view = scr_dyn_typed_ref_materialize(v);
+      scr_dyn_release(v);
+      return view;
+    }
+    return v;
+  }
   if (obj->kind == SCR_DYN_OBJ) {
     ScrDyn *v = scr_dyn_obj_get(obj, key, n);
     return v ? scr_dyn_retain(v) : NULL;
@@ -230,7 +252,10 @@ static bool op_nullish(const ScrDyn *v) {
  * ERR_INVALID_ARG_TYPE pending. */
 static bool op_check_options(const ScrDyn *options) {
   if (op_nullish(options)) return true;
-  if ((options->kind == SCR_DYN_OBJ || options->kind == SCR_DYN_HANDLE) &&
+  /* A checked-dynamic class instance is an object to Node's
+   * validateObject, which only rejects primitives and functions. */
+  if ((options->kind == SCR_DYN_OBJ || options->kind == SCR_DYN_HANDLE ||
+       options->kind == SCR_DYN_TYPED_REF) &&
       !scr_dyn_is_callable(options)) {
     return true;
   }
@@ -243,12 +268,21 @@ static bool op_check_options(const ScrDyn *options) {
 static ScrDyn *op_signal(const ScrDyn *options, bool *ok) {
   *ok = true;
   ScrDyn *s = op_get(options, "signal");
+  if (!s && scr_exc_pending()) {
+    *ok = false;
+    return NULL;
+  }
   if (op_nullish(s)) {
     if (s) scr_dyn_release(s);
     return NULL;
   }
   ScrDyn *aborted = NULL;
   if (s->kind == SCR_DYN_OBJ || s->kind == SCR_DYN_HANDLE) aborted = op_get(s, "aborted");
+  if (!aborted && scr_exc_pending()) {
+    scr_dyn_release(s);
+    *ok = false;
+    return NULL;
+  }
   if (!aborted) {
     scr_dyn_prop_type_fail("options.signal", "an instance of AbortSignal", s);
     scr_dyn_release(s);
@@ -1173,7 +1207,7 @@ typedef struct {
 static ScrDyn *flat_get(const ScrDyn *v, const char *key) {
   if (v->kind == SCR_DYN_TYPED_REF) {
     ScrStr *k = scr_str_new(key, strlen(key));
-    ScrDyn *r = scr_dyn_typed_ref_key_get(v, k);
+    ScrDyn *r = scr_dyn_typed_ref_own_get(v, k);
     scr_str_release(k);
     return r;
   }
@@ -1784,10 +1818,12 @@ static void op_from_step_drop(OpObj *o) {
 static void from_next(OpFrom *f, ScrStream *out);
 
 /* An operator error as a stream error: Error values as themselves, any
- * other thrown value refused. +1. */
+ * other truthy value carried by an Error that boxes back to it (Node hands
+ * the thrown value on), a falsy one refused. +1. */
 static ScrError *op_caught_error(const ScrCaught *c) {
   ScrDyn *d = scr_caught_to_dyn(c);
   ScrError *e = d ? scr_errdyn_err_of(d) : NULL;
+  if (d && !e && scr_dyn_truthy(d)) e = scr_error_from_dyn(d);
   if (d) scr_dyn_release(d);
   if (e) return e;
   return op_unsupported("a stream operator rejection that is not an Error object");
@@ -2067,6 +2103,15 @@ static ScrError *op_aggregate_two(ScrError *inner, ScrError *outer) {
     return e ? scr_error_retain(e) : NULL;
   }
   ScrDyn *od = scr_dyn_from_error(outer);
+  /* Two errors that carry one value (a number thrown once and seen on two
+   * paths) are the same error to JavaScript. */
+  ScrDyn *id = scr_dyn_from_error(inner);
+  bool same = id && od && scr_dyn_strict_eq(id, od);
+  if (id) scr_dyn_release(id);
+  if (same) {
+    scr_dyn_release(od);
+    return scr_error_retain(inner);
+  }
   ScrDyn *list = od ? scr_dyn_iterator_result_get(od, "errors", 6) : NULL;
   if (list && list->kind == SCR_DYN_ARR) {
     scr_dyn_arr_push(list, scr_dyn_from_error(inner));
@@ -2657,18 +2702,25 @@ static OpChan *op_chan_new(ScrClosure *abort, ScrDyn *signal, ScrDyn **opts) {
  * compiler's helpers over the stage's generator are borrowed. With a
  * signal, the stage also takes { signal }. +1, or NULL with the
  * function's throw pending. */
+typedef ScrGen *(*OpStageNoArgFn)(ScrClosure *);
+typedef ScrPromise *(*OpStageNoArgPromiseFn)(ScrClosure *);
+
 static ScrStream *op_duplex_from_gen(ScrClosure *stage, ScrClosure *source, ScrClosure *next,
                                      ScrClosure *read, ScrClosure *ret, ScrClosure *thr,
-                                     ScrClosure *abort, ScrDyn *signal) {
+                                     ScrClosure *abort, ScrDyn *signal, bool no_source) {
   ScrDyn *opts;
   OpChan *c = op_chan_new(abort, signal, &opts);
   ScrGen *src = ((OpSourceFn)source->fn)(source, op_chan_closure((void *)&op_chan_next_inv, c),
                                          op_chan_closure((void *)&op_chan_ack_inv, c));
-  ScrGen *g = NULL; /* src and opts move in */
+  ScrGen *g = NULL; /* opts moves in; src moves in unless the body takes none */
   if (scr_exc_pending()) {
     if (opts) scr_dyn_release(opts);
   } else {
-    g = opts ? ((OpStageOptsFn)stage->fn)(stage, src, opts) : ((OpStageFn)stage->fn)(stage, src);
+    g = no_source ? ((OpStageNoArgFn)stage->fn)(stage)
+                  : opts ? ((OpStageOptsFn)stage->fn)(stage, src, opts)
+                         : ((OpStageFn)stage->fn)(stage, src);
+    /* a body without a source parameter never received it */
+    if (no_source) scr_gen_release(src);
   }
   if (scr_exc_pending()) {
     if (g) scr_gen_release(g);
@@ -2708,13 +2760,19 @@ static ScrStream *op_duplex_from_gen(ScrClosure *stage, ScrClosure *source, ScrC
 
 ScrStream *scr_stream_duplex_from_gen(ScrClosure *stage, ScrClosure *source, ScrClosure *next,
                                       ScrClosure *read, ScrClosure *ret, ScrClosure *thr) {
-  return op_duplex_from_gen(stage, source, next, read, ret, thr, NULL, NULL);
+  return op_duplex_from_gen(stage, source, next, read, ret, thr, NULL, NULL, false);
+}
+
+ScrStream *scr_stream_duplex_from_gen_nosource(ScrClosure *stage, ScrClosure *source,
+                                              ScrClosure *next, ScrClosure *read, ScrClosure *ret,
+                                              ScrClosure *thr) {
+  return op_duplex_from_gen(stage, source, next, read, ret, thr, NULL, NULL, true);
 }
 
 ScrStream *scr_stream_duplex_from_gen_signal(ScrClosure *stage, ScrClosure *source, ScrClosure *next,
                                              ScrClosure *read, ScrClosure *ret, ScrClosure *thr,
                                              ScrClosure *abort, ScrDyn *signal) {
-  return op_duplex_from_gen(stage, source, next, read, ret, thr, abort, signal);
+  return op_duplex_from_gen(stage, source, next, read, ret, thr, abort, signal, false);
 }
 
 /* ── Duplex.from(asyncFunction) ── duplexify.js: the function's promise
@@ -2749,8 +2807,10 @@ static void op_async_body_entry(ScrFiber *fiber, void *arg) {
                        "Expected nully to be returned from the \"body\" function but got %s.", got);
       c->body_err = op_coded_error(SCR_ERR_TYPE, "ERR_INVALID_RETURN_VALUE", msg);
       (void)n;
-    } else if (!c->finalized && d) {
-      /* returned without consuming the input: destroyer(d) */
+    } else if (!c->finalized && d && !scr_stream_prop(d, "ending")) {
+      /* returned without consuming the input: destroyer(d). An end()
+       * already requested starts the final (duplexify's `finalized`), so a
+       * promise that resolved before it is not an early return. */
       ScrError *e = op_chan_abort_error();
       scr_stream_release(scr_stream_destroy(d, e));
       scr_error_release(e);
@@ -2799,25 +2859,32 @@ static void op_chan_destroy_inv(ScrClosure *cb, ScrStream *s, ScrError *err) {
  * its promise; source and box (promise → dyn promise) borrowed. +1, or
  * NULL with the function's throw pending. */
 static ScrStream *op_duplex_from_async_fn(ScrClosure *stage, ScrClosure *source, ScrClosure *box,
-                                          ScrClosure *abort, ScrDyn *signal) {
+                                          ScrClosure *abort, ScrDyn *signal, bool no_source) {
   ScrDyn *opts;
   OpChan *c = op_chan_new(abort, signal, &opts);
   ScrGen *src = ((OpSourceFn)source->fn)(source, op_chan_closure((void *)&op_chan_next_inv, c),
                                          op_chan_closure((void *)&op_chan_ack_inv, c));
-  ScrPromise *p = NULL; /* src and opts move in */
+  ScrPromise *p = NULL; /* opts moves in; src moves in unless the body takes none */
   if (scr_exc_pending()) {
     if (opts) scr_dyn_release(opts);
   } else {
-    p = opts ? ((OpAsyncStageOptsFn)stage->fn)(stage, src, opts)
-             : ((OpAsyncStageFn)stage->fn)(stage, src);
+    p = no_source ? ((OpStageNoArgPromiseFn)stage->fn)(stage)
+                  : opts ? ((OpAsyncStageOptsFn)stage->fn)(stage, src, opts)
+                         : ((OpAsyncStageFn)stage->fn)(stage, src);
+    /* a body without a source parameter never received it */
+    if (no_source) scr_gen_release(src);
   }
   if (scr_exc_pending()) {
     if (p) scr_promise_release(p);
     op_unref(c);
     return NULL;
   }
-  /* Duplexify({ objectMode: true, readable: false, write, final, destroy }) */
-  ScrStream *d = scr_stream_new_duplex(16, 16, true, true, true, false, true, NULL, NULL,
+  /* Duplexify({ objectMode: true, readable: false, write, final, destroy }):
+   * an ordinary Duplex, so both marks start at the object-mode default
+   * (getDefaultHighWaterMark(true), which setDefaultHighWaterMark moves),
+   * as Node 24 does. */
+  const double ohwm = scr_stream_get_default_hwm(true);
+  ScrStream *d = scr_stream_new_duplex(ohwm, ohwm, true, true, true, false, true, NULL, NULL,
                                        op_chan_closure((void *)&op_chan_write_inv, c), &op_chan_write_inv,
                                        op_chan_closure((void *)&op_chan_final_async_inv, c),
                                        &op_chan_final_async_inv,
@@ -2838,13 +2905,18 @@ static ScrStream *op_duplex_from_async_fn(ScrClosure *stage, ScrClosure *source,
 }
 
 ScrStream *scr_stream_duplex_from_async_fn(ScrClosure *stage, ScrClosure *source, ScrClosure *box) {
-  return op_duplex_from_async_fn(stage, source, box, NULL, NULL);
+  return op_duplex_from_async_fn(stage, source, box, NULL, NULL, false);
+}
+
+ScrStream *scr_stream_duplex_from_async_fn_nosource(ScrClosure *stage, ScrClosure *source,
+                                                    ScrClosure *box) {
+  return op_duplex_from_async_fn(stage, source, box, NULL, NULL, true);
 }
 
 ScrStream *scr_stream_duplex_from_async_fn_signal(ScrClosure *stage, ScrClosure *source,
                                                   ScrClosure *box, ScrClosure *abort,
                                                   ScrDyn *signal) {
-  return op_duplex_from_async_fn(stage, source, box, abort, signal);
+  return op_duplex_from_async_fn(stage, source, box, abort, signal, false);
 }
 
 /* ── the promise operators ─────────────────────────────────────────── */
@@ -3112,6 +3184,7 @@ static void op_fn_next(OpFn *a) {
 static bool op_map_options(const ScrDyn *options, double *concurrency, double *hwm) {
   *concurrency = 1;
   ScrDyn *c = op_get(options, "concurrency");
+  if (!c && scr_exc_pending()) return false;
   if (!op_nullish(c)) {
     double n = scr_dyn_number_coerce(c);
     if (scr_exc_pending()) {
@@ -3123,6 +3196,7 @@ static bool op_map_options(const ScrDyn *options, double *concurrency, double *h
   if (c) scr_dyn_release(c);
   *hwm = *concurrency - 1;
   ScrDyn *h = op_get(options, "highWaterMark");
+  if (!h && scr_exc_pending()) return false;
   if (!op_nullish(h)) {
     double n = scr_dyn_number_coerce(h);
     if (scr_exc_pending()) {

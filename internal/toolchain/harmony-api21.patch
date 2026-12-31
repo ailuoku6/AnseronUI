@@ -10,3 +10,9 @@
  /* ── SHA-512 kernel (arm64) ───────────────────────────────────────────
   * On CPUs with the SHA-512 extension (FEAT_SHA512), the blocks run with
   * SHA512H, SHA512H2, SHA512SU0 and SHA512SU1; other CPUs use the portable
+--- a/scr_json.c
++++ b/scr_json.c
+@@ -8739 +8739,2 @@
+-ScrStreamRefHooks scr_stream_ref_hooks = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
++/* API 21 Clang rejects (void *)0 for atomic function pointers. Static storage is zero-initialized. */
++ScrStreamRefHooks scr_stream_ref_hooks;

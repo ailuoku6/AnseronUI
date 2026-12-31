@@ -82,7 +82,7 @@ function report(
     npm,
     diagnostics: [],
     fences,
-    policy: nodeIslandPolicy(config, options),
+    policy: nodeIslandPolicy(config, options, "/app/main.ts"),
   });
 }
 
@@ -163,7 +163,7 @@ describe("user modules", () => {
       "/app/package.json",
       JSON.stringify({ scriptc: { nodeIslands: { modules: ["src/plugins/**/*.ts"] } } }),
     );
-    const policy = nodeIslandPolicy(config, { islands: ["/app/src/legacy.js"] });
+    const policy = nodeIslandPolicy(config, { islands: ["/app/src/legacy.js"] }, "/app/main.ts");
     expect(isMarkedUserModule(policy, "/app/src/plugins/a/loader.ts")).toBe("config");
     expect(isMarkedUserModule(policy, "/app/src/legacy.js")).toBe("cli");
     expect(isMarkedUserModule(policy, "/app/src/main.ts")).toBe(null);
@@ -189,7 +189,7 @@ describe("user modules", () => {
         npm: [],
         diagnostics: [],
         fences: [],
-        policy: nodeIslandPolicy(emptyProjectConfig(), { strictUserJs }),
+        policy: nodeIslandPolicy(emptyProjectConfig(), { strictUserJs }, file),
       });
     expect(build(false).userJs).toEqual([]);
     expect(build(true).userJs.map((d) => d.code)).toEqual(["SC8101", "SC8105"]);
@@ -214,6 +214,12 @@ describe("reachability", () => {
     mod(pkg, `${NM}/${pkg}/index.js`, [
       marker(`${NM}/${pkg}/index.js`, "R1.1", "code-from-string"),
     ]);
+  /** A package an island reason selects: a constructor function is a real
+   * island reason, unlike code generated from strings. */
+  const islandPkg = (pkg: string) =>
+    mod(pkg, `${NM}/${pkg}/index.js`, [
+      marker(`${NM}/${pkg}/index.js`, "R2.1", "constructor-function"),
+    ]);
   const build = (scan: Omit<NodeIslandScan, "refusals">, options: NodeIslandOptions = {}) =>
     buildNodeIslandReport({
       entry: "/app/main.ts",
@@ -221,7 +227,7 @@ describe("reachability", () => {
       npm: [],
       diagnostics: [],
       fences: [],
-      policy: nodeIslandPolicy(emptyProjectConfig(), options),
+      policy: nodeIslandPolicy(emptyProjectConfig(), options, "/app/main.ts"),
     });
 
   test("a marked user module owns the packages only it imports", () => {
@@ -245,7 +251,7 @@ describe("reachability", () => {
 
   test("an island imported by a native package lists that import site", () => {
     const r = build({
-      modules: [mod(null, "/app/main.ts"), mod("n", `${NM}/n/index.js`), codeFromString("i")],
+      modules: [mod(null, "/app/main.ts"), mod("n", `${NM}/n/index.js`), islandPkg("i")],
       edges: [edge(null, "n"), edge("n", "i")],
     });
     expect(r.islands.map((i) => [i.package, i.importedFrom.map((l) => l.file)])).toEqual([
@@ -257,7 +263,7 @@ describe("reachability", () => {
     const r = build({
       modules: [
         mod(null, "/app/main.ts"),
-        codeFromString("a"),
+        islandPkg("a"),
         mod("s", `${NM}/s/index.js`),
         mod("d", `${NM}/d/index.js`),
       ],
@@ -267,6 +273,18 @@ describe("reachability", () => {
       ["d", "shared", ["a"]],
       ["s", "shared", ["a"]],
     ]);
+  });
+
+  test("code generation from strings is a would-be runtime island", () => {
+    // The build compiles the package and warns per site (SC6010: it throws
+    // EvalError where it runs), but Node compiles the code there, so the
+    // package still needs to run in an island to match Node.
+    const r = build({
+      modules: [mod(null, "/app/main.ts"), codeFromString("g")],
+      edges: [edge(null, "g")],
+    });
+    expect(r.islands.map((i) => [i.package, i.class])).toEqual([["g", "runtime"]]);
+    expect(r.packages).toEqual([]);
   });
 
   test("with islands off, a marked user module is SC8002 and keeps the user JavaScript rules", () => {

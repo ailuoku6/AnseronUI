@@ -185,7 +185,10 @@ async function verify(mode) {
       const compiler = join(app, '.anseronui/sdk/internal/toolchain/scriptc/packages/compiler');
       assert(existsSync(join(compiler, 'dist/index.js')));
       assert.equal(json(join(compiler, 'node_modules/typescript/package.json')).version, scenario.typescript);
-      assert(!existsSync(join(compiler, 'node_modules/typescript-7.1')), 'SDK installed compiler test dependencies');
+      assert.equal(json(join(compiler, 'node_modules/tsc-ts/package.json')).version, json(join(compiler, 'package.json')).dependencies['tsc-ts']);
+      for (const name of ['typescript-7.1', 'typescript5']) {
+        assert(!existsSync(join(compiler, 'node_modules', name)), `SDK installed test dependency ${name}`);
+      }
       assert.equal(readFileSync(home, 'utf8'), original);
       if (mode === 'release') {
         step('prove');

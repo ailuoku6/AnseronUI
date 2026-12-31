@@ -1,4 +1,5 @@
 import type { TypePatchCommandRequest } from "../frontend/type-patches/command.js";
+import type { CoverageMode } from "../compile-types.js";
 import { rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -20,13 +21,9 @@ import {
 } from "../node-islands/policy.js";
 import { TIER_MODES, type TierMode } from "../frontend/tier-analysis.js";
 import { buildEnvelope } from "../diagnostics/envelope.js";
-import {
-  renderConfigWarnings,
-  renderTypePatchWarnings,
-  renderWarnings,
-} from "../diagnostics/render.js";
-import { isTypePatchCode } from "../diagnostics/diagnostic.js";
-import { isPerformanceCode, renderPerformanceWarnings } from "../diagnostics/dynamic-tier.js";
+import { buildWarnings, renderBuildWarnings } from "../diagnostics/build-warnings.js";
+import { strictErrors, strictIslandError } from "../diagnostics/strict.js";
+import { readProjectConfig } from "../project-config.js";
 import { isNativeOptimization } from "../backend/optimization.js";
 import { renderNativeProfileMatch } from "../backend/native-profile.js";
 import {
@@ -37,10 +34,13 @@ import {
   type TargetCpu,
 } from "../backend/target-cpu.js";
 import { setProvenanceSources } from "../frontend/provenance-registry.js";
+import { isLoweredDependency, LOWERED_DEPENDENCIES } from "../executable/lowered.js";
 import type { CliHost, NativeCacheWarmProfile } from "./host.js";
 import { resolveOutputOptions } from "./output-options.js";
 import { selectOutputPaths } from "./paths.js";
-import { CLI_OPTIONS, USAGE } from "./usage.js";
+import { serveMcp } from "./mcp.js";
+import { CLI_OPTIONS, firstUnacceptedOption, USAGE } from "./usage.js";
+import type { Defines } from "../frontend/defines.js";
 
 /* The exit discipline: NEVER process.exit() after writing output. stdout/
  * stderr to a PIPE are async streams — process.exit() drops whatever libuv
@@ -58,6 +58,37 @@ class CliExit extends Error {
 function fail(msg: string): never {
   process.stderr.write(msg + "\n");
   throw new CliExit(1);
+}
+
+/** `--define` arguments: `process.env.NAME=<JSON string>`. */
+function parseDefines(args: readonly string[]): Defines | undefined {
+  if (args.length === 0) return undefined;
+  const define: Record<string, string> = {};
+  for (const arg of args) {
+    const at = arg.indexOf("=");
+    if (at < 0) fail(`--define=${arg}: expected <name>=<value>`);
+    const key = arg.slice(0, at);
+    const text = arg.slice(at + 1);
+    if (!/^process\.env\.[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      fail(`--define=${arg}: defining '${key}' is not supported yet (only process.env.NAME)`);
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      value = undefined;
+    }
+    if (typeof value !== "string") {
+      fail(
+        `--define=${arg}: ${key} is a string, so its value must be a JSON string: --define='${key}=${JSON.stringify(text)}'`,
+      );
+    }
+    if (define[key] !== undefined && define[key] !== value) {
+      fail(`--define: ${key} is defined twice with different values`);
+    }
+    define[key] = value;
+  }
+  return define;
 }
 
 /** parseArgs, with its throw turned into the CLI's own one-line error.
@@ -103,37 +134,36 @@ async function main(args: string[], host: CliHost): Promise<number> {
   }
 
   const [command, inputArg] = positionals;
+  if (
+    (values["emit-lowered"] !== undefined ||
+      values["from-lowered"] !== undefined ||
+      (values["from-lowered-accept"] ?? []).length > 0) &&
+    (command !== "build" || values.lib)
+  ) {
+    fail(
+      `--emit-lowered, --from-lowered and --from-lowered-accept are options of an executable scriptc build\n\n${USAGE}`,
+    );
+  }
+  const loweredAccept = (values["from-lowered-accept"] ?? [])
+    .flatMap((value) => value.split(","))
+    .map((value) => value.trim())
+    .filter((value) => value !== "");
+  for (const kind of loweredAccept) {
+    if (!isLoweredDependency(kind))
+      fail(
+        `unknown --from-lowered-accept value "${kind}" (supported: ${LOWERED_DEPENDENCIES.join(", ")})\n\n${USAGE}`,
+      );
+  }
+  if (command === "mcp") {
+    if (args.length !== 1) fail(`scriptc mcp takes no arguments\n\n${USAGE}`);
+    return serveMcp(host);
+  }
   if (command === "cache") {
     if (inputArg !== "warm")
       fail(`unknown cache command "${inputArg ?? ""}" (supported: warm)\n\n${USAGE}`);
     if (
-      values.lib ||
-      values.backend !== undefined ||
-      values.emit !== undefined ||
-      values.print !== undefined ||
-      values["fail-on"] !== undefined ||
-      values.ffi !== undefined ||
-      values.profile !== undefined ||
-      values.strip ||
-      values.static ||
-      values["windows-subsystem"] !== undefined ||
-      values["detached-exit"] ||
-      values["large-pages"] ||
-      values.exceptions !== undefined ||
-      values["target-cpu"] !== undefined ||
-      values["cpu-dispatch"] !== undefined ||
-      values["profile-generate"] !== undefined ||
-      values["profile-use"] !== undefined ||
-      values.sparse ||
-      (values["npm-static"] ?? []).length > 0 ||
-      values["provenance-sources"] ||
-      externalTypeArgs.length > 0 ||
-      values.out !== undefined ||
-      values["emit-ir"] ||
-      values.tier !== undefined ||
-      values["explain-dynamic"] !== undefined ||
-      hasNodeIslandFlags(values) ||
-      !values["keep-llvm"]
+      // The command table says which options `cache warm` takes (cli/usage.ts).
+      firstUnacceptedOption("cache-warm", values) !== undefined
     ) {
       fail(
         `scriptc cache warm takes only native optimization/sanitizer options and profile names\n\n${USAGE}`,
@@ -168,35 +198,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
   }
   if (command === "merge-profiles") {
     const inputs = positionals.slice(1);
-    const others =
-      values.lib ||
-      values.backend !== undefined ||
-      values.emit !== undefined ||
-      values.print !== undefined ||
-      values["fail-on"] !== undefined ||
-      values.optimization !== undefined ||
-      values.ffi !== undefined ||
-      values.profile !== undefined ||
-      values.strip ||
-      values.static ||
-      values.sanitize ||
-      values["windows-subsystem"] !== undefined ||
-      values["detached-exit"] ||
-      values["large-pages"] ||
-      values.exceptions !== undefined ||
-      values["target-cpu"] !== undefined ||
-      values["cpu-dispatch"] !== undefined ||
-      values["profile-generate"] !== undefined ||
-      values["profile-use"] !== undefined ||
-      (values["npm-static"] ?? []).length > 0 ||
-      values["provenance-sources"] ||
-      externalTypeArgs.length > 0 ||
-      (values.wasm ?? []).length > 0 ||
-      values["emit-ir"] ||
-      values.tier !== undefined ||
-      values["explain-dynamic"] !== undefined ||
-      hasNodeIslandFlags(values) ||
-      !values["keep-llvm"];
+    const others = firstUnacceptedOption("merge-profiles", values) !== undefined;
     if (values.out === undefined || inputs.length === 0 || others) {
       fail(
         `scriptc merge-profiles takes -o <out.profdata>, optionally --sparse, and one or more profiles\n\n${USAGE}`,
@@ -266,33 +268,17 @@ async function main(args: string[], host: CliHost): Promise<number> {
     if (inputArg) {
       fail("scriptc build --lib takes no input positional: the profile names the entry module");
     }
-    if (
-      values.backend !== undefined ||
-      values.emit !== undefined ||
-      values.print !== undefined ||
-      values["fail-on"] !== undefined ||
-      values.optimization !== undefined ||
-      values.strip ||
-      values.static ||
-      values.ffi !== undefined ||
-      values["windows-subsystem"] !== undefined ||
-      values["detached-exit"] ||
-      values["large-pages"] ||
-      values.exceptions !== undefined ||
-      values["target-cpu"] !== undefined ||
-      values["cpu-dispatch"] !== undefined ||
-      values["profile-generate"] !== undefined ||
-      values["profile-use"] !== undefined ||
-      (values["npm-static"] ?? []).length > 0 ||
-      externalTypeArgs.length > 0 ||
-      values.tier !== undefined ||
-      values["explain-dynamic"] !== undefined ||
-      hasNodeIslandFlags(values)
-    ) {
+    if (firstUnacceptedOption("build-lib", values) !== undefined) {
       fail(
-        "scriptc build --lib takes no --backend/--emit/--print/--optimization/--strip/--static/--windows-subsystem/--detached-exit/--large-pages/--exceptions/--target-cpu/--cpu-dispatch/--profile-generate/--profile-use/--npm-static/--ffi/--external-types/--tier/--explain-dynamic: the profile pins the emission and optimization, npm imports are judged automatically, outbound FFI belongs to executable builds, external type mappings belong to coverage, and library artifacts are static-tier only",
+        "scriptc build --lib takes no --backend/--emit/--optimization/--strip/--static/--windows-subsystem/--detached-exit/--large-pages/--stdout-buffering/--exceptions/--target-cpu/--cpu-dispatch/--profile-generate/--profile-use/--npm-static/--define/--ffi/--external-types/--tier/--explain-dynamic: the profile pins the emission and optimization, npm imports are judged automatically, --define and outbound FFI belong to executable builds, external type mappings belong to coverage, and library artifacts are static-tier only",
       );
     }
+    if (values.print !== undefined && values.print !== "diagnostics") {
+      fail(
+        `unknown print kind "${values.print}" for a library build (supported: diagnostics)\n\n${USAGE}`,
+      );
+    }
+    const printDiagnostics = values.print === "diagnostics";
     const profilePath = resolve(profileArg);
     const libOutDir = values.out
       ? dirname(resolve(values.out))
@@ -305,6 +291,20 @@ async function main(args: string[], host: CliHost): Promise<number> {
       sanitize: values.sanitize,
     });
     if (!result.ok) {
+      if (printDiagnostics) {
+        // Keep stdout pure JSON for tooling, as executable builds do. The
+        // profile names the invocation; every diagnostic keeps the span of
+        // the source file it reports.
+        const envelope = buildEnvelope({
+          compilerVersion: host.version(),
+          entry: profilePath,
+          ok: false,
+          diagnostics: result.diagnostics,
+          sourceTexts: result.sourceTexts,
+        });
+        process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+        return 1;
+      }
       const color = process.stderr.isTTY ?? false;
       process.stderr.write(
         renderDiagnostics(result.diagnostics, result.sourceTexts, { color }) + "\n",
@@ -314,6 +314,18 @@ async function main(args: string[], host: CliHost): Promise<number> {
       return 1;
     }
     if (!values["keep-llvm"]) rmSync(result.llvmPath, { force: true });
+    if (printDiagnostics) {
+      const envelope = buildEnvelope({
+        compilerVersion: host.version(),
+        entry: profilePath,
+        ok: true,
+        artifact: result.archivePath,
+        ...(result.sidecarPath === undefined ? {} : { sidecar: result.sidecarPath }),
+        diagnostics: [],
+      });
+      process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+      return 0;
+    }
     process.stdout.write(`${result.archivePath}\n`);
     // The contract sidecar rides the same invocation when the profile
     // declares one — name it so the embedder's tooling knows where to look.
@@ -344,6 +356,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
   }
   if (command === "coverage" && values["detached-exit"]) {
     fail(`--detached-exit is a build/run option\n\n${USAGE}`);
+  }
+  if (command === "coverage" && values["stdout-buffering"]) {
+    fail(`--stdout-buffering is a build/run option\n\n${USAGE}`);
   }
   if (command === "coverage" && values["large-pages"]) {
     fail(`--large-pages is a build/run option\n\n${USAGE}`);
@@ -386,10 +401,28 @@ async function main(args: string[], host: CliHost): Promise<number> {
   if (failOnRaw === "dynamic" && !dynamicTierWarning) {
     fail(`--fail-on=dynamic checks the warning --no-dynamic-tier-warning leaves out\n\n${USAGE}`);
   }
+  // --no-copy-warning leaves out SC6001 (frontend/lowering/width-copies.ts).
+  const copyWarning = values["copy-warning"] !== false;
+  if (failOnRaw === "divergences" && !copyWarning) {
+    fail(`--fail-on=divergences checks the warning --no-copy-warning leaves out\n\n${USAGE}`);
+  }
+  // --no-key-order-warning leaves out SC6014 (frontend/lowering/key-order-witness.ts).
+  const keyOrderWarning = values["key-order-warning"] !== false;
+  if (failOnRaw === "divergences" && !keyOrderWarning) {
+    fail(`--fail-on=divergences checks the warning --no-key-order-warning leaves out\n\n${USAGE}`);
+  }
   if (failOnRaw !== undefined && command !== "coverage") {
     fail(`--fail-on is a coverage option (a build already fails on blockers)\n\n${USAGE}`);
   }
   const failOn = failOnRaw as CoverageFailOn | undefined;
+  // Strict mode: --strict, or "scriptc": { "strict": true } in the project's
+  // package.json. It fails on the findings that measure distance from
+  // optimal code, so a flag that hides one of them cannot be combined.
+  const strict = values.strict === true || readProjectConfig(input).strict;
+  if (strict && !dynamicTierWarning)
+    fail(`--strict checks the warning --no-dynamic-tier-warning leaves out\n\n${USAGE}`);
+  if (strict && !copyWarning)
+    fail(`--strict checks the warning --no-copy-warning leaves out\n\n${USAGE}`);
   const tierRaw = values.tier;
   if (tierRaw !== undefined && !(TIER_MODES as readonly string[]).includes(tierRaw)) {
     fail(`unknown --tier value "${tierRaw}" (supported: ${TIER_MODES.join(", ")})\n\n${USAGE}`);
@@ -398,6 +431,23 @@ async function main(args: string[], host: CliHost): Promise<number> {
   const explainDynamic = values["explain-dynamic"];
   if (explainDynamic !== undefined && command !== "coverage") {
     fail(`--explain-dynamic is a coverage option\n\n${USAGE}`);
+  }
+  const coverageModeRaw = values.coverage;
+  if (
+    coverageModeRaw !== undefined &&
+    coverageModeRaw !== "full" &&
+    coverageModeRaw !== "reached"
+  ) {
+    fail(`unknown --coverage value "${coverageModeRaw}" (supported: full, reached)\n\n${USAGE}`);
+  }
+  const coverageMode = coverageModeRaw as CoverageMode | undefined;
+  if (coverageMode !== undefined && command !== "coverage") {
+    fail(`--coverage is a coverage option\n\n${USAGE}`);
+  }
+  if (coverageMode === "reached" && explainDynamic !== undefined) {
+    fail(
+      `--coverage=reached cannot be combined with --explain-dynamic: the explanation needs the unreached remainder\n\n${USAGE}`,
+    );
   }
   const explainIsland = values["explain-island"];
   if (explainIsland !== undefined && command !== "coverage") {
@@ -518,6 +568,10 @@ async function main(args: string[], host: CliHost): Promise<number> {
       fail(`--target-cpu=native needs an x86-64 Linux or macOS build host; name a level instead`);
     targetCpu = level;
   }
+  const debugMode = values["debug"];
+  if (debugMode !== undefined && debugMode !== "full" && debugMode !== "line-tables") {
+    fail(`unknown debug info "${debugMode}" (supported: line-tables, full)\n\n${USAGE}`);
+  }
   const output =
     command === "coverage"
       ? null
@@ -533,6 +587,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
           strip: values.strip,
           staticLink: values.static,
           detachedExit: values["detached-exit"],
+          stdoutBuffering: values["stdout-buffering"],
           largePages: values["large-pages"],
           ...(values["cpu-dispatch"] === undefined ? {} : { cpuDispatch: values["cpu-dispatch"] }),
           ...(values["profile-generate"] === undefined
@@ -544,6 +599,11 @@ async function main(args: string[], host: CliHost): Promise<number> {
         });
   if (output !== null && !output.ok) fail(`${output.message}\n\n${USAGE}`);
   const backend = output === null ? undefined : output.backend;
+
+  // An option the command does not take is refused by name above. This refuses
+  // one that has no check of its own, so a new option is never silently ignored.
+  const stray = firstUnacceptedOption(command, values);
+  if (stray !== undefined) fail(`--${stray} is not a ${command} option\n\n${USAGE}`);
 
   // --npm-static: repeatable and comma-splittable; the literal "auto"
   // switches to eligibility-based detection (mixing "auto" with names
@@ -560,6 +620,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
   } else if (npmStaticRaw.length > 0) {
     npmStatic = npmStaticRaw;
   }
+  const define = parseDefines(values.define ?? []);
 
   // --provenance-sources resolves BEFORE the program loads (tsgo needs the
   // source "paths" at creation): attestations and source trees fetch (or
@@ -581,14 +642,69 @@ async function main(args: string[], host: CliHost): Promise<number> {
   if (command === "coverage") {
     const { coverage, sourceTexts } = await host.analyze(input, {
       ...(npmStatic !== undefined ? { npmStatic } : {}),
+      ...(strict ? { strict: true } : {}),
+      ...(define !== undefined ? { define } : {}),
       ...(ffiProfilePath !== undefined ? { ffiProfilePath } : {}),
       ...(Object.keys(externalTypes).length > 0 ? { externalTypes } : {}),
       ...(tier !== undefined ? { tier } : {}),
       ...(explainDynamic !== undefined ? { explainDynamic: true } : {}),
       ...(wasmFiles.length > 0 ? { wasm: wasmFiles } : {}),
       ...(nodeIslands !== undefined ? { nodeIslands } : {}),
+      ...(coverageMode === "reached" ? { coverage: "reached" as const } : {}),
     });
     if (!dynamicTierWarning) delete coverage.performance;
+    if (!copyWarning && coverage.divergences !== undefined)
+      coverage.divergences = coverage.divergences.filter((d) => d.code !== "SC6001");
+    if (!keyOrderWarning && coverage.divergences !== undefined)
+      coverage.divergences = coverage.divergences.filter((d) => d.code !== "SC6014");
+    let strictFailed = false;
+    if (strict) {
+      const islandDiags = [
+        ...(coverage.nodeIslands?.islands ?? []).map((island) =>
+          strictIslandError(
+            island.importedFrom[0] ?? { file: input, start: 0, end: 0 },
+            [island.package],
+            island.reason,
+          ),
+        ),
+        ...(coverage.nodeIslands?.userModules ?? []).map((module) =>
+          strictIslandError(
+            { file: module.file, start: 0, end: 0 },
+            [module.file],
+            `user module, marked by ${module.source}`,
+          ),
+        ),
+      ];
+      const promoted = strictErrors(
+        [
+          ...(coverage.divergences ?? []),
+          ...(coverage.performance ?? []),
+          ...(coverage.strictDynamic === undefined ? [] : [coverage.strictDynamic]),
+          ...islandDiags,
+        ],
+        sourceTexts,
+      );
+      if (promoted.length > 0) {
+        strictFailed = true;
+        const lifted = new Set(promoted.map((d) => `${d.code}\0${d.loc.file}\0${d.loc.start}`));
+        coverage.divergences = (coverage.divergences ?? []).filter(
+          (d) => !lifted.has(`${d.code}\0${d.loc.file}\0${d.loc.start}`),
+        );
+        coverage.performance = (coverage.performance ?? []).filter(
+          (d) => !lifted.has(`${d.code}\0${d.loc.file}\0${d.loc.start}`),
+        );
+        coverage.diagnostics = [...coverage.diagnostics, ...promoted];
+      }
+      // A finding every function of which is allowed stays visible as a
+      // warning: strict mode keeps the finding, only the failure goes. It
+      // joins the performance notes, never `diagnostics`: a warning must not
+      // trip the blocker gates.
+      if (coverage.strictDynamic !== undefined && !promoted.some((d) => d.code === "SC6107"))
+        coverage.performance = [
+          ...(coverage.performance ?? []),
+          { ...coverage.strictDynamic, severity: "warning" },
+        ];
+    }
     if (printDiagnostics) {
       // Keep stdout pure JSON for tooling.
       const envelope = coverageEnvelope(coverage, {
@@ -626,7 +742,7 @@ async function main(args: string[], host: CliHost): Promise<number> {
         );
       }
     }
-    return coveragePasses(coverage, failOn) ? 0 : 1;
+    return coveragePasses(coverage, failOn) && !strictFailed ? 0 : 1;
   }
 
   if (output === null || !output.ok) throw new Error("internal output-option state");
@@ -649,12 +765,15 @@ async function main(args: string[], host: CliHost): Promise<number> {
       outputKind: output.outputKind,
       emitIr: output.emitIr,
       sanitize: values.sanitize,
+      ...(strict ? { strict: true } : {}),
       ...(backend !== undefined ? { backend } : {}),
       ...(optimization !== undefined ? { optimization } : {}),
+      ...(debugMode === undefined ? {} : { debugInfo: debugMode }),
       ...(values.strip ? { strip: true } : {}),
       ...(values.static ? { staticLink: true } : {}),
       ...(windowsSubsystem !== undefined ? { windowsSubsystem } : {}),
       ...(values["detached-exit"] ? { detachedExit: true } : {}),
+      ...(values["stdout-buffering"] ? { stdoutBuffering: true } : {}),
       ...(values.libnode !== undefined
         ? {
             libnode:
@@ -676,11 +795,19 @@ async function main(args: string[], host: CliHost): Promise<number> {
         ? {}
         : { profileUse: resolve(values["profile-use"]) }),
       ...(npmStatic !== undefined ? { npmStatic } : {}),
+      ...(define !== undefined ? { define } : {}),
       ...(nodeIslands !== undefined ? { nodeIslands } : {}),
       ...(values["shape-overlay"] === false ? { shapeOverlay: false } : {}),
       ...(ffiProfilePath !== undefined ? { ffiProfilePath } : {}),
       ...(printNativeLinkInfo ? { nativeLinkInfo: true } : {}),
       ...(tier !== undefined ? { tier } : {}),
+      ...(values["emit-lowered"] === undefined
+        ? {}
+        : { emitLowered: resolve(values["emit-lowered"]) }),
+      ...(values["from-lowered"] === undefined
+        ? {}
+        : { fromLowered: resolve(values["from-lowered"]) }),
+      ...(loweredAccept.length === 0 ? {} : { fromLoweredAccept: loweredAccept }),
     });
     if (!result.ok) {
       if (printDiagnostics) {
@@ -702,9 +829,49 @@ async function main(args: string[], host: CliHost): Promise<number> {
       process.stderr.write(`\n${n} error${n === 1 ? "" : "s"}.\n`);
       throw new CliExit(1);
     }
-    const warnings = (result.warnings ?? []).filter(
-      (d) => dynamicTierWarning || !isPerformanceCode(d.code),
-    );
+    const warnings = buildWarnings(result.warnings ?? [], {
+      dynamicTier: dynamicTierWarning,
+      copy: copyWarning,
+      keyOrder: keyOrderWarning,
+      ...(strict ? { strict: true } : {}),
+    });
+    if (strict) {
+      const texts = result.sourceTexts ?? new Map<string, string>();
+      // The build's own SC8001 notes carry each island's import site, so
+      // the allow comment works at the import that makes the island.
+      const islands = result.islands;
+      const islandDiags =
+        islands === undefined ||
+        islands.packages.length + islands.modules.length === 0 ||
+        warnings.some((warning) => warning.code === "SC8001")
+          ? []
+          : [
+              strictIslandError({ file: input, start: 0, end: 0 }, [
+                ...islands.packages,
+                ...islands.modules,
+              ]),
+            ];
+      const promoted = strictErrors([...warnings, ...islandDiags], texts);
+      if (promoted.length > 0) {
+        if (printDiagnostics) {
+          const envelope = buildEnvelope({
+            compilerVersion: host.version(),
+            entry: input,
+            ok: false,
+            diagnostics: promoted,
+            sourceTexts: texts,
+          });
+          process.stdout.write(`${JSON.stringify(envelope, null, 2)}\n`);
+          throw new CliExit(1);
+        }
+        const color = process.stderr.isTTY ?? false;
+        process.stderr.write(
+          renderDiagnostics(promoted, texts, { color }) +
+            `\n\n${promoted.length} error${promoted.length === 1 ? "" : "s"}: strict mode requires optimal code; fix the findings above or add a // scriptc-allow <code> comment on the line.\n`,
+        );
+        throw new CliExit(1);
+      }
+    }
     if (printDiagnostics) {
       diagnosticsEnvelope = buildEnvelope({
         compilerVersion: host.version(),
@@ -721,33 +888,9 @@ async function main(args: string[], host: CliHost): Promise<number> {
       // warning names likely-hot functions that use untyped values. `run`
       // keeps stderr for the program's own output.
       const color = process.stderr.isTTY ?? false;
-      const config = warnings.filter((d) => d.code === "SC8004");
-      const patches = warnings.filter((d) => isTypePatchCode(d.code));
-      const divergences = warnings.filter(
-        (d) => !isPerformanceCode(d.code) && d.code !== "SC8004" && !isTypePatchCode(d.code),
+      process.stderr.write(
+        renderBuildWarnings(warnings, result.sourceTexts ?? new Map(), { color }) + "\n",
       );
-      const performance = warnings.filter((d) => isPerformanceCode(d.code));
-      if (config.length > 0)
-        process.stderr.write(
-          renderConfigWarnings(config, result.sourceTexts ?? new Map(), { color }) + "\n",
-        );
-      if (patches.length > 0) {
-        if (config.length > 0) process.stderr.write("\n");
-        process.stderr.write(
-          renderTypePatchWarnings(patches, result.sourceTexts ?? new Map(), { color }) + "\n",
-        );
-      }
-      if (divergences.length > 0) {
-        if (config.length > 0 || patches.length > 0) process.stderr.write("\n");
-        process.stderr.write(
-          renderWarnings(divergences, result.sourceTexts ?? new Map(), { color }) + "\n",
-        );
-      }
-      if (performance.length > 0) {
-        if (divergences.length > 0 || config.length > 0 || patches.length > 0)
-          process.stderr.write("\n");
-        process.stderr.write(renderPerformanceWarnings(performance) + "\n");
-      }
     }
     if (result.artifact.kind === "exe") {
       // How the profile matched the program's functions; `run` keeps stderr
@@ -783,19 +926,6 @@ async function main(args: string[], host: CliHost): Promise<number> {
     process.stdout.write(`${binary}\n`);
   }
   return 0;
-}
-
-/** Whether any Node island flag is present (they belong to build, run and
- * coverage). */
-function hasNodeIslandFlags(values: ReturnType<typeof parseCli>["values"]): boolean {
-  return (
-    values["node-islands"] !== undefined ||
-    (values["node-island"] ?? []).length > 0 ||
-    (values.native ?? []).length > 0 ||
-    values.node !== undefined ||
-    values["explain-island"] !== undefined ||
-    values["strict-user-js"]
-  );
 }
 
 /** Both installed and seed commands use this argument and diagnostic contract. */

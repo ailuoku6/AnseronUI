@@ -1,3 +1,7 @@
+/*
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
+ */
 // SDK nodes and the ScriptC adapter use different node representations.
 import type * as sdk from "typescript/unstable/ast";
 import type * as ts7 from "./adapter.js";

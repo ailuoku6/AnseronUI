@@ -577,12 +577,46 @@ static ScrDyn *sc_cipher_new(bool decrypt, ScrDyn *cipher, ScrDyn *key, ScrDyn *
   ScrDyn *encoding = sc_string_option(options, "encoding", &failed);
   if (failed) return NULL;
   ScrBytes *key_bytes = NULL;
-  size_t key_object_len;
+  size_t key_object_len = 0;
   const unsigned char *key_object = scr_key_object_bytes(key, &key_object_len);
-  if (key_object) {
-    /* prepareSecretKey: a secret KeyObject supplies its bytes. */
-    key_bytes = scr_bytes_new(SCR_BYTES_U8, (double)key_object_len);
-    if (key_object_len) memcpy(key_bytes->data, key_object, key_object_len);
+  const unsigned char *crypto_key = NULL;
+  size_t crypto_key_len = 0;
+  int crypto_key_kind = 0;
+  if (!key_object && scr_crypto_crypto_key_info)
+    crypto_key_kind = scr_crypto_crypto_key_info(key, &crypto_key, &crypto_key_len);
+  if (key_object || crypto_key) {
+    /* prepareSecretKey: a secret KeyObject or CryptoKey supplies its bytes,
+     * and Node deprecates the CryptoKey. */
+    size_t len = key_object ? key_object_len : crypto_key_len;
+    const unsigned char *data = key_object ? key_object : crypto_key;
+    if (crypto_key && scr_crypto_deprecate_crypto_key) {
+      scr_crypto_deprecate_crypto_key();
+      /* A replaced process.emitWarning throws here, before the rest of the
+       * argument checks (Node's emitter call comes first). */
+      if (scr_exc_pending()) {
+        scr_dyn_release(encoding);
+        return NULL;
+      }
+    }
+    key_bytes = scr_bytes_new(SCR_BYTES_U8, (double)len);
+    if (len) memcpy(key_bytes->data, data, len);
+  } else if (crypto_key_kind) {
+    /* A public or private CryptoKey: DEP0203, then Node's key type error. */
+    if (scr_crypto_deprecate_crypto_key) {
+      scr_crypto_deprecate_crypto_key();
+      if (scr_exc_pending()) {
+        scr_dyn_release(encoding);
+        return NULL;
+      }
+    }
+    scr_dyn_release(encoding);
+    scr_crypto_invalid_key_object_type(crypto_key_kind == 3);
+    return NULL;
+  } else if (scr_crypto_is_key_object(key)) {
+    /* A private or public KeyObject: scr_pki.c reports Node's error. */
+    scr_dyn_release(encoding);
+    scr_crypto_reject_asymmetric_secret(key);
+    return NULL;
   } else if (key->kind == SCR_DYN_STR || sc_is_view(key) || scr_buffer_storage_is(key)) {
     key_bytes = sc_buffer_or_view(key, "key", encoding);
   } else {
@@ -1695,12 +1729,13 @@ static ScrDyn *sc_set_aad(ScCipher *c, ScrDyn *self, ScrDyn *buffer, ScrDyn *opt
     scr_bytes_release(aad);
     return ok ? scr_dyn_retain(self) : NULL;
   }
-  /* After data, GCM refuses any AAD and chacha20-poly1305 refuses
-   * non-empty AAD. */
-  bool ok = c->active && sc_aead(c) && !(c->data_started && (c->mode == SC_GCM || aad->len > 0));
+  /* After data, both AEAD ciphers refuse non-empty AAD; an empty setAAD is
+   * a no-op in Node, before or after data. */
+  bool ok = c->active && sc_aead(c) && !(c->data_started && aad->len > 0);
   bool backend = true;
-  if (ok && c->mode == SC_GCM) backend = mbedtls_gcm_update_ad(&c->gcm, aad->data, aad->len) == 0;
-  if (ok && c->mode == SC_CHACHA && aad->len > 0) {
+  if (ok && aad->len > 0 && c->mode == SC_GCM)
+    backend = mbedtls_gcm_update_ad(&c->gcm, aad->data, aad->len) == 0;
+  if (ok && aad->len > 0 && c->mode == SC_CHACHA) {
     backend = mbedtls_poly1305_update(&c->poly, aad->data, aad->len) == 0;
     c->aad_len += aad->len;
     c->aad_open = true;
@@ -1925,3 +1960,97 @@ static ScrDynHandleOps sc_ops_cipher = {"Cipheriv", sc_retain, sc_release, sc_in
                                        .transform = &sc_transform_ops};
 static ScrDynHandleOps sc_ops_decipher = {"Decipheriv", sc_retain, sc_release, sc_invoke, sc_get, sc_set, NULL, NULL, NULL,
                                          .transform = &sc_transform_ops};
+
+/* ── the typed Cipheriv/Decipheriv methods ──────────────────────────── */
+
+/* lowerCipherMethodCall's entries: the handle's own method implementation
+ * called at a fixed method name, without the method-name dispatch. A
+ * receiver that is not a Cipheriv/Decipheriv handle answers Node's
+ * "Illegal invocation" TypeError. All arguments are borrowed; a result is
+ * +1. */
+static ScCipher *sc_typed_receiver(ScrDyn *handle) {
+  if (!handle || handle->kind != SCR_DYN_HANDLE ||
+      (handle->v.handle.tag != SCR_DYNH_CIPHER && handle->v.handle.tag != SCR_DYNH_DECIPHER)) {
+    scr_throw_error_msg(SCR_ERR_TYPE, "Illegal invocation", 19);
+    return NULL;
+  }
+  return handle->v.handle.ptr;
+}
+
+static ScrDyn *sc_typed_unbox(ScrDyn *const *raw, size_t count, ScrDyn **unboxed) {
+  for (size_t i = 0; i < count; i++)
+    if (!(unboxed[i] = sc_unbox(raw[i]))) {
+      for (size_t j = 0; j < i; j++) scr_dyn_release(unboxed[j]);
+      return NULL;
+    }
+  return (ScrDyn *)raw;
+}
+
+ScrDyn *scr_crypto_cipher_update(ScrDyn *handle, ScrDyn *data, ScrDyn *input_encoding,
+                                 ScrDyn *output_encoding) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  ScrDyn *raw[3] = {data, input_encoding, output_encoding};
+  ScrDyn *u[3] = {NULL, NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!sc_typed_unbox(raw, 3, u)) return NULL;
+  result = sc_update(c, u[0], u[1], u[2]);
+  for (size_t i = 0; i < 3; i++) scr_dyn_release(u[i]);
+  return result;
+}
+
+ScrDyn *scr_crypto_cipher_final(ScrDyn *handle, ScrDyn *output_encoding) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  ScrDyn *raw[1] = {output_encoding};
+  ScrDyn *u[1] = {NULL};
+  ScrDyn *result = NULL;
+  if (!sc_typed_unbox(raw, 1, u)) return NULL;
+  result = sc_final(c, u[0]);
+  scr_dyn_release(u[0]);
+  return result;
+}
+
+ScrDyn *scr_crypto_cipher_set_aad(ScrDyn *handle, ScrDyn *buffer, ScrDyn *options) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  ScrDyn *raw[2] = {buffer, options};
+  ScrDyn *u[2] = {NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!sc_typed_unbox(raw, 2, u)) return NULL;
+  result = sc_set_aad(c, handle, u[0], u[1]);
+  for (size_t i = 0; i < 2; i++) scr_dyn_release(u[i]);
+  return result;
+}
+
+ScrDyn *scr_crypto_cipher_set_auto_padding(ScrDyn *handle, ScrDyn *padding,
+                                           ScrDyn *encoding, double argc) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  ScrDyn *raw[2] = {padding, encoding};
+  ScrDyn *u[2] = {NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!sc_typed_unbox(raw, 2, u)) return NULL;
+  size_t count = argc < 0 ? 0 : argc > 2 ? 2 : (size_t)argc;
+  result = sc_set_auto_padding(c, handle, u, count);
+  for (size_t i = 0; i < 2; i++) scr_dyn_release(u[i]);
+  return result;
+}
+
+ScrDyn *scr_crypto_cipher_get_auth_tag(ScrDyn *handle) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  return sc_get_auth_tag(c);
+}
+
+ScrDyn *scr_crypto_cipher_set_auth_tag(ScrDyn *handle, ScrDyn *tag, ScrDyn *encoding) {
+  ScCipher *c = sc_typed_receiver(handle);
+  if (!c) return NULL;
+  ScrDyn *raw[2] = {tag, encoding};
+  ScrDyn *u[2] = {NULL, NULL};
+  ScrDyn *result = NULL;
+  if (!sc_typed_unbox(raw, 2, u)) return NULL;
+  result = sc_set_auth_tag(c, handle, u[0], u[1]);
+  for (size_t i = 0; i < 2; i++) scr_dyn_release(u[i]);
+  return result;
+}

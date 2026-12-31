@@ -46,6 +46,9 @@ ScrNetServer *scr_tls_create_server_dyn(const struct ScrDyn *opts /*borrowed*/, 
  * servername (the SNI + verify name). Every other documented member
  * throws the runtime fence when present; unknown keys drop. */
 ScrNetSocket *scr_tls_connect_dyn(double port, ScrStr *host /*borrowed, nullable*/, const struct ScrDyn *opts /*borrowed, nullable*/, ScrClosure *cb /*moves, nullable*/); /* +1 or NULL+pending */
+/* tls.connect(path[, options][, callback]): the Unix-socket TLS client. */
+ScrNetSocket *scr_tls_connect_path(ScrStr *path /*borrowed*/, const struct ScrDyn *opts /*borrowed*/,
+                                   ScrClosure *cb /*moves, nullable*/); /* +1 or NULL+pending */
 
 /* The TLSSocket member surface on the socket kind (all no-ops / honest
  * defaults on plain sockets): authorized answers Node's verify verdict
@@ -74,7 +77,38 @@ ScrDyn *scr_tls_sock_get_certificate(ScrNetSocket *s);
 ScrDyn *scr_tls_sock_get_cipher(ScrNetSocket *s);    /* +1: object, undefined or null */
 ScrDyn *scr_tls_sock_alpn_protocol(ScrNetSocket *s); /* +1: string, false or null */
 void scr_tls_sock_on_secure_connect(ScrNetSocket *s, ScrClosure *cb /*moves*/, bool once);
+/* tlsSocket.servername (a string or false, +1) and getSession() (a +1
+ * Buffer, NULL without a resumable session yet). */
+ScrDyn *scr_tls_sock_servername(ScrNetSocket *s);
+ScrDyn *scr_tls_sock_get_session(ScrNetSocket *s);
+/* isSessionReused(): the standing handshake resumed a session (the peer's
+ * ticket, or the session a client offered with tls.connect's session
+ * option). setSession(session): Node's latin1 conversion and reuse filter;
+ * the engine offers the bytes only before the handshake starts. */
+bool scr_tls_sock_is_session_reused(ScrNetSocket *s);
+void scr_tls_sock_set_session(ScrNetSocket *s, const ScrDyn *session);
+/* tlsSocket.getTLSTicket(): the received session ticket as a +1 Buffer, or
+ * undefined (a server socket, or a client without one yet). */
+ScrDyn *scr_tls_sock_get_tls_ticket(ScrNetSocket *s);
+/* the negotiated ephemeral key's facts (null server-side or not established),
+ * and setMaxSendFragment's ladder (Node's ERR_OUT_OF_RANGE and boolean). */
+ScrDyn *scr_tls_sock_ephemeral_key_info(ScrNetSocket *s); /* +1 */
+bool scr_tls_sock_set_max_fragment(ScrNetSocket *s, double size); /* MAY THROW */
+/* tlsSocket.disableRenegotiation(): renegotiation is off by default. */
+void scr_tls_sock_disable_renegotiation(ScrNetSocket *s);
+/* The checked-dynamic pair: which == 0 answers servername, 1 getSession
+ * (each +1, as above). */
+ScrDyn *scr_tls_sock_dyn_member(ScrNetSocket *s, double which);
+/* tlsSocket.exportKeyingMaterial(length, label[, context]): Node's
+ * validation ladder, then the provider's TLS exporter (+1 Buffer). */
+ScrBytes *scr_tls_sock_export_keying_material(ScrNetSocket *s, const struct ScrDyn *length,
+                                              const struct ScrDyn *label,
+                                              const struct ScrDyn *context, bool has_context);
+bool scr_tls_server_is_dyn(const struct ScrDyn *v);
 void scr_tls_sock_on_session(ScrNetSocket *s, ScrClosure *cb /*moves*/, void *fn, bool once);
+/* TLSSocket / tls.Server 'keylog': Node's NSS key-log lines as Buffers. */
+void scr_tls_sock_on_keylog(ScrNetSocket *s, ScrClosure *cb /*moves*/, void *fn, bool once);
+void scr_tls_server_on_keylog(ScrNetServer *server, ScrClosure *cb /*moves*/, void *fn, bool once);
 /* The 'secure' event: fires when the handshake completes (after the
  * secureConnect listeners on a client); released unread on a plain socket
  * or after the handshake. */
@@ -86,6 +120,11 @@ void scr_tls_sock_on_secure(ScrNetSocket *s, ScrClosure *cb /*moves*/, bool once
  * switch), so no registration indirection is needed. */
 void scr_tls_server_wrap_h2(ScrNetServer *s, const char *cert, size_t cert_len, const char *key, size_t key_len, ScrNetNativeConnFn h2_conn, void *h2_ctx /*moves*/, void (*h2_ctx_free)(void *), ScrClosure *sni_cb /*moves, nullable*/, void *sni_answer_fn);
 void scr_tls_h2_client_wrap(ScrNetSocket *sock, ScrStr *host /*borrowed*/, bool reject_unauthorized, const char *ca /*borrowed, NULL = none*/, size_t ca_len);
+/* tls.checkServerIdentity(hostname, cert): Node's standalone hostname
+ * verification over a legacy certificate object — undefined when it
+ * matches, the ERR_TLS_CERT_ALTNAME_INVALID error otherwise (+1 dyn).
+ * Throws ERR_TLS_CERT_ALTNAME_FORMAT for a malformed alt-name string. */
+ScrDyn *scr_tls_check_server_identity(ScrStr *hostname /*borrowed*/, const ScrDyn *cert /*borrowed*/);
 
 /* ── tls.SecureContext + the SNI callback (scr_tls.c) ─────────────────
  * A SecureContext is an opaque refcounted parsed cert/key pair
@@ -116,6 +155,12 @@ ScrSecureCtx *scr_tls_create_secure_context_dyn(const ScrDyn *opts);
 void scr_tls_server_add_context(ScrNetServer *server, const ScrDyn *servername,
                                 const ScrDyn *options /*nullable*/, ScrSecureCtx *ctx /*nullable*/);
 void scr_tls_server_set_secure_context(ScrNetServer *server, const ScrDyn *options);
+/* server.getTicketKeys(): the server's 48-byte ticket key material as a
+ * fresh Buffer (+1 dyn). server.setTicketKeys(keys): Node's validation
+ * ladder, then a re-key of the server — tickets minted under the previous
+ * material no longer resume. */
+ScrDyn *scr_tls_server_get_ticket_keys(ScrNetServer *server);
+void scr_tls_server_set_ticket_keys(ScrNetServer *server, const ScrDyn *keys);
 /* new tls.TLSSocket(socket, options) in server mode: a fresh TLS socket
  * takes over socket's connection and runs the server handshake, serving
  * ctx (options.secureContext; borrowed, nullable) or the options record's

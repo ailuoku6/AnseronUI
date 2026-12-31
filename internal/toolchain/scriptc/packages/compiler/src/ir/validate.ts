@@ -4,6 +4,7 @@
  * an ICE that points at source is a gift to whoever debugs it.
  */
 import { validByteNumberToken } from "./byte-numbers.js";
+import { localScopeUses } from "./local-scopes.js";
 import type {
   IrClassDef,
   IrExpr,
@@ -33,8 +34,10 @@ import {
   F64,
   ffiClassType,
   ffiSourceParamTypes,
+  funcHiddenParamCount,
   isDirentShape,
   isDynTypedRefType,
+  isLiveDynRefType,
   isFfiCallbackParam,
   isFfiContextParam,
   isFfiReleaseParam,
@@ -62,6 +65,7 @@ import {
 } from "./ir.js";
 import {
   DYN_CLASS_PROPERTIES,
+  keyedRecordFields,
   callSiteReturnType,
   classValueAbiEquals,
   classValueConstructor,
@@ -69,7 +73,7 @@ import {
 import { unionWideningTags } from "./analysis.js";
 import { alwaysReturns } from "./control-flow.js";
 import { dynamicOperationOf, functionTier } from "./tiers.js";
-import { libFnSignatures, pipelinePumpedRuns } from "./builtin-signatures.js";
+import { libFnSignature, pipelinePumpedRuns } from "./builtin-signatures.js";
 import { ALWAYS_THROW_LIB_FNS } from "./builtin-effects.js";
 
 /** The promisified crypto calls' value kinds besides checked-dynamic. */
@@ -128,6 +132,13 @@ export function validateModule(mod: IrModule): IrValidationError[] {
   const moduleLoc: SrcLoc = { file: mod.sourceFile, start: 0, end: 0 };
   if (mod.workers !== undefined && typeof mod.workers !== "boolean")
     errors.push({ message: "worker execution mode must be a boolean", loc: moduleLoc });
+  if (mod.workerThreads !== undefined && typeof mod.workerThreads !== "boolean")
+    errors.push({ message: "workerThreads must be a boolean", loc: moduleLoc });
+  if (mod.workerThreads === true && mod.workers !== true)
+    errors.push({
+      message: "workerThreads requires worker execution mode",
+      loc: moduleLoc,
+    });
   if (mod.declBoundary !== undefined && mod.declBoundary !== true)
     errors.push({ message: "declBoundary must be true when present", loc: moduleLoc });
   const declOrigins = mod.declOrigins;
@@ -537,11 +548,33 @@ export function validateModule(mod: IrModule): IrValidationError[] {
         });
       }
     }
+    for (const accessor of cls.viewAccessors ?? []) {
+      const helper = functionsByName.get(accessor.helper);
+      const receiver = helper?.params[0]?.type;
+      if (
+        !helper ||
+        helper.params.length !== 1 ||
+        receiver?.kind !== "object" ||
+        receiver.className !== cls.name ||
+        helper.returnType.kind !== "dyn" ||
+        helper.captures !== undefined ||
+        helper.classCaptures !== undefined
+      ) {
+        errors.push({
+          message: `class ${cls.name}: view accessor helper for ${accessor.member} must be a noncapturing (instance) => dyn function`,
+          loc: cls.loc,
+        });
+      }
+    }
     for (const symbol of cls.symbolFields ?? []) {
       const global =
         "globalId" in symbol ? mod.globals?.find((global) => global.id === symbol.globalId) : null;
       if (
-        ("globalId" in symbol ? global?.type.kind !== "symbol" : symbol.wellKnown === "") ||
+        ("globalId" in symbol
+          ? global?.type.kind !== "symbol"
+          : "registry" in symbol
+            ? symbol.registry === ""
+            : symbol.wellKnown === "") ||
         !cls.fields.some((field) => field.name === symbol.field)
       ) {
         errors.push({ message: `class ${cls.name}: invalid symbol field metadata`, loc: cls.loc });
@@ -1221,20 +1254,6 @@ function validateFunction(
   // the body of the optChain whose id it names.
   const activeChains = new Map<string, IrType>();
 
-  const liveDynRefEligible = (type: IrType, seen = new Set<string>()): boolean => {
-    if (
-      type.kind === "record" ||
-      type.kind === "array" ||
-      type.kind === "bytes" ||
-      isDynTypedRefType(type)
-    ) {
-      return true;
-    }
-    if (type.kind !== "union" || seen.has(type.unionId)) return false;
-    seen.add(type.unionId);
-    return unions.get(type.unionId)?.arms.some((arm) => liveDynRefEligible(arm, seen)) ?? false;
-  };
-
   function checkNullishOperands(e: IrExpr & { kind: "nullish" }): void {
     expectType(e.right, e.type, "nullish right operand");
 
@@ -1376,6 +1395,7 @@ function validateFunction(
       case "arrayGet":
       case "arrayHas":
       case "arrayState":
+      case "constCell":
       case "bytesNew":
       case "bytesIntrinsic":
       case "arrIntrinsic":
@@ -1388,6 +1408,8 @@ function validateFunction(
       case "call":
       case "ffiCall":
       case "closure":
+      case "viewOf":
+      case "viewSource":
       case "callValue":
         return checkCallExpr(e);
       case "selfRef":
@@ -1485,12 +1507,12 @@ function validateFunction(
         // ±Infinity and NaN are real literals (the globals
         // `Infinity`/`NaN`, Number constants) — the backend spells them
         // (bit-encoded f64 in LLVM).
-        // procStream is the ONE non-f64 numLit: process.stdout/stderr as
-        // first-class values mint the stream's fd (1/2) as the scalar —
+        // procStream is the ONE non-f64 numLit: process.stdin/stdout/stderr
+        // as first-class values mint the stream's fd (0/1/2) as the scalar —
         // the prefixStream idiom.
         if (
           e.type.kind !== "f64" &&
-          !(e.type.kind === "procStream" && (e.value === 1 || e.value === 2))
+          !(e.type.kind === "procStream" && (e.value === 0 || e.value === 1 || e.value === 2))
         ) {
           err("numLit must be f64", e.loc);
         }
@@ -1650,6 +1672,10 @@ function validateFunction(
         // choose ARRAY_VALUE versus ARRAY_UNDEFINED before the final result
         // is evaluated. Delegation also needs a local loop. Nested control
         // flow is checked recursively; jumps still cannot leave the region.
+        // A value-position `delete` of an index-signature key lowers to its
+        // recordKeyDelete (frozen-guarded into a block when the record can
+        // freeze), and a value-position `delete` of an optional field to the
+        // recordSet that writes its absent state.
         const allowed = new Set([
           "varDecl",
           "assign",
@@ -1657,6 +1683,7 @@ function validateFunction(
           "fieldSet",
           "recordSet",
           "recordKeySet",
+          "recordKeyDelete",
           "arraySet",
           "arraySetLength",
           "arraySetUndefined",
@@ -2050,6 +2077,7 @@ function validateFunction(
         | "arrayGet"
         | "arrayHas"
         | "arrayState"
+        | "constCell"
         | "bytesNew"
         | "bytesIntrinsic"
         | "arrIntrinsic";
@@ -2141,6 +2169,18 @@ function validateFunction(
         expectType(e.index, F64, "arrayState index");
         if (!typeEquals(e.type, F64)) err(`arrayState result ${e.type.kind} != f64`, e.loc);
         if (e.arr.type.kind !== "array") err(`arrayState on non-array ${e.arr.type.kind}`, e.loc);
+        break;
+      }
+      case "constCell": {
+        checkExpr(e.index);
+        expectType(e.index, F64, "constCell index");
+        const column = e.type.kind === "f64" ? e.numbers : e.strings;
+        if (e.type.kind !== "f64" && e.type.kind !== "string")
+          err(`constCell of ${e.type.kind}: a column holds numbers or strings`, e.loc);
+        else if (column === undefined || column.length === 0)
+          err(`constCell of ${e.type.kind} without its column`, e.loc);
+        if ((e.numbers === undefined) === (e.strings === undefined))
+          err("constCell holds exactly one column", e.loc);
         break;
       }
       case "bytesNew": {
@@ -2772,7 +2812,9 @@ function validateFunction(
     }
   }
 
-  function checkCallExpr(e: IrExpr & { kind: "call" | "ffiCall" | "closure" | "callValue" }): void {
+  function checkCallExpr(
+    e: IrExpr & { kind: "call" | "ffiCall" | "closure" | "viewOf" | "viewSource" | "callValue" },
+  ): void {
     switch (e.kind) {
       case "call": {
         for (const a of e.args) checkExpr(a);
@@ -2820,6 +2862,32 @@ function validateFunction(
         }
         break;
       }
+      case "viewOf":
+      case "viewSource": {
+        checkExpr(e.value);
+        if (e.value.type.kind !== "func") {
+          err(`${e.kind} of a non-function ${e.value.type.kind}`, e.loc);
+          break;
+        }
+        if (e.kind === "viewOf" && e.type.kind !== "bool") err("viewOf must be bool-typed", e.loc);
+        if (e.adapter === null) {
+          // The checked-dynamic boundary's view holds the callable itself.
+          if (e.kind === "viewSource" && e.type.kind !== "dyn")
+            err("viewSource of a checked-dynamic view must be dyn-typed", e.loc);
+          break;
+        }
+        // The adapter's body: its first capture is the function the view
+        // forwards to, which is what viewSource reads.
+        const source = functions.get(e.adapter)?.captures?.[0]?.type;
+        if (source?.kind !== "func") {
+          err(`${e.kind}: "${e.adapter}" is not a signature adapter's body`, e.loc);
+          break;
+        }
+        if (e.kind === "viewSource" && !typeEquals(e.type, source)) {
+          err(`viewSource type ${e.type.kind} is not the type "${e.adapter}" forwards to`, e.loc);
+        }
+        break;
+      }
       case "closure": {
         const target = functions.get(e.fnName);
         if (!target) {
@@ -2831,8 +2899,28 @@ function validateFunction(
           break;
         }
         const wantCaps = target.captures ?? [];
-        if (e.adapts === true && locals.get(e.captures[0] ?? "")?.type.kind !== "func") {
-          err(`closure ${e.fnName}: an adapter's first capture must be a function`, e.loc);
+        const adapted = locals.get(e.captures[0] ?? "")?.type.kind;
+        if (e.adapts === true && adapted !== "func" && adapted !== "dyn") {
+          err(
+            `closure ${e.fnName}: an adapter's first capture must be a function or a checked-dynamic function value`,
+            e.loc,
+          );
+        }
+        // An adapter reports the length of the function it adapts. Any other
+        // closure may record its own: fewer than its type's parameters (a
+        // literal lowered with a slot's parameter list) or more (a method
+        // whose class inherits a shorter slot).
+        if (
+          e.length !== undefined &&
+          (e.adapts === true ||
+            !Number.isInteger(e.length) ||
+            e.length < 0 ||
+            e.length > 0xffffffff)
+        ) {
+          err(
+            `closure ${e.fnName}: length ${e.length} must be a function length (a 32-bit count) on a closure that is not an adapter`,
+            e.loc,
+          );
         }
         if (target.captures === undefined && e.captures.length > 0) {
           err(`closure over plain function "${e.fnName}" cannot capture`, e.loc);
@@ -2854,21 +2942,19 @@ function validateFunction(
         });
         // Result func type must match the target's signature. A VARIADIC
         // (rest-marked) type hides one synthetic trailing dyn-array param
-        // in the lifted function (the thunk fills it) — the type's
-        // declared params plus that one must match.
+        // in the lifted function (the thunk fills it), and so does an
+        // `argumentsAll` value — after a typed rest array when it has one
+        // (funcHiddenParamCount) — so the type's declared params plus
+        // those hidden slots must match.
         if (e.type.kind === "func") {
           const wantRet = callSiteReturnType(target);
-
-          // array param — the lifted signature matches directly, no
-          // hidden slot.
-          const hiddenRest = e.type.rest === true && e.type.restAbi === undefined;
-          const declared = hiddenRest ? target.params.slice(0, -1) : target.params;
-          const restOk =
-            !hiddenRest ||
-            (target.params.length === e.type.params.length + 1 &&
-              target.params[target.params.length - 1]!.type.kind === "dyn");
+          const hidden = funcHiddenParamCount(e.type);
+          const declared = target.params.slice(0, target.params.length - hidden);
+          const hiddenOk =
+            target.params.length === declared.length + hidden &&
+            target.params.every((p, i) => i < declared.length || p.type.kind === "dyn");
           if (
-            !restOk ||
+            !hiddenOk ||
             e.type.params.length !== declared.length ||
             !e.type.params.every((p, i) => typeEquals(p, declared[i]!.type)) ||
             !typeEquals(e.type.ret, wantRet)
@@ -2891,19 +2977,17 @@ function validateFunction(
         }
         const ft = e.callee.type;
         // A checked-dynamic variadic value's lifted signature carries one
-        // trailing dyn array after its declared parameters.
-        const hiddenRest = ft.rest === true && ft.restAbi === undefined;
-        if (ft.params.length + (hiddenRest ? 1 : 0) !== e.args.length) {
-          err(
-            `callValue: ${e.args.length} args, expected ${ft.params.length + (hiddenRest ? 1 : 0)}`,
-            e.loc,
-          );
+        // trailing dyn array after its declared parameters, and so does an
+        // `argumentsAll` value, after a typed rest array when it has one.
+        const hidden = funcHiddenParamCount(ft);
+        if (ft.params.length + hidden !== e.args.length) {
+          err(`callValue: ${e.args.length} args, expected ${ft.params.length + hidden}`, e.loc);
         }
         e.args.forEach((a, i) => {
           const p = ft.params[i];
           if (p) expectType(a, p, `callValue arg ${i}`);
         });
-        const hiddenArg = hiddenRest ? e.args[ft.params.length] : undefined;
+        const hiddenArg = hidden > 0 ? e.args[ft.params.length] : undefined;
         if (hiddenArg !== undefined && hiddenArg.type.kind !== "dyn") {
           err(`callValue hidden rest argument is ${hiddenArg.type.kind}, not dyn`, e.loc);
         }
@@ -3016,6 +3100,7 @@ function validateFunction(
             source.rest !== target.rest ||
             source.restAbi !== target.restAbi ||
             source.argumentsAll !== target.argumentsAll ||
+            source.argumentsPresence !== target.argumentsPresence ||
             source.params.length !== target.params.length ||
             !source.params.every((param, i) => typeEquals(param, target.params[i]!)) ||
             source.ret.kind !== "object" ||
@@ -3364,12 +3449,17 @@ function validateFunction(
         break;
       }
       case "fieldAbsent": {
-        const def = unions.get(e.unionId);
-        if (!def) err(`fieldAbsent of undeclared union "${e.unionId}"`, e.loc);
-        else if (!def.arms.some((arm) => arm.kind === "undefinedT"))
-          err(`fieldAbsent of ${e.unionId}: the union has no undefined arm`, e.loc);
-        if (e.type.kind !== "union" || e.type.unionId !== e.unionId)
-          err("fieldAbsent must have its union type", e.loc);
+        if (e.unionId === undefined) {
+          // The optional checked-dynamic slot's ABSENT marker.
+          if (e.type.kind !== "dyn") err("fieldAbsent without a union must be dyn", e.loc);
+        } else {
+          const def = unions.get(e.unionId);
+          if (!def) err(`fieldAbsent of undeclared union "${e.unionId}"`, e.loc);
+          else if (!def.arms.some((arm) => arm.kind === "undefinedT"))
+            err(`fieldAbsent of ${e.unionId}: the union has no undefined arm`, e.loc);
+          if (e.type.kind !== "union" || e.type.unionId !== e.unionId)
+            err("fieldAbsent must have its union type", e.loc);
+        }
         if (!fieldSlotValues.has(e)) err("fieldAbsent outside a record field write", e.loc);
         break;
       }
@@ -3422,7 +3512,7 @@ function validateFunction(
             e.loc,
           );
         }
-        if (!e.overflowOnly && !shape.fields.every((f) => surfaces(f.type))) {
+        if (!e.overflowOnly && !keyedRecordFields(shape).every((f) => surfaces(f.type))) {
           err(
             `recordKeyGet on ${e.shapeId}: a declared field cannot surface as the result type`,
             e.loc,
@@ -3529,7 +3619,7 @@ function validateFunction(
         ) {
           err(`dynFrom of non-dyn-convertible type ${vt.kind}`, e.loc);
         }
-        if (e.liveRef && !liveDynRefEligible(vt)) {
+        if (e.liveRef && !isLiveDynRefType(vt, (id) => unions.get(id))) {
           err(`live dynFrom of unsupported type ${vt.kind}`, e.loc);
         }
         break;
@@ -3837,8 +3927,21 @@ function validateFunction(
         // non-unit arms have no keyed read at all. Number keys read ARRAY
         // arms; string keys read RECORD arms.
         const resultUnion = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+        // A checked-dynamic result absorbs every unit answer (dyn
+        // represents undefined and null directly) and every answer that
+        // already is a checked-dynamic value; it never absorbs a static
+        // answer, which would have to be copied into a fresh dyn tree.
+        const dynResult = e.type.kind === "dyn";
         const surfaces = (t: IrType): boolean =>
           typeEquals(t, e.type) ||
+          (dynResult &&
+            (t.kind === "dyn" ||
+              t.kind === "undefinedT" ||
+              t.kind === "nullT" ||
+              (t.kind === "union" &&
+                (unions.get(t.unionId)?.arms ?? []).every(
+                  (a) => a.kind === "undefinedT" || a.kind === "nullT",
+                )))) ||
           !!resultUnion?.arms.some((a) => typeEquals(a, t)) ||
           (t.kind === "union" &&
             !!resultUnion &&
@@ -3848,6 +3951,7 @@ function validateFunction(
             })());
         def.arms.forEach((arm, i) => {
           if (arm.kind === "undefinedT" || arm.kind === "nullT") {
+            if (dynResult) return;
             if (!resultUnion?.arms.some((a) => a.kind === "undefinedT")) {
               err(
                 `unionKeyGet: unit arm ${i} of ${e.unionId} needs an undefined arm in the result`,
@@ -3883,7 +3987,7 @@ function validateFunction(
                 arm.kind === "f64" ||
                 arm.kind === "bool" ||
                 arm.kind === "bigint") &&
-              resultUnion?.arms.some((a) => a.kind === "undefinedT")
+              (dynResult || resultUnion?.arms.some((a) => a.kind === "undefinedT"))
             ) {
               return;
             }
@@ -3912,7 +4016,7 @@ function validateFunction(
           if (
             literal !== null &&
             !shape.indexValue &&
-            resultUnion?.arms.some((a) => a.kind === "undefinedT")
+            (dynResult || resultUnion?.arms.some((a) => a.kind === "undefinedT"))
           )
             return;
           if (!shape.indexValue && !(literal === null && shape.fields.length > 0)) {
@@ -4047,6 +4151,65 @@ function validateFunction(
       } else if (e.name === "slots.get") {
         if (e.type.kind !== "union") err("slots.get has a V | undefined union type", e.loc);
       } else if (e.type.kind !== "bool") err(`${e.name} has type bool`, e.loc);
+      return;
+    }
+    if (e.name === "par.into" || e.name === "par.reduce" || e.name === "par.for") {
+      for (const a of e.args) checkExpr(a);
+      // The runtime's function pointers: a closure with these exact
+      // parameters, called with the closure as its environment.
+      const callback = (index: number, params: IrType[], ret: IrType): void => {
+        const arg = e.args[index];
+        if (arg === undefined) return;
+        const type = arg.type;
+        if (
+          type.kind !== "func" ||
+          type.rest === true ||
+          type.params.length !== params.length ||
+          !type.params.every((p, i) => typeEquals(p, params[i]!)) ||
+          !typeEquals(type.ret, ret)
+        )
+          err(
+            `${e.name} argument ${index} must be ${typeKey({ kind: "func", params, ret })}`,
+            e.loc,
+          );
+      };
+      const number = (index: number): void => {
+        const arg = e.args[index];
+        if (arg !== undefined && arg.type.kind !== "f64")
+          err(`${e.name} argument ${index} must be f64`, e.loc);
+      };
+      const bytes = (index: number): void => {
+        const arg = e.args[index];
+        if (arg !== undefined && arg.type.kind !== "bytes")
+          err(`${e.name} argument ${index} must be a typed array`, e.loc);
+      };
+      if (e.name === "par.into") {
+        if (e.args.length < 6) err("par.into takes a target, four numbers and a body", e.loc);
+        else {
+          bytes(0);
+          for (const index of [1, 2, 3, 4]) number(index);
+          callback(5, [e.args[0]!.type, F64, F64], VOID);
+          for (let index = 6; index < e.args.length; index++) bytes(index);
+        }
+        if (e.type.kind !== "void") err("par.into has type void", e.loc);
+      } else if (e.name === "par.reduce") {
+        if (e.args.length !== 7)
+          err("par.reduce takes a count, three numbers, an initial value and two callbacks", e.loc);
+        else {
+          for (const index of [0, 1, 2, 3, 4]) number(index);
+          if (e.args[3]!.type.kind !== "f64") err("par.reduce initial value must be f64", e.loc);
+          callback(5, [F64, F64], F64);
+          callback(6, [F64, F64], F64);
+        }
+        if (e.type.kind !== "f64") err("par.reduce has type f64", e.loc);
+      } else {
+        if (e.args.length !== 5) err("par.for takes a count, three numbers and a body", e.loc);
+        else {
+          for (const index of [0, 1, 2, 3]) number(index);
+          callback(4, [F64, F64], VOID);
+        }
+        if (e.type.kind !== "void") err("par.for has type void", e.loc);
+      }
       return;
     }
     if (e.name === "threads.publish") {
@@ -4185,8 +4348,8 @@ function validateFunction(
     }
     if (e.fn === "worker.new" && !workers)
       errors.push({ message: "Worker construction requires worker execution mode", loc: e.loc });
-    const sig = libFnSignatures()[e.fn];
-    if (!sig) {
+    const sig = libFnSignature(e.fn);
+    if (sig === undefined) {
       err(`libCall of unknown library function "${e.fn as string}"`, e.loc);
       return;
     }
@@ -4231,6 +4394,7 @@ function validateFunction(
       e.fn === "writable.writeU" ||
       e.fn === "writable.writeEnc" ||
       e.fn === "writable.end" ||
+      e.fn === "writable.endEcb" ||
       e.fn === "readable.unpipe" ||
       e.fn === "rl.create" ||
       e.fn === "rl.createSignal";
@@ -4238,8 +4402,11 @@ function validateFunction(
     // `url` property (a string).
     const optionalUrl = e.fn === "error.nodeThrow" && e.args.length === 4;
     // fs.unwatchFile's listener is optional, so its last slot may be
-    // omitted (1 or 2 args) rather than extended.
-    const optionalTail = e.fn === "fs.unwatchFile" ? 1 : 0;
+    // omitted (1 or 2 args) rather than extended. So is the message of the
+    // typed error constructors: `new Error()` and `super()` leave the
+    // instance without an own message.
+    const optionalTail =
+      e.fn === "fs.unwatchFile" || e.fn === "error.new" || e.fn === "error.ctor" ? 1 : 0;
     const arityOk = variadic
       ? e.args.length >= sig.argTypes.length
       : e.args.length === sig.argTypes.length ||
@@ -4297,11 +4464,32 @@ function validateFunction(
         );
       }
     }
-    if (!typeEquals(e.type, sig.result)) {
+    // The server listeners() entries answer the event's listener array,
+    // whose element signature the event (a literal at the call site)
+    // selects; their own check below requires a func array.
+    const variableResult =
+      e.fn === "net.serverListeners" ||
+      e.fn === "http.serverListeners" ||
+      // The typed encodeInto answers the call site's own { read, written }
+      // record shape.
+      e.fn === "text.encodeIntoStr" ||
+      // fs.promises.stat/lstat(path, options) answer the call's own promise:
+      // Stats, BigIntStats, or either with undefined for a suppressed miss.
+      // FileHandle.stat(options) answers the member table the call's type
+      // names, Stats or BigIntStats.
+      e.fn === "fsp.statOpts" ||
+      e.fn === "fsp.lstatOpts" ||
+      e.fn === "fileHandle.statOpts";
+    if (!variableResult && !typeEquals(e.type, sig.result)) {
       // The stat calls answer the SAME snapshot under either member table:
-      // their `bigint` option picks BigIntStats' reads over Stats'.
+      // their `bigint` option picks BigIntStats' reads over Stats'. The
+      // checked-dynamic extraction answers the handle the slot's member
+      // table reads, so it takes either table's type too.
       const statsVariant =
-        (e.fn === "fs.statSync" || e.fn === "fs.lstatSync" || e.fn === "fs.fstatSync") &&
+        (e.fn === "fs.statSync" ||
+          e.fn === "fs.lstatSync" ||
+          e.fn === "fs.fstatSync" ||
+          e.fn === "fs.statsFromDyn") &&
         typeEquals(sig.result, STATS_T) &&
         typeEquals(e.type, BIGINT_STATS_T);
       if (!statsVariant)
@@ -4510,6 +4698,167 @@ function validateFunction(
         );
       return true;
     }
+    if (e.fn === "webstream.toWebReadable") {
+      // Readable.toWeb: (readable, flags) → a web ReadableStream.
+      if (
+        e.args.length !== 2 ||
+        e.args[0]?.type.kind !== "object" ||
+        e.args[1]?.type.kind !== "f64" ||
+        e.type.kind !== "dyn"
+      )
+        err(`libCall ${e.fn} must take (readable, flags) and return a web stream`, e.loc);
+      return true;
+    }
+    if (e.fn === "webstream.toWebReadableOpts") {
+      // Readable.toWeb with a strategy: (readable, flags, strategy) → a web
+      // ReadableStream.
+      if (
+        e.args.length !== 3 ||
+        e.args[0]?.type.kind !== "object" ||
+        e.args[1]?.type.kind !== "f64" ||
+        e.args[2]?.type.kind !== "dyn" ||
+        e.type.kind !== "dyn"
+      )
+        err(`libCall ${e.fn} must take (readable, flags, strategy) and return a web stream`, e.loc);
+      return true;
+    }
+    if (e.fn === "webstream.duplexFromWebOpts") {
+      // Duplex.fromWeb with options: (pair, flags, hwm, signal, encoding) →
+      // a Duplex.
+      if (
+        e.args.length !== 5 ||
+        e.args[0]?.type.kind !== "dyn" ||
+        e.args[1]?.type.kind !== "f64" ||
+        e.args[2]?.type.kind !== "f64" ||
+        e.args[3]?.type.kind !== "dyn" ||
+        e.args[4]?.type.kind !== "string" ||
+        e.type.kind !== "object"
+      )
+        err(
+          `libCall ${e.fn} must take (pair, flags, hwm, signal, encoding) and return a Duplex`,
+          e.loc,
+        );
+      return true;
+    }
+    if (e.fn === "webstream.duplexFromWeb") {
+      // Duplex.fromWeb: (pair, flags) → a Duplex.
+      if (
+        e.args.length !== 2 ||
+        e.args[0]?.type.kind !== "dyn" ||
+        e.args[1]?.type.kind !== "f64" ||
+        e.type.kind !== "object"
+      )
+        err(`libCall ${e.fn} must take (pair, flags) and return a Duplex`, e.loc);
+      return true;
+    }
+    if (e.fn === "webstream.writableFromWebOpts") {
+      // Writable.fromWeb with options: (writableStream, flags, hwm, signal) →
+      // a Writable.
+      if (
+        e.args.length !== 4 ||
+        e.args[0]?.type.kind !== "dyn" ||
+        e.args[1]?.type.kind !== "f64" ||
+        e.args[2]?.type.kind !== "f64" ||
+        e.args[3]?.type.kind !== "dyn" ||
+        e.type.kind !== "object"
+      )
+        err(
+          `libCall ${e.fn} must take (writableStream, flags, hwm, signal) and return a Writable`,
+          e.loc,
+        );
+      return true;
+    }
+    if (e.fn === "webstream.writableFromWeb") {
+      // Writable.fromWeb: (writableStream, flags) → a Writable.
+      if (
+        e.args.length !== 2 ||
+        e.args[0]?.type.kind !== "dyn" ||
+        e.args[1]?.type.kind !== "f64" ||
+        e.type.kind !== "object"
+      )
+        err(`libCall ${e.fn} must take (writableStream, flags) and return a Writable`, e.loc);
+      return true;
+    }
+    if (e.fn === "webstream.toWebReadableDyn") {
+      if (
+        e.args.length !== 2 ||
+        e.args[0]?.type.kind !== "dyn" ||
+        e.args[1]?.type.kind !== "f64" ||
+        e.type.kind !== "dyn"
+      )
+        err(`libCall ${e.fn} must take (value, flags) and return a web stream`, e.loc);
+      return true;
+    }
+    if (e.fn === "webstream.toWebReadableDynOpts") {
+      if (
+        e.args.length !== 3 ||
+        e.args[0]?.type.kind !== "dyn" ||
+        e.args[1]?.type.kind !== "f64" ||
+        e.args[2]?.type.kind !== "dyn" ||
+        e.type.kind !== "dyn"
+      )
+        err(`libCall ${e.fn} must take (value, flags, strategy) and return a web stream`, e.loc);
+      return true;
+    }
+
+    if (e.fn === "webstream.writableToWebDyn") {
+      // Writable.toWeb over a checked-dynamic value: (value, flags) → a web
+      // WritableStream.
+      if (
+        e.args.length !== 2 ||
+        e.args[0]?.type.kind !== "dyn" ||
+        e.args[1]?.type.kind !== "f64" ||
+        e.type.kind !== "dyn"
+      )
+        err(`libCall ${e.fn} must take (value, flags) and return a web stream`, e.loc);
+      return true;
+    }
+    if (e.fn === "webstream.writableToWeb") {
+      // Writable.toWeb: (writable, flags) → a web WritableStream.
+      if (
+        e.args.length !== 2 ||
+        e.args[0]?.type.kind !== "object" ||
+        e.args[1]?.type.kind !== "f64" ||
+        e.type.kind !== "dyn"
+      )
+        err(`libCall ${e.fn} must take (writable, flags) and return a web stream`, e.loc);
+      return true;
+    }
+    if (e.fn === "webstream.toWebDuplex" || e.fn === "webstream.toWebDuplexDyn") {
+      // Duplex.toWeb: (duplex, flags) → the web { writable, readable } pair.
+      const argKind = e.fn === "webstream.toWebDuplex" ? "object" : "dyn";
+      if (
+        e.args.length !== 2 ||
+        e.args[0]?.type.kind !== argKind ||
+        e.args[1]?.type.kind !== "f64" ||
+        e.type.kind !== "dyn"
+      )
+        err(`libCall ${e.fn} must take (duplex, flags) and return the web pair`, e.loc);
+      return true;
+    }
+    if (e.fn === "stream.duplexPair") {
+      // stream.duplexPair(options) → the array of the two connected Duplexes.
+      if (
+        e.args.length !== 1 ||
+        e.args[0]?.type.kind !== "dyn" ||
+        e.type.kind !== "array" ||
+        e.type.elem.kind !== "object"
+      )
+        err(`libCall ${e.fn} must take (options) and return the two Duplexes`, e.loc);
+      return true;
+    }
+    if (e.fn === "stream.wrap" || e.fn === "stream.wrapDyn") {
+      // readable.wrap(source) → the readable.
+      const srcKind = e.fn === "stream.wrap" ? "object" : "dyn";
+      if (
+        e.args.length !== 2 ||
+        e.args[0]?.type.kind !== "object" ||
+        e.args[1]?.type.kind !== srcKind ||
+        e.type.kind !== "object"
+      )
+        err(`libCall ${e.fn} must take (readable, source) and return the readable`, e.loc);
+      return true;
+    }
     if (e.fn === "fetch.readerRead") {
       if (e.type.kind !== "promise" || e.type.inner.kind !== "record") {
         err(`libCall fetch.readerRead must return a promise of a read-result record`, e.loc);
@@ -4537,7 +4886,7 @@ function validateFunction(
       }
       return true;
     }
-    if (e.fn === "process.envGet") {
+    if (e.fn === "process.envGet" || e.fn === "process.envGetDyn") {
       // Result is the module's interned `string | undefined` union.
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =
@@ -4550,7 +4899,12 @@ function validateFunction(
       }
       return true;
     }
-    if (e.fn === "process.columns" || e.fn === "process.rows") {
+    if (
+      e.fn === "process.columns" ||
+      e.fn === "process.rows" ||
+      e.fn === "process.columnsOf" ||
+      e.fn === "process.rowsOf"
+    ) {
       // Result is the module's interned `number | undefined` union.
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =
@@ -4651,6 +5005,20 @@ function validateFunction(
       }
       return true;
     }
+    if (e.fn === "http2.reqUrl") {
+      // Result is the interned `string | undefined` union (the :path-less
+      // CONNECT arm).
+      const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+      const ok =
+        def &&
+        def.arms.length === 2 &&
+        def.arms[0]!.kind === "string" &&
+        def.arms[1]!.kind === "undefinedT";
+      if (!ok) {
+        err(`libCall http2.reqUrl must return the 'string | undefined' union`, e.loc);
+      }
+      return true;
+    }
     if (e.fn === "net.sockRemoteAddress") {
       // Result is the interned `string | undefined` union (envGet's).
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
@@ -4700,7 +5068,8 @@ function validateFunction(
       e.fn === "https.requestAgentCb" ||
       e.fn === "https.requestUrlCb" ||
       e.fn === "http.requestDynCb" ||
-      e.fn === "https.requestDynCb"
+      e.fn === "https.requestDynCb" ||
+      e.fn === "https.requestFnDynCb"
     ) {
       // The response listener: void, no params or exactly (res: httpReq).
       const cbT =
@@ -4713,16 +5082,30 @@ function validateFunction(
                 ? 3
                 : e.fn === "http.requestDynCb" || e.fn === "https.requestDynCb"
                   ? 2
-                  : e.fn === "http.requestAgentCb"
-                    ? 8
-                    : e.fn === "https.requestAgentCb"
-                      ? 10
-                      : 1
+                  : e.fn === "https.requestFnDynCb"
+                    ? 3
+                    : e.fn === "http.requestAgentCb"
+                      ? 8
+                      : e.fn === "https.requestAgentCb"
+                        ? 10
+                        : 1
         ]?.type;
       let ok = cbT?.kind === "func" && cbT.ret.kind === "void" && cbT.params.length <= 1;
       if (ok && cbT?.kind === "func" && cbT.params.length === 1) {
         ok = cbT.params[0]!.kind === "httpReq";
       }
+      if (!ok) {
+        err(`libCall ${e.fn} callback shape (frontend must fence)`, e.loc);
+      }
+      return true;
+    }
+    if (e.fn === "http.clientOnInformation") {
+      // The information listener: void, no params or exactly (info: dyn).
+      const cbT = e.args[1]?.type;
+      const ok =
+        cbT?.kind === "func" &&
+        cbT.ret.kind === "void" &&
+        (cbT.params.length === 0 || (cbT.params.length === 1 && cbT.params[0]!.kind === "dyn"));
       if (!ok) {
         err(`libCall ${e.fn} callback shape (frontend must fence)`, e.loc);
       }
@@ -4757,6 +5140,7 @@ function validateFunction(
     if (
       e.fn === "http.serverOnUpgrade" ||
       e.fn === "http.clientOnUpgrade" ||
+      e.fn === "http.clientOnConnect" ||
       e.fn === "http.serverOnConnect"
     ) {
       // (req, socket, head) or any shorter prefix, void return. The
@@ -4772,11 +5156,25 @@ function validateFunction(
           if (e.fn === "http.serverOnConnect" && p1?.kind === "union") {
             const def = unions.get(p1.unionId);
             if (!def || !def.arms.some((a) => a.kind === "netSocket")) ok = false;
+          } else if (!(e.fn === "http.serverOnConnect" && p1?.kind === "dyn")) {
+            ok = false;
+          }
+        }
+        if (p2 !== undefined && !(p2.kind === "bytes" && p2.elem === "u8")) {
+          if (e.fn === "http.serverOnConnect" && p2.kind === "dyn") {
+            /* the adapted untyped listener's dynamic head slot */
+          } else if (e.fn === "http.serverOnConnect" && p2.kind === "union") {
+            const def = unions.get(p2.unionId);
+            if (
+              !def ||
+              !def.arms.some((a) => a.kind === "bytes" && a.elem === "u8") ||
+              !def.arms.some((a) => a.kind === "undefinedT")
+            )
+              ok = false;
           } else {
             ok = false;
           }
         }
-        if (p2 !== undefined && !(p2.kind === "bytes" && p2.elem === "u8")) ok = false;
       }
       if (!ok) {
         err(`libCall ${e.fn} callback shape (frontend must fence)`, e.loc);
@@ -5036,7 +5434,29 @@ function validateFunction(
   }
 
   function checkLibFileCall(e: IrExpr & { kind: "libCall" }): boolean {
-    if (e.fn === "fs.statProbeSync" || e.fn === "fs.lstatProbeSync") {
+    // mkdirSync's value forms answer the first directory a recursive walk
+    // created, or undefined; the lowering fills the call site's union.
+    if (
+      e.fn === "fs.mkdirObjSync" ||
+      e.fn === "fs.mkdirObjStrSync" ||
+      e.fn === "fs.mkdirDynSync" ||
+      e.fn === "fs.mkdirModeValueSync" ||
+      e.fn === "fs.mkdirModeStrValueSync"
+    ) {
+      const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+      const ok =
+        def !== undefined &&
+        def.arms.length === 2 &&
+        def.arms.some((a) => a.kind === "string") &&
+        def.arms.some((a) => a.kind === "undefinedT");
+      if (!ok) err(`libCall ${e.fn} must return the 'string | undefined' union`, e.loc);
+      return true;
+    }
+    if (
+      e.fn === "fs.statProbeSync" ||
+      e.fn === "fs.lstatProbeSync" ||
+      e.fn === "fs.statsFromDynOpt"
+    ) {
       const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
       const ok =
         def &&
@@ -5135,7 +5555,7 @@ function validateFunction(
       }
       return true;
     }
-    if (e.fn === "dgram.address") {
+    if (e.fn === "dgram.address" || e.fn === "dgram.remoteAddress" || e.fn === "dgram.bindSync") {
       // Result is the {address, family, port} record.
       const shape = e.type.kind === "record" ? records.get(e.type.shapeId) : undefined;
       const ok =
@@ -5148,13 +5568,15 @@ function validateFunction(
         shape.fields[2]!.name === "port" &&
         shape.fields[2]!.type.kind === "f64";
       if (!ok) {
-        err(`libCall dgram.address must return the {address, family, port} record`, e.loc);
+        err(`libCall ${e.fn} must return the {address, family, port} record`, e.loc);
       }
       return true;
     }
     if (
       e.fn === "fs.readdirTypesSync" ||
+      e.fn === "fs.readdirTypesRecursiveSync" ||
       e.fn === "fsp.readdirTypes" ||
+      e.fn === "fsp.readdirTypesRecursive" ||
       e.fn === "fs.globTypesSync" ||
       e.fn === "fsp.globTypes"
     ) {
@@ -5162,12 +5584,8 @@ function validateFunction(
       // name: string, parentPath: string} rows (canonical field
       // order; the structure lowerFsReaddirTypesCall pinned). The glob
       // forms answer the array itself.
-      const result =
-        e.fn === "fsp.readdirTypes"
-          ? e.type.kind === "promise"
-            ? e.type.inner
-            : undefined
-          : e.type;
+      const promiseForm = e.fn === "fsp.readdirTypes" || e.fn === "fsp.readdirTypesRecursive";
+      const result = promiseForm ? (e.type.kind === "promise" ? e.type.inner : undefined) : e.type;
       const shape =
         result?.kind === "array" && result.elem.kind === "record"
           ? records.get(result.elem.shapeId)
@@ -5175,7 +5593,7 @@ function validateFunction(
       const ok = shape !== undefined && isDirentShape(shape);
       if (!ok) {
         err(
-          `libCall ${e.fn} must return ${e.fn === "fsp.readdirTypes" ? "a promise of " : ""}the Dirent record array`,
+          `libCall ${e.fn} must return ${promiseForm ? "a promise of " : ""}the Dirent record array`,
           e.loc,
         );
       }
@@ -5209,6 +5627,12 @@ function validateFunction(
           e.loc,
         );
       }
+      return true;
+    }
+    if (e.fn === "watchEvents.take") {
+      // Result: the dynamic `{ eventType, filename }` record the iterator
+      // queued (the loop checks it into the binding's record type).
+      if (e.type.kind !== "dyn") err(`libCall ${e.fn} must return a dynamic record`, e.loc);
       return true;
     }
     if (e.fn === "os.networkInterfaces") {
@@ -5288,7 +5712,7 @@ function validateFunction(
   }
 
   function checkLibProcessCall(e: IrExpr & { kind: "libCall" }): boolean {
-    if (e.fn === "cp.execFile" || e.fn === "cp.execFileCwd") {
+    if (e.fn === "cp.execFile" || e.fn === "cp.execFileCwd" || e.fn === "cp.execFileOpts") {
       const cb = e.args[2]?.type;
       if (
         cb?.kind !== "func" ||
@@ -5346,11 +5770,14 @@ function validateFunction(
         const p = cbT.params[0]!;
         if (e.fn === "child.onExit" || e.fn === "child.onClose") {
           const def = p.kind === "union" ? unions.get(p.unionId) : undefined;
+          // A bare `number` code is a held listener's declared type: the
+          // adapter checks the null Node passes for a signal's end.
           ok =
-            def !== undefined &&
-            def.arms.length === 2 &&
-            def.arms[0]!.kind === "f64" &&
-            def.arms[1]!.kind === "nullT";
+            p.kind === "f64" ||
+            (def !== undefined &&
+              def.arms.length === 2 &&
+              def.arms[0]!.kind === "f64" &&
+              def.arms[1]!.kind === "nullT");
           if (ok && cbT.params.length === 2) {
             const s = cbT.params[1]!;
             const sdef = s.kind === "union" ? unions.get(s.unionId) : undefined;
@@ -5383,6 +5810,8 @@ function validateFunction(
     if (
       e.fn === "process.onExit" ||
       e.fn === "process.offExit" ||
+      e.fn === "process.onBeforeExit" ||
+      e.fn === "process.offBeforeExit" ||
       e.fn === "stdin.onData" ||
       e.fn === "stdin.onError" ||
       e.fn === "stdin.onReadable"
@@ -5508,6 +5937,19 @@ function validateFunction(
       }
       return true;
     }
+    if (e.fn === "stream.childFlowing") {
+      // readableFlowing: the interned `boolean | null` union.
+      const def = e.type.kind === "union" ? unions.get(e.type.unionId) : undefined;
+      const ok =
+        def &&
+        def.arms.length === 2 &&
+        def.arms.some((a) => a.kind === "bool") &&
+        def.arms.some((a) => a.kind === "nullT");
+      if (!ok) {
+        err(`libCall stream.childFlowing must return the 'boolean | null' union`, e.loc);
+      }
+      return true;
+    }
     if (e.fn === "child.pid" || e.fn === "child.exitCode") {
       // pid: the interned `number | undefined`; exitCode: `number | null`.
       const wantUnit = e.fn === "child.pid" ? "undefinedT" : "nullT";
@@ -5587,6 +6029,17 @@ function validateFunction(
       }
       return true;
     }
+    if (e.fn === "child.channel") {
+      // subprocess.channel is a checked-dynamic value: the Control handle,
+      // undefined without an IPC channel, or null after a disconnect.
+      if (e.type.kind !== "dyn") err("libCall child.channel must return dyn", e.loc);
+      return true;
+    }
+    if (e.fn === "child.stdioArray") {
+      // The child's cached stdio array, at the call site's own array type.
+      if (e.type.kind !== "array") err(`libCall ${e.fn} must return the stdio array type`, e.loc);
+      return true;
+    }
     return false;
   }
 
@@ -5602,7 +6055,13 @@ function validateFunction(
         err(`libCall ${e.fn} must read a Promise<void> entry at a non-void type`, e.loc);
       return true;
     }
-    if (e.fn === "promise.allTuple") {
+    if (e.fn === "promise.entryRejected" || e.fn === "promise.entryReason") {
+      const promise = e.args[0]?.type;
+      if (promise?.kind !== "promise" || promise.inner.kind !== "void")
+        err(`libCall ${e.fn} must read a Promise<void> entry`, e.loc);
+      return true;
+    }
+    if (e.fn === "promise.allTuple" || e.fn === "promise.allSettledTuple") {
       const [entries, build] = e.args;
       if (
         entries?.type.kind !== "array" ||
@@ -5787,14 +6246,19 @@ function validateFunction(
       e.fn === "stream.decodeStrings" ||
       e.fn === "stream.optionValues" ||
       e.fn === "stream.duplexFromGen" ||
+      e.fn === "stream.duplexFromGenNoSource" ||
       e.fn === "stream.duplexFromDyn" ||
+      e.fn === "stream.composeStageDyn" ||
+      e.fn === "stream.composeTailDyn" ||
       e.fn === "stream.duplexifyReadable" ||
       e.fn === "stream.duplexifyWritable" ||
       e.fn === "stream.duplexifyPair" ||
+      e.fn === "stream.duplexifyPairHalf" ||
       e.fn === "stream.duplexFromPromise" ||
       e.fn === "stream.duplexFromAsyncFn" ||
       e.fn === "stream.duplexFromGenSignal" ||
       e.fn === "stream.duplexFromAsyncFnSignal" ||
+      e.fn === "stream.duplexFromAsyncFnNoSource" ||
       e.fn === "stream.setConstruct" ||
       e.fn === "stream.replaceConstruct" ||
       e.fn === "stream.setWritev" ||
@@ -5861,19 +6325,36 @@ function validateFunction(
       if (
         e.fn === "stream.duplexifyReadable" ||
         e.fn === "stream.duplexifyWritable" ||
-        e.fn === "stream.duplexifyPair"
+        e.fn === "stream.duplexifyPair" ||
+        e.fn === "stream.duplexifyPairHalf"
       ) {
-        // Duplex.from over streams: (r), (w) or (r, w) → a Duplex.
-        const want = e.fn === "stream.duplexifyPair" ? 2 : 1;
-        if (e.args.length !== want || !e.args.every((a) => isStreamObject(a.type)))
-          err(`libCall ${e.fn} takes ${want} stream argument(s)`, e.loc);
+        // Duplex.from over streams: (r), (w) or (r, w) → a Duplex;
+        // Duplex.fromWeb's pair adds allowHalfOpen.
+        const want = e.fn === "stream.duplexifyPair" || e.fn === "stream.duplexifyPairHalf" ? 2 : 1;
+        const half = e.fn === "stream.duplexifyPairHalf";
+        const streams = half ? e.args.slice(0, 2) : e.args;
+        if (
+          e.args.length !== (half ? want + 1 : want) ||
+          !streams.every((a) => isStreamObject(a.type)) ||
+          (half && e.args[2]?.type.kind !== "bool")
+        )
+          err(
+            half
+              ? `libCall ${e.fn} takes two streams and the allowHalfOpen flag`
+              : `libCall ${e.fn} takes ${want} stream argument(s)`,
+            e.loc,
+          );
         if (!isStreamObject(e.type)) err(`libCall ${e.fn} must return a stream class`, e.loc);
         return true;
       }
       if (
         e.fn === "stream.duplexFromGen" ||
+        e.fn === "stream.duplexFromGenNoSource" ||
         e.fn === "stream.duplexFromDyn" ||
+        e.fn === "stream.composeStageDyn" ||
+        e.fn === "stream.composeTailDyn" ||
         e.fn === "stream.duplexFromAsyncFn" ||
+        e.fn === "stream.duplexFromAsyncFnNoSource" ||
         e.fn === "stream.duplexFromGenSignal" ||
         e.fn === "stream.duplexFromAsyncFnSignal"
       ) {
@@ -6155,8 +6636,11 @@ function validateFunction(
         e.fn === "readable.resume" ||
         e.fn === "readable.unpipe" ||
         e.fn === "writable.end" ||
+        e.fn === "writable.endEcb" ||
         e.fn === "readable.setEncoding" ||
+        e.fn === "readable.setEncodingOption" ||
         e.fn === "readable.pushEncoding" ||
+        e.fn === "readable.encodingName" ||
         e.fn === "stream.objectMode" ||
         e.fn === "stream.decodeStrings" ||
         e.fn === "stream.optionValues" ||
@@ -6208,6 +6692,12 @@ function validateFunction(
   }
 
   function checkLibEmitterCall(e: IrExpr & { kind: "libCall" }, result: IrType): boolean {
+    // The name-key conversions have no receiver: a symbol's registry key,
+    // and an untyped name's key (a symbol's identity or a ToString).
+    if (e.fn === "emitter.symName" || e.fn === "emitter.nameDyn") {
+      if (e.type.kind !== "string") err(`libCall ${e.fn} must return a string name key`, e.loc);
+      return true;
+    }
     if (
       (e.fn.startsWith("emitter.") || e.fn === "stream.onDyn") &&
       e.fn !== "emitter.setDefaultMax" &&
@@ -6243,6 +6733,7 @@ function validateFunction(
       // The chaining forms return the receiver's own static class.
       if (
         e.fn === "emitter.on" ||
+        e.fn === "emitter.onNamed" ||
         e.fn === "emitter.off" ||
         e.fn === "emitter.onDyn" ||
         e.fn === "emitter.onFlex" ||
@@ -6264,6 +6755,9 @@ function validateFunction(
           (e.fn === "emitter.on" || e.fn === "emitter.off" || e.fn === "emitter.onData") &&
           e.args[2]?.type.kind !== "func"
         ) {
+          err(`libCall ${e.fn} listener must be a func`, e.loc);
+        }
+        if (e.fn === "emitter.onNamed" && e.args[3]?.type.kind !== "func") {
           err(`libCall ${e.fn} listener must be a func`, e.loc);
         }
         if (
@@ -6294,13 +6788,16 @@ function validateFunction(
         return true;
       }
       if (e.fn === "emitter.names") {
-        const ok = e.type.kind === "array" && e.type.elem.kind === "string";
-        if (!ok) err(`libCall emitter.names must return string[]`, e.loc);
+        if (e.type.kind !== "dyn") err(`libCall emitter.names must return a dyn array`, e.loc);
         return true;
       }
-      if (e.fn === "emitter.listeners") {
+      if (
+        e.fn === "emitter.listeners" ||
+        e.fn === "net.serverListeners" ||
+        e.fn === "http.serverListeners"
+      ) {
         const ok = e.type.kind === "array" && e.type.elem.kind === "func";
-        if (!ok) err(`libCall emitter.listeners must return a func array`, e.loc);
+        if (!ok) err(`libCall ${e.fn} must return a func array`, e.loc);
         return true;
       }
       if (e.fn === "emitter.emitFlex" || e.fn === "emitter.emitAny") {
@@ -6330,6 +6827,7 @@ function validateFunction(
         e.fn === "emitter.emitErrorValue" ||
         e.fn === "emitter.emitMixed" ||
         e.fn === "emitter.hasTyped" ||
+        e.fn === "emitter.hasDyn" ||
         e.fn === "emitter.listenersDyn" ||
         e.fn === "emitter.count" ||
         e.fn === "emitter.getMax" ||
@@ -6380,6 +6878,8 @@ function validateFunction(
           err(`dynCheck origin ${e.origin} is not an index of declOrigins`, e.loc);
         if (e.pathIndex !== undefined && (!Number.isInteger(e.pathIndex) || e.pathIndex < 0))
           err(`dynCheck pathIndex ${e.pathIndex} is not an array position`, e.loc);
+        if (e.pathKey !== undefined && (typeof e.pathKey !== "string" || e.pathKey === ""))
+          err("dynCheck pathKey is not a member name", e.loc);
         // The target drives the emitted validator/builder: non-dyn,
         // non-void, JSON-representable (closures/class instances can never
         // be found inside a JSON dyn — the frontend rejects those casts).
@@ -6687,17 +7187,19 @@ function validateFunction(
           err("newPromise executor must be (resolve?, reject?) => void", e.loc);
           break;
         }
+        if (e.resolves === true && exec.params.length === 0) {
+          err("newPromise resolves only through a resolve function", e.loc);
+        }
         if (exec.params.length === 2) {
-          // The reject closure's one shape: (reason: %Error) => void.
+          // The reject closure's shapes: (reason: %Error) => void, and the
+          // checked-dynamic promise's (reason: dyn) => void.
           const rj = exec.params[1]!;
-          if (
-            rj.kind !== "func" ||
-            rj.ret.kind !== "void" ||
-            rj.params.length !== 1 ||
-            rj.params[0]!.kind !== "object" ||
-            rj.params[0]!.className !== "%Error"
-          ) {
-            err("newPromise reject param must be (%Error) => void", e.loc);
+          const param = rj.kind === "func" && rj.params.length === 1 ? rj.params[0]! : null;
+          const errorPin =
+            param !== null && param.kind === "object" && param.className === "%Error";
+          const dynPin = param !== null && param.kind === "dyn" && inner.kind === "dyn";
+          if (rj.kind !== "func" || rj.ret.kind !== "void" || (!errorPin && !dynPin)) {
+            err("newPromise reject param must be (%Error) => void or (dyn) => void", e.loc);
           }
         }
         if (exec.params.length >= 1) {
@@ -6721,7 +7223,8 @@ function validateFunction(
       }
       case "promiseWithResolvers": {
         // The record shape: promise: Promise<T>, resolve: (T) => void
-        // (() => void when T is void), reject: (%Error) => void.
+        // (() => void when T is void), reject: (%Error) => void — or, for a
+        // promise whose settled value is unknown, (dyn) => void.
         if (e.type.kind !== "record") {
           err("promiseWithResolvers must have record type", e.loc);
           break;
@@ -6749,14 +7252,19 @@ function validateFunction(
         ) {
           err(`promiseWithResolvers resolve param must match the promise's inner type`, e.loc);
         }
+        const rejectParam = reject.kind === "func" ? reject.params[0] : undefined;
+        const rejectErrorPin =
+          rejectParam !== undefined &&
+          rejectParam.kind === "object" &&
+          rejectParam.className === "%Error";
+        const rejectDynPin = rejectParam !== undefined && rejectParam.kind === "dyn";
         if (
           reject.kind !== "func" ||
           reject.ret.kind !== "void" ||
           reject.params.length !== 1 ||
-          reject.params[0]!.kind !== "object" ||
-          reject.params[0]!.className !== "%Error"
+          (!rejectErrorPin && !(rejectDynPin && inner.kind === "dyn"))
         ) {
-          err("promiseWithResolvers reject must be (%Error) => void", e.loc);
+          err("promiseWithResolvers reject must be (%Error) => void or (dyn) => void", e.loc);
         }
         break;
       }
@@ -6993,8 +7501,9 @@ function validateFunction(
           // Signature-free dispatch: every declared field shares ONE type
           // (the frontend's gate), the value IS that type, and a key miss
           // traps at runtime — so overflowOnly writes cannot exist here.
-          const common = shape.fields[0]?.type;
-          if (!common || !shape.fields.every((f) => typeEquals(f.type, common))) {
+          const keyed = keyedRecordFields(shape);
+          const common = keyed[0]?.type;
+          if (!common || !keyed.every((f) => typeEquals(f.type, common))) {
             err(
               `recordKeySet on non-index-signature shape ${s.shapeId} without one shared field type`,
               s.loc,
@@ -7019,7 +7528,7 @@ function validateFunction(
         if (
           !s.overflowOnly &&
           shape.indexValue.kind !== "dyn" &&
-          !shape.fields.every((f) => typeEquals(f.type, shape.indexValue!))
+          !keyedRecordFields(shape).every((f) => typeEquals(f.type, shape.indexValue!))
         ) {
           err(
             `recordKeySet on ${s.shapeId}: declared fields differ from the index-value type`,
@@ -7136,6 +7645,15 @@ function validateFunction(
   }
 
   checkStmts(fn.body);
+
+  // A local is named only inside the region that owns its value: the
+  // backend releases a reference when that region ends (ir/local-scopes.ts).
+  for (const use of localScopeUses(fn)) {
+    err(
+      `local "${use.local.name}" is used after the ${use.ended === "block" ? "statement list" : use.ended} of its declaration ended (in a ${use.owner})`,
+      use.loc,
+    );
+  }
 
   if (!typeEquals(fn.returnType, VOID) && !alwaysReturns(fn.body, unions)) {
     err(`non-void function may complete without returning`, fn.loc);

@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { SANITIZER_FLAG } from "./sanitizer-checks.js";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
@@ -28,6 +29,7 @@ import {
   implicitDependencyProbeIncludes,
   parseLinkTraceFiles,
   resolveBuildCacheRoot,
+  resolveCompilerStateRoot,
   runtimeFingerprint,
   runtimeSrcDir,
   stageRuntimeObjects,
@@ -156,6 +158,36 @@ test("the production cache root follows overrides, platform defaults, and the ha
       "/Users/tester",
     ),
   ).toBe("/Users/tester/AppData/Local/scriptc/cache/build");
+});
+
+test("the compiler-level store follows the hard disable but not the build cache's location", () => {
+  // A build with an empty build cache still reads what an earlier build
+  // derived, so the store's root does not move with the build cache's.
+  expect(resolveCompilerStateRoot({}, "linux", "/home/tester")).toBe(
+    "/home/tester/.cache/scriptc/compiler",
+  );
+  expect(
+    resolveCompilerStateRoot({ SCRIPTC_CACHE_DIR: "/var/tmp/cold" }, "linux", "/home/tester"),
+  ).toBe("/home/tester/.cache/scriptc/compiler");
+  expect(
+    resolveCompilerStateRoot({ SCRIPTC_STATE_DIR: "/var/tmp/state" }, "linux", "/home/tester"),
+  ).toBe("/var/tmp/state");
+  expect(
+    resolveCompilerStateRoot({ XDG_CACHE_HOME: "/var/tmp/xdg" }, "linux", "/home/tester"),
+  ).toBe("/var/tmp/xdg/scriptc/compiler");
+  expect(resolveCompilerStateRoot({}, "darwin", "/Users/tester")).toBe(
+    "/Users/tester/Library/Caches/scriptc/compiler",
+  );
+  expect(
+    resolveCompilerStateRoot(
+      { LOCALAPPDATA: "/Users/tester/AppData/Local" },
+      "win32",
+      "/Users/tester",
+    ),
+  ).toBe("/Users/tester/AppData/Local/scriptc/cache/compiler");
+  expect(resolveCompilerStateRoot({ SCRIPTC_NO_CACHE: "1" }, "linux", "/home/tester")).toBeNull();
+  expect(resolveCompilerStateRoot({ SCRIPTC_CACHE_DIR: "" }, "linux", "/home/tester")).toBeNull();
+  expect(resolveCompilerStateRoot({ SCRIPTC_STATE_DIR: "" }, "linux", "/home/tester")).toBeNull();
 });
 
 test("executable section elimination flags are target-aware", () => {
@@ -2165,6 +2197,13 @@ test("the hard disable bypasses vendor prerequisite caches", async () => {
   }
 });
 
+// Vendor archive budgets. This test and the five after it that end in
+// 300_000 each build a vendor archive (mbedTLS, about 10 s of a free
+// machine) into a cache of their own, so their time is the machine's load:
+// in 113 Sandbox lane rounds on 2026-11-07, beside a shard's corpus workers,
+// the slowest of them took 87 s at the median and 114 s at the 90th
+// percentile, and 23 runs passed the 120 s these tests used to have. 300 s
+// is the suite's hang detector (vitest.config.ts), not a bound on the build.
 test.skipIf(process.platform === "win32")(
   "shared vendor prerequisites re-key when vendored source bytes change",
   async () => {
@@ -2234,7 +2273,7 @@ test.skipIf(process.platform === "win32")(
       else process.env["SCRIPTC_TEST_VENDOR_CACHE_DIR"] = oldVendorCacheDir;
     }
   },
-  120_000,
+  300_000,
 );
 
 test.skipIf(process.platform === "win32")(
@@ -2288,7 +2327,7 @@ test.skipIf(process.platform === "win32")(
       else process.env["SCRIPTC_TEST_VENDOR_CACHE_DIR"] = oldVendorCacheDir;
     }
   },
-  120_000,
+  300_000,
 );
 
 test("native cache warming seeds exact runtime and vendor families without complete binaries", async () => {
@@ -2327,7 +2366,7 @@ test("native cache warming seeds exact runtime and vendor families without compl
     if (oldVendorCacheDir === undefined) delete process.env["SCRIPTC_TEST_VENDOR_CACHE_DIR"];
     else process.env["SCRIPTC_TEST_VENDOR_CACHE_DIR"] = oldVendorCacheDir;
   }
-}, 120_000);
+}, 300_000);
 
 test("damaged shared vendor archives are rejected and rebuilt before linking", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-vendor-integrity-"));
@@ -2374,7 +2413,7 @@ test("damaged shared vendor archives are rejected and rebuilt before linking", a
     if (oldVendorCacheDir === undefined) delete process.env["SCRIPTC_TEST_VENDOR_CACHE_DIR"];
     else process.env["SCRIPTC_TEST_VENDOR_CACHE_DIR"] = oldVendorCacheDir;
   }
-}, 120_000);
+}, 300_000);
 
 test("TLS builds promote staged vendor archives before bounded LRU eviction", async () => {
   const dir = await mkdtemp(join(tmpdir(), "scriptc-vendor-lru-"));
@@ -2428,7 +2467,7 @@ test("TLS builds promote staged vendor archives before bounded LRU eviction", as
     if (oldVendorCacheDir === undefined) delete process.env["SCRIPTC_TEST_VENDOR_CACHE_DIR"];
     else process.env["SCRIPTC_TEST_VENDOR_CACHE_DIR"] = oldVendorCacheDir;
   }
-}, 120_000);
+}, 300_000);
 
 test("native cache warming follows the hard cache disable", async () => {
   const oldNoCache = process.env["SCRIPTC_NO_CACHE"];
@@ -2504,7 +2543,7 @@ test("parallel native cache warming fails cleanly when the bounded cache cannot 
     if (oldMax === undefined) delete process.env["SCRIPTC_CACHE_MAX_MB"];
     else process.env["SCRIPTC_CACHE_MAX_MB"] = oldMax;
   }
-}, 120_000);
+}, 300_000);
 
 test.skipIf(process.platform !== "darwin")(
   "vendor object caches separate deployment-target environments",
@@ -3040,7 +3079,11 @@ exec "$SCRIPTC_TEST_REAL_CLANG" "$@"
         outPath: firstOut,
         cacheIdentity: TEST_CACHE_IDENTITY,
       });
-      const deadline = Date.now() + 10_000;
+      // This is a hang detector, not a latency bound: the runtime compile
+      // that reaches scr_number.c shares the machine with every other test
+      // worker in the shard, and a loaded runner can take far longer than
+      // the ten seconds this used to allow.
+      const deadline = Date.now() + 120_000;
       while (!existsSync(signal)) {
         if (Date.now() > deadline) throw new Error("timed out waiting for runtime compile");
         await new Promise((resolveWait) => setTimeout(resolveWait, 10));
@@ -4555,10 +4598,20 @@ process.exit(result.status ?? 1);
         const runtimeCompiles = invocations.filter((args) =>
           args.some((arg) => arg.endsWith("/scr_cycle.c")),
         );
-        expect(runtimeCompiles).toHaveLength(1);
-        expect(runtimeCompiles[0]!.filter((arg) => /^-O\d$/.test(arg)).at(-1)).toBe("-O1");
-        expect(runtimeCompiles[0]).toContain("-fsanitize=address");
-        expect(runtimeCompiles[0]).toContain("-DSCR_RC_AUDIT");
+        // The runtime object's cache identity is the runtime source, its flags
+        // (-O1, SANITIZER_FLAG, -DSCR_RC_AUDIT) and the compiler identity, so
+        // the program's -O0 compiles cannot collide with it. An identical
+        // second build reuses that object when the environment carries no
+        // mutable toolchain input (one runtime compile) and must compile it
+        // again when one is set, such as LD_LIBRARY_PATH (two). Both are
+        // correct; the posture is the subject here.
+        expect(runtimeCompiles.length).toBeGreaterThanOrEqual(1);
+        expect(runtimeCompiles.length).toBeLessThanOrEqual(cached ? 2 : 1);
+        for (const args of runtimeCompiles) {
+          expect(args.filter((arg) => /^-O\d$/.test(arg)).at(-1)).toBe("-O1");
+          expect(args).toContain(SANITIZER_FLAG);
+          expect(args).toContain("-DSCR_RC_AUDIT");
+        }
       } finally {
         for (const [key, value] of previous) {
           if (value === undefined) delete process.env[key];

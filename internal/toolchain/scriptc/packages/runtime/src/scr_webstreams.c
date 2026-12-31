@@ -25,6 +25,8 @@ typedef struct WsReadable WsReadable;
 typedef struct WsReader WsReader;
 typedef struct WsRController WsRController;
 typedef struct WsReadRequest WsReadRequest;
+typedef struct WsPullInto WsPullInto;
+typedef struct WsByob WsByob;
 typedef struct WsTee WsTee;
 
 static void ws_oom(void) { scr_trap("scriptc: out of memory\n"); }
@@ -113,6 +115,9 @@ static void ws_release(void *obj) {
 static const ScrDynHandleAccessor ws_readable_accessors[] = {{"locked", false}, {NULL, false}};
 static const ScrDynHandleAccessor ws_reader_accessors[] = {{"closed", true}, {NULL, false}};
 static const ScrDynHandleAccessor ws_rcontroller_accessors[] = {{"desiredSize", false}, {NULL, false}};
+static const ScrDynHandleAccessor ws_byob_controller_accessors[] = {
+    {"byobRequest", false}, {"desiredSize", false}, {NULL, false}};
+static const ScrDynHandleAccessor ws_byob_request_accessors[] = {{"view", false}, {NULL, false}};
 static const ScrDynHandleAccessor ws_writable_accessors[] = {{"locked", false}, {NULL, false}};
 static const ScrDynHandleAccessor ws_writer_accessors[] = {
     {"closed", true}, {"desiredSize", false}, {"ready", true}, {NULL, false}};
@@ -188,9 +193,13 @@ static bool ws_validate_object(const ScrDyn *value, const char *name, bool allow
 }
 
 /* value[name] through Get (getters run); +1, or NULL with the exception
- * pending. undefined and null answer undefined, as optional chaining does. */
+ * pending. undefined and null answer undefined, as optional chaining does,
+ * and so does a primitive, whose own members JavaScript reads as absent. */
 static ScrDyn *ws_get(const ScrDyn *object, const char *name) {
   if (object->kind == SCR_DYN_UNDEF || object->kind == SCR_DYN_NULL) return ws_undef();
+  if (object->kind == SCR_DYN_BOOL || object->kind == SCR_DYN_NUM || object->kind == SCR_DYN_STR ||
+      object->kind == SCR_DYN_BIGINT || object->kind == SCR_DYN_SYMBOL)
+    return ws_undef();
   if (object->kind == SCR_DYN_HANDLE || object->kind == SCR_DYN_BYTES) {
     ScrStr *key = scr_str_new(name, strlen(name));
     ScrDyn *value = object->kind == SCR_DYN_HANDLE ? scr_dyn_handle_key_get(object, key)
@@ -506,6 +515,30 @@ static void ws_queue_push(WsQueue *q, ScrDyn *value, double size) {
   q->length++;
 }
 
+/* Puts a value back at the front: a chunk a read only partly consumed. */
+static void ws_queue_unshift(WsQueue *q, ScrDyn *value, double size) {
+  if (q->length == q->capacity) {
+    size_t capacity = q->capacity ? q->capacity * 2 : 8;
+    ScrDyn **values = malloc(capacity * sizeof *values);
+    double *sizes = malloc(capacity * sizeof *sizes);
+    if (!values || !sizes) ws_oom();
+    for (size_t i = 0; i < q->length; i++) {
+      values[i] = q->values[(q->head + i) % q->capacity];
+      sizes[i] = q->sizes[(q->head + i) % q->capacity];
+    }
+    free(q->values);
+    free(q->sizes);
+    q->values = values;
+    q->sizes = sizes;
+    q->head = 0;
+    q->capacity = capacity;
+  }
+  q->head = q->length ? (q->head + q->capacity - 1) % q->capacity : 0;
+  q->values[q->head] = scr_dyn_retain(value);
+  q->sizes[q->head] = size;
+  q->length++;
+}
+
 /* The front value (+1 moves out) and its size. */
 static ScrDyn *ws_queue_shift(WsQueue *q, double *size) {
   ScrDyn *value = q->values[q->head];
@@ -580,6 +613,19 @@ static void ws_default_error(WsReadRequest *r, ScrDyn *error) {
 
 static const WsReadRequestOps ws_default_request_ops = {ws_default_chunk, ws_default_close, ws_default_error};
 
+/* A read into a byte stream's destination buffer: a BYOB reader's view, or
+ * the buffer a default reader's autoAllocateChunkSize read makes. The
+ * controller holds the pending descriptors in order, and the first is the
+ * one a pull sees through its BYOB request. */
+struct WsPullInto {
+  WsPullInto *next;
+  ScrBytes *view;      /* +1: the destination */
+  size_t filled;       /* bytes of view written so far */
+  size_t min;          /* the read answers once this many bytes are written */
+  bool byob;           /* the result keeps view's element type */
+  ScrPromise *promise; /* +1 */
+};
+
 /* ── ReadableStream state ──────────────────────────────────────────── */
 
 typedef enum { WS_STATE_READABLE, WS_STATE_CLOSED, WS_STATE_ERRORED } WsState;
@@ -619,6 +665,19 @@ struct WsRController {
   const WsSourceOps *native;
   void *native_ctx; /* +1 */
   int native_branch; /* a tee branch's number */
+  /* A byte stream (source.type "bytes"): reads fill buffers instead of
+   * taking chunks, and its requests wait here. */
+  bool bytes;
+  double auto_allocate; /* source.autoAllocateChunkSize, 0 = none */
+  WsPullInto *into_head, *into_tail;
+  WsByob *byob; /* +1: the request the current pull answers, or NULL */
+};
+
+/* A ReadableStreamBYOBRequest: a view of what the pending read still needs.
+ * One handle per pending request, invalidated when it is answered. */
+struct WsByob {
+  WsObj obj;
+  WsRController *controller; /* +1 while attached */
 };
 
 struct WsReader {
@@ -705,6 +764,8 @@ static void ws_rcontroller_trace(void *obj, ScrTraceVisit visit, void *ctx) {
   ws_visit(c->cancel_fn, visit, ctx);
   ws_visit(c->size_fn, visit, ctx);
   ws_visit(c->native_ctx, visit, ctx);
+  ws_visit(c->byob, visit, ctx);
+  for (WsPullInto *d = c->into_head; d; d = d->next) ws_visit(d->promise, visit, ctx);
 }
 
 static void ws_rcontroller_drop(void *obj, bool gc) {
@@ -715,10 +776,31 @@ static void ws_rcontroller_drop(void *obj, bool gc) {
   ws_drop_dyn(c->cancel_fn, gc);
   ws_drop_dyn(c->size_fn, gc);
   ws_drop_obj(c->native_ctx, gc);
+  ws_drop_obj(c->byob, gc);
+  while (c->into_head) {
+    WsPullInto *d = c->into_head;
+    c->into_head = d->next;
+    ws_drop_promise(d->promise, gc);
+    if (d->view) scr_bytes_release(d->view);
+    free(d);
+  }
   ws_drop_obj(c->stream, gc);
 }
 
 static const WsObjType ws_rcontroller_type = {ws_rcontroller_trace, ws_rcontroller_drop, "ReadableStreamDefaultController", ws_rcontroller_accessors};
+
+static void ws_byob_trace(void *obj, ScrTraceVisit visit, void *ctx) {
+  WsByob *b = obj;
+  ws_visit(b->controller, visit, ctx);
+}
+
+static void ws_byob_drop(void *obj, bool gc) {
+  WsByob *b = obj;
+  ws_drop_obj(b->controller, gc);
+}
+
+static const WsObjType ws_byob_type = {ws_byob_trace, ws_byob_drop, "ReadableStreamBYOBRequest", ws_byob_request_accessors};
+static const WsObjType ws_byob_controller_type = {ws_rcontroller_trace, ws_rcontroller_drop, "ReadableByteStreamController", ws_byob_controller_accessors};
 
 static void ws_reader_trace(void *obj, ScrTraceVisit visit, void *ctx) {
   WsReader *r = obj;
@@ -746,6 +828,7 @@ static void ws_reader_drop(void *obj, bool gc) {
 }
 
 static const WsObjType ws_reader_type = {ws_reader_trace, ws_reader_drop, "ReadableStreamDefaultReader", ws_reader_accessors};
+static const WsObjType ws_byob_reader_type = {ws_reader_trace, ws_reader_drop, "ReadableStreamBYOBReader", ws_reader_accessors};
 
 /* ── handles ───────────────────────────────────────────────────────── */
 
@@ -759,13 +842,24 @@ static ScrDyn *ws_box(void *state, ScrDynHandleTag tag) {
 
 static ScrDyn *ws_stream_box(WsReadable *s) { return ws_box(s, SCR_DYNH_WS_READABLE); }
 static ScrDyn *ws_reader_box(WsReader *r) { return ws_box(r, SCR_DYNH_WS_READER); }
-static ScrDyn *ws_rcontroller_box(WsRController *c) { return ws_box(c, SCR_DYNH_WS_RCONTROLLER); }
+static ScrDyn *ws_byob_reader_box(WsReader *r) { return ws_box(r, SCR_DYNH_WS_BYOB_READER); }
+static ScrDyn *ws_rcontroller_box(WsRController *c) {
+  return ws_box(c, c->bytes ? SCR_DYNH_WS_BYOB_CONTROLLER : SCR_DYNH_WS_RCONTROLLER);
+}
+static ScrDyn *ws_byob_box(WsByob *b) { return ws_box(b, SCR_DYNH_WS_BYOB_REQUEST); }
 
 static WsReadable *ws_stream_of(const ScrDyn *d) {
   return d && d->kind == SCR_DYN_HANDLE && d->v.handle.tag == SCR_DYNH_WS_READABLE ? d->v.handle.ptr : NULL;
 }
 
 static void ws_install(void);
+
+/* Byte streams (below): their pending reads are buffers, so closing or
+ * erroring the stream settles them here. */
+static void ws_bytes_settle(WsRController *c, ScrDyn *error, bool done);
+static void ws_bytes_before_pull(WsRController *c);
+static ScrDyn *ws_bytes_read(WsReader *r);
+static ScrDyn *ws_byob_read(WsReader *r, ScrDyn *view, ScrDyn *options);
 
 /* ── ReadableStream abstract operations ───────────────────────────── */
 
@@ -787,8 +881,13 @@ static void ws_rcontroller_clear_algorithms(WsRController *c) {
 
 static void ws_readable_close(WsReadable *s) {
   s->state = WS_STATE_CLOSED;
-  if (s->closed_materialized) ws_deferred_resolve_undefined(&s->closed);
+  /* Hold the reader across the settlements below: a promise reaction runs
+   * while they settle, and one that releases the lock can drop the reader's
+   * last reference before the requests are answered. */
   WsReader *r = s->reader;
+  if (r) ws_reader_retain(r);
+  if (s->closed_materialized) ws_deferred_resolve_undefined(&s->closed);
+  if (s->controller && s->controller->bytes) ws_bytes_settle(s->controller, NULL, true);
   if (!r) return;
   if (r->closed && r->closed_live) {
     r->closed_live = false;
@@ -796,7 +895,6 @@ static void ws_readable_close(WsReadable *s) {
     ws_fulfill(r->closed, u);
     scr_dyn_release(u);
   }
-  ws_reader_retain(r);
   while (r->head) {
     WsReadRequest *q = r->head;
     r->head = q->next;
@@ -812,11 +910,16 @@ static void ws_tee_source_error(WsTee *t, ScrDyn *error);
 static void ws_readable_error(WsReadable *s, ScrDyn *error) {
   s->state = WS_STATE_ERRORED;
   s->stored_error = scr_dyn_retain(error);
+  /* Hold the reader across the settlements below, as ws_readable_close
+   * does: a rejection reaction can release the lock and drop the reader's
+   * last reference. */
+  WsReader *r = s->reader;
+  if (r) ws_reader_retain(r);
+  if (s->controller && s->controller->bytes) ws_bytes_settle(s->controller, error, false);
   if (s->closed_materialized) {
     ws_set_handled(s->closed.promise);
     ws_deferred_reject(&s->closed, error);
   }
-  WsReader *r = s->reader;
   if (!r) return;
   if (r->closed && r->closed_live) {
     r->closed_live = false;
@@ -824,7 +927,6 @@ static void ws_readable_error(WsReadable *s, ScrDyn *error) {
     ws_reject(r->closed, error);
   }
   if (r->tee) ws_tee_source_error(r->tee, error);
-  ws_reader_retain(r);
   while (r->head) {
     WsReadRequest *q = r->head;
     r->head = q->next;
@@ -919,6 +1021,9 @@ static void ws_reader_generic_release(WsReader *r) {
 
 /* readableStreamDefaultReaderRelease. */
 static void ws_reader_release_lock(WsReader *r) {
+  WsReadable *s = r->stream;
+  if (s && s->controller && s->controller->bytes)
+    ws_bytes_settle(s->controller, ws_reader_releasing_error(), false);
   ws_reader_retain(r);
   ws_reader_generic_release(r);
   while (r->head) {
@@ -934,12 +1039,12 @@ static void ws_reader_release_lock(WsReader *r) {
 /* setupReadableStreamDefaultReader: false with the exception pending. */
 /* setupReadableStreamDefaultReader: the new reader (+1), or NULL with the
  * exception pending. */
-static WsReader *ws_reader_new(WsReadable *s) {
+static WsReader *ws_reader_new(WsReadable *s, bool byob) {
   if (ws_readable_locked(s)) {
     ws_state_error("ReadableStream is locked");
     return NULL;
   }
-  WsReader *r = ws_obj_new(sizeof *r, &ws_reader_type);
+  WsReader *r = ws_obj_new(sizeof *r, byob ? &ws_byob_reader_type : &ws_reader_type);
   r->stream = ws_readable_retain(s);
   s->reader = ws_reader_retain(r);
   return r;
@@ -951,12 +1056,21 @@ static bool ws_rcontroller_can_close_or_enqueue(WsRController *c) {
   return !c->close_requested && c->stream->state == WS_STATE_READABLE;
 }
 
+/* The "already closed" TypeError a controller's close()/enqueue() raises:
+ * a default controller always names itself, while a byte controller names
+ * itself once its close was requested and names the stream once the stream
+ * itself closed or errored (Node's ReadableByteStreamController order). */
+static void ws_rcontroller_closed_error(WsRController *c) {
+  ws_state_error(!c->bytes || c->close_requested ? "Controller is already closed"
+                                                 : "ReadableStream is already closed");
+}
+
 static void ws_rcontroller_pull(WsRController *c);
 
 static bool ws_rcontroller_should_call_pull(WsRController *c) {
   WsReadable *s = c->stream;
   if (c->close_requested || s->state != WS_STATE_READABLE || !c->started) return false;
-  if (s->reader && s->reader->requests) return true;
+  if (s->reader && (s->reader->requests || c->into_head)) return true;
   return c->high_water_mark - c->queue_total_size > 0;
 }
 
@@ -980,6 +1094,42 @@ static void ws_rcontroller_close(WsRController *c) {
     ws_rcontroller_clear_algorithms(c);
     ws_readable_close(c->stream);
   }
+}
+
+/* ReadableByteStreamControllerClose: a read that already holds bytes answers
+ * with them before the stream ends. A BYOB read cannot return half an element,
+ * so a partially filled destination errors the stream and close() re-throws
+ * that error, as Node's "Partial read" does. Byte queued data defers the close
+ * (closeRequested names the controller afterwards); with the queue empty the
+ * stream closes without that flag, so a later close() names the stream. A read
+ * still waiting for its first byte is answered as an end here; Node leaves it
+ * unsettled forever.
+ *
+ * Only the close() a program calls itself re-throws. The internal closers (a
+ * teed branch's EOF, a source adapter's sink) run inside a reaction, where
+ * Node's throw becomes that reaction's rejection while the stream stays
+ * errored, so `surface = false` leaves the pending read the error and raises
+ * nothing. Answers true when a partially filled BYOB read was errored. */
+static bool ws_bytes_close(WsRController *c, bool surface) {
+  if (!ws_rcontroller_can_close_or_enqueue(c)) return false;
+  WsPullInto *d = c->into_head;
+  if (d && d->filled) {
+    size_t width = scr_bytes_elem_size(d->view->elem);
+    if (d->byob && width && d->filled % width) {
+      ScrDyn *error = ws_state_error_value("Partial read");
+      ws_rcontroller_error(c, error);
+      if (surface && !scr_exc_pending()) scr_dyn_throw(scr_dyn_retain(error));
+      scr_dyn_release(error);
+      return true;
+    }
+  }
+  if (c->queue.length) {
+    c->close_requested = true;
+    return false;
+  }
+  ws_rcontroller_clear_algorithms(c);
+  ws_readable_close(c->stream);
+  return false;
 }
 
 /* readableStreamDefaultControllerEnqueue: false with the exception pending
@@ -1026,13 +1176,32 @@ static ScrDyn *ws_rcontroller_desired_size(WsRController *c) {
   }
 }
 
+/* A pull the source answered while another pull was in flight waits here:
+ * a native source can answer inside the pull (the web adapters deliver a
+ * buffered remainder synchronously), and pulling again in that same stack
+ * would recurse once per queued read. The spec's pull loop spends a promise
+ * settlement between pulls; this does the same. */
+static void ws_pull_again_step(void *ctx, ScrDyn *value) {
+  (void)value;
+  WsRController *c = ctx;
+  ws_rcontroller_call_pull_if_needed(c);
+}
+
 static void ws_pull_fulfilled(void *ctx, ScrDyn *value) {
   (void)value;
   WsRController *c = ctx;
   c->pulling = false;
   if (c->pull_again) {
     c->pull_again = false;
-    ws_rcontroller_call_pull_if_needed(c);
+    if (c->native) {
+      /* A native source answers inside the pull; pulling again in this stack
+       * would recurse once per queued read. */
+      ws_queue_microtask(ws_pull_again_step, ws_rcontroller_retain(c));
+    } else {
+      /* A program's pull algorithm settles through its promise reaction, as
+       * the specification's ordering has it. */
+      ws_rcontroller_call_pull_if_needed(c);
+    }
   }
 }
 
@@ -1051,6 +1220,7 @@ static void ws_rcontroller_pull(WsRController *c) {
     return;
   }
   c->pulling = true;
+  if (c->bytes) ws_bytes_before_pull(c);
   ScrDyn *result;
   if (c->native) {
     result = c->native->pull(c->native_ctx, c);
@@ -1127,9 +1297,428 @@ static void ws_rcontroller_pull_steps(WsRController *c, WsReadRequest *q) {
   if (c->started) ws_rcontroller_pull(c);
 }
 
+/* ── byte streams ──────────────────────────────────────────────────── */
+
+/* Defined below: the read path's boxes and the reader's own read request. */
+static ScrDyn *ws_promise_box(ScrPromise *p);
+static ScrDyn *ws_rejected_pending_box(void);
+static ScrDyn *ws_reader_detached(void);
+static void ws_reader_read_request(WsReader *r, WsReadRequest *q);
+
+/* The public way to spell the error a byte stream's reads answer with. */
+
+/* `count` bytes of `view`'s range, from `from`, as a Uint8Array (+1). The
+ * BYOB request's view is always a Uint8Array, whatever the reader's own
+ * view's element type is. */
+static ScrBytes *ws_u8_window(const ScrBytes *view, size_t from, size_t count) {
+  ScrBytes *owner = view->backing ? view->backing : (ScrBytes *)view;
+  double offset = (double)(view->data - owner->data) + (double)from;
+  return scr_bytes_buffer_view(owner, SCR_BYTES_U8, offset, true, (double)count);
+}
+
+/* The first `bytes` bytes of a read destination, in its own element type:
+ * what a BYOB read answers with (a DataView stays a DataView). +1. */
+static ScrBytes *ws_view_prefix(const ScrBytes *view, size_t bytes) {
+  size_t width = scr_bytes_elem_size(view->elem);
+  ScrBytes *prefix = scr_bytes_subarray((ScrBytes *)view, 0, (double)(width ? bytes / width : bytes));
+  if (prefix && view->is_data_view) {
+    prefix->is_data_view = true;
+    prefix->elem = SCR_BYTES_U8;
+    prefix->len = bytes;
+  }
+  return prefix;
+}
+
+static void ws_copy_bytes(ScrBytes *dst, size_t dst_off, const ScrBytes *src, size_t src_off, size_t n) {
+  if (src->shared || dst->shared) {
+    uint8_t block[512];
+    while (n) {
+      size_t take = n < sizeof block ? n : sizeof block;
+      scr_bytes_read(src, src_off, block, take);
+      scr_bytes_write(dst, dst_off, block, take);
+      src_off += take;
+      dst_off += take;
+      n -= take;
+    }
+  } else if (n) {
+    memcpy(dst->data + dst_off, src->data + src_off, n);
+  }
+}
+
+static WsPullInto *ws_pull_into_new(ScrBytes *view, size_t min, bool byob, ScrPromise *promise) {
+  WsPullInto *d = ws_alloc(sizeof *d);
+  d->view = scr_bytes_retain(view);
+  d->min = min;
+  d->byob = byob;
+  d->promise = scr_promise_retain(promise);
+  return d;
+}
+
+static void ws_pull_into_enqueue(WsRController *c, WsPullInto *d) {
+  d->next = NULL;
+  if (c->into_tail) c->into_tail->next = d;
+  else c->into_head = d;
+  c->into_tail = d;
+}
+
+/* The bytes the pending read still needs. */
+static size_t ws_pull_into_remaining(const WsPullInto *d) {
+  size_t size = (size_t)scr_bytes_byte_len(d->view);
+  return d->filled < size ? size - d->filled : 0;
+}
+
+/* Writes up to `n` bytes of `src` (from `offset`) into the pending read:
+ * how many it took. */
+static size_t ws_pull_into_write(WsPullInto *d, const ScrBytes *src, size_t offset, size_t n) {
+  size_t take = ws_pull_into_remaining(d);
+  if (take > n) take = n;
+  if (take) {
+    ws_copy_bytes(d->view, d->filled, src, offset, take);
+    d->filled += take;
+  }
+  return take;
+}
+
+/* Answers the read: the bytes written, or the stream's end (an empty view of
+ * the destination's element type for a BYOB read, undefined for a default
+ * read's own buffer). */
+static void ws_pull_into_finish(WsPullInto *d, bool done) {
+  ScrDyn *result;
+  if (done && !d->filled) {
+    ScrDyn *value;
+    if (d->byob) {
+      ScrBytes *empty = ws_view_prefix(d->view, 0);
+      if (!empty) return;
+      value = scr_dyn_new_bytes(empty);
+      scr_bytes_release(empty); /* the value holds its own reference */
+    } else {
+      value = ws_undef();
+    }
+    result = ws_read_result(value, true);
+    scr_dyn_release(value);
+  } else {
+    ScrBytes *bytes = ws_view_prefix(d->view, d->filled);
+    if (!bytes) return;
+    ScrDyn *value = scr_dyn_new_bytes(bytes);
+    scr_bytes_release(bytes); /* the value holds its own reference */
+    result = ws_read_result(value, false);
+    scr_dyn_release(value);
+  }
+  ws_fulfill(d->promise, result);
+  scr_dyn_release(result);
+  scr_promise_release(d->promise);
+  d->promise = NULL;
+}
+
+static void ws_pull_into_fail(WsPullInto *d, ScrDyn *error) {
+  ws_reject(d->promise, error);
+  scr_promise_release(d->promise);
+  d->promise = NULL;
+}
+
+/* Takes the request out of the controller's hands: a handle the program kept
+ * stops answering, as Node's invalidated request does. */
+static void ws_byob_invalidate(WsRController *c) {
+  WsByob *b = c->byob;
+  if (!b) return;
+  c->byob = NULL;
+  if (b->controller) {
+    ws_release(b->controller);
+    b->controller = NULL;
+  }
+  ws_release(b);
+}
+
+static void ws_bytes_process_queue(WsRController *c);
+static void ws_bytes_commit(WsRController *c);
+
+/* ReadableByteStreamControllerHandleQueueDrain: a close that waited for the
+ * queued bytes takes effect once they are handed out. A read still waiting
+ * for more than they hold is its own answer (Node's pull-into errors the
+ * stream with "ReadableStream closed" for it), so it keeps the stream as it
+ * is. */
+static void ws_bytes_handle_queue_drain(WsRController *c) {
+  if (c->queue.length || !c->close_requested || c->into_head) return;
+  if (c->stream->state != WS_STATE_READABLE) return;
+  ws_rcontroller_clear_algorithms(c);
+  ws_readable_close(c->stream);
+}
+
+/* Fills pending reads from the queued chunks, oldest first. A read takes
+ * every queued byte its view can hold before it answers, as Node's fill from
+ * the queue does, so the bytes a later chunk leaves for the next read stay
+ * after the bytes this read already holds. */
+static void ws_bytes_process_queue(WsRController *c) {
+  while (c->into_head) {
+    WsPullInto *d = c->into_head;
+    while (c->queue.length && ws_pull_into_remaining(d) > 0) {
+      double size;
+      ScrDyn *value = ws_queue_shift(&c->queue, &size);
+      c->queue_total_size = fmax(0, c->queue_total_size - size);
+      ScrBytes *bytes = value->v.bytes;
+      size_t total = (size_t)scr_bytes_byte_len(bytes);
+      size_t used = ws_pull_into_write(d, bytes, 0, total);
+      if (used < total) {
+        ScrBytes *rest = scr_bytes_subarray(bytes, (double)used, (double)total);
+        double rest_size = scr_bytes_byte_len(rest);
+        ScrDyn *entry = scr_dyn_new_bytes(rest);
+        scr_bytes_release(rest); /* the entry holds its own reference */
+        ws_queue_unshift(&c->queue, entry, rest_size);
+        scr_dyn_release(entry);
+        c->queue_total_size += rest_size;
+      }
+      scr_dyn_release(value);
+    }
+    if (d->filled < d->min) break;
+    ws_bytes_commit(c);
+  }
+  ws_bytes_handle_queue_drain(c);
+}
+
+/* Answers the head read with what it holds and starts the next one. */
+static void ws_bytes_commit(WsRController *c) {
+  WsPullInto *d = c->into_head;
+  c->into_head = d->next;
+  if (!c->into_head) c->into_tail = NULL;
+  ws_byob_invalidate(c);
+  /* A BYOB read answers whole elements only. The bytes past the last whole
+   * element go back to the front of the queue as a copy, where the read that
+   * follows takes them before any chunk queued after them. */
+  if (d->byob && d->filled) {
+    size_t width = scr_bytes_elem_size(d->view->elem);
+    size_t remainder = width > 1 ? d->filled % width : 0;
+    if (remainder) {
+      ScrBytes *rest = scr_bytes_new(SCR_BYTES_U8, (double)remainder);
+      if (!rest) return;
+      ws_copy_bytes(rest, 0, d->view, d->filled - remainder, remainder);
+      ScrDyn *entry = scr_dyn_new_bytes(rest);
+      scr_bytes_release(rest); /* the entry holds its own reference */
+      ws_queue_unshift(&c->queue, entry, (double)remainder);
+      scr_dyn_release(entry);
+      c->queue_total_size += (double)remainder;
+      d->filled -= remainder;
+    }
+  }
+  ws_pull_into_finish(d, false);
+  scr_bytes_release(d->view);
+  free(d);
+  ws_bytes_process_queue(c);
+}
+
+/* Settles every pending read: with `error`, or as the stream's end. */
+static void ws_bytes_settle(WsRController *c, ScrDyn *error, bool done) {
+  WsPullInto *d = c->into_head;
+  c->into_head = c->into_tail = NULL;
+  ws_byob_invalidate(c);
+  while (d) {
+    WsPullInto *next = d->next;
+    if (error) ws_pull_into_fail(d, error);
+    else ws_pull_into_finish(d, done);
+    scr_bytes_release(d->view);
+    free(d);
+    d = next;
+  }
+}
+
+/* ReadableByteStreamControllerEnqueue: false with the exception pending. The
+ * chunk's own validation comes first, as in Node, so a closed controller
+ * still names a bad chunk before it names its state. */
+static bool ws_bytes_enqueue(WsRController *c, ScrDyn *chunk) {
+  if (chunk->kind != SCR_DYN_BYTES) {
+    scr_dyn_arg_type_fail("buffer", "an instance of Buffer, TypedArray, or DataView", chunk);
+    return false;
+  }
+  ScrBytes *source = scr_bytes_buffer_source(chunk);
+  if (!source) return false;
+  size_t total = (size_t)scr_bytes_byte_len(source);
+  if (!total) {
+    scr_bytes_release(source);
+    ws_state_error("chunk ArrayBuffer is zero-length or detached");
+    return false;
+  }
+  if (!ws_rcontroller_can_close_or_enqueue(c)) {
+    scr_bytes_release(source);
+    ws_rcontroller_closed_error(c);
+    return false;
+  }
+  /* The controller's copy: a later write through the enqueued view is not
+   * visible in the stream, and a read answers bytes of its own. */
+  ScrBytes *bytes = scr_bytes_new(SCR_BYTES_U8, (double)total);
+  if (!bytes) {
+    scr_bytes_release(source);
+    return false;
+  }
+  ws_copy_bytes(bytes, 0, source, 0, total);
+  scr_bytes_release(source);
+  WsReadable *s = c->stream;
+  size_t used = 0;
+  while (used < total && c->into_head) {
+    used += ws_pull_into_write(c->into_head, bytes, used, total - used);
+    if (c->into_head->filled >= c->into_head->min) ws_bytes_commit(c);
+    else break;
+  }
+  if (used < total && s->reader && s->reader->requests) {
+    /* A default reader waiting for data takes the whole rest as one chunk. */
+    ScrBytes *rest = scr_bytes_subarray(bytes, (double)used, (double)total);
+    ScrDyn *value = scr_dyn_new_bytes(rest);
+    scr_bytes_release(rest); /* the value holds its own reference */
+    ws_readable_fulfill_read_request(s, value);
+    scr_dyn_release(value);
+    used = total;
+  }
+  if (used < total) {
+    ScrBytes *rest = scr_bytes_subarray(bytes, (double)used, (double)total);
+    double size = scr_bytes_byte_len(rest);
+    ScrDyn *value = scr_dyn_new_bytes(rest);
+    scr_bytes_release(rest); /* the value holds its own reference */
+    ws_queue_push(&c->queue, value, size);
+    scr_dyn_release(value);
+    c->queue_total_size += size;
+  }
+  scr_bytes_release(bytes);
+  ws_rcontroller_call_pull_if_needed(c);
+  return true;
+}
+
+/* The request a pull answers: the head read's view, as a Uint8Array over
+ * what is left. */
+static void ws_bytes_before_pull(WsRController *c) {
+  WsPullInto *d = c->into_head;
+  if (!d || c->byob) return;
+  WsByob *b = ws_obj_new(sizeof *b, &ws_byob_type);
+  b->controller = ws_rcontroller_retain(c);
+  c->byob = b;
+}
+
+/* The default reader's read on a byte stream: the queued chunks are gone by
+ * now (the caller's fast path), so the read waits for the source. */
+static ScrDyn *ws_bytes_read(WsReader *r) {
+  WsReadable *s = r->stream;
+  WsRController *c = s->controller;
+  s->disturbed = true;
+  if (c->auto_allocate > 0 && s->state == WS_STATE_READABLE) {
+    ScrBytes *view = scr_bytes_new(SCR_BYTES_U8, c->auto_allocate);
+    if (!view) return NULL;
+    ScrPromise *p = scr_promise_new();
+    if (r->stream == NULL) {
+      /* The init hook released the lock while the promise was built. The
+       * auto-allocated destination is no longer handed to a request, so its
+       * reference is released here. */
+      ws_reject(p, ws_reader_releasing_error());
+      ScrPromise *result = scr_promise_retain(p);
+      scr_promise_release(p);
+      scr_bytes_release(view);
+      return ws_promise_box(result);
+    }
+    WsPullInto *d = ws_pull_into_new(view, 1, false, p);
+    scr_bytes_release(view);
+    ws_pull_into_enqueue(c, d);
+    ScrPromise *result = scr_promise_retain(p);
+    scr_promise_release(p);
+    ws_bytes_process_queue(c);
+    if (c->into_head) ws_rcontroller_call_pull_if_needed(c);
+    return ws_promise_box(result);
+  }
+  WsReadRequest *q = ws_alloc(sizeof *q);
+  q->ops = &ws_default_request_ops;
+  q->promise = scr_promise_new();
+  ScrPromise *result = scr_promise_retain(q->promise);
+  ws_reader_read_request(r, q);
+  return ws_promise_box(result);
+}
+
+/* ReadableStreamBYOBReaderRead: read(view, { min }). */
+static ScrDyn *ws_byob_read(WsReader *r, ScrDyn *view_arg, ScrDyn *options) {
+  WsReadable *s = r->stream;
+  if (!s) return ws_reader_detached();
+  if (view_arg->kind != SCR_DYN_BYTES) {
+    scr_dyn_arg_type_fail("view", "an instance of Buffer, TypedArray, or DataView", view_arg);
+    return ws_rejected_pending_box();
+  }
+  ScrBytes *view = view_arg->v.bytes;
+  if (scr_bytes_byte_len(view) == 0) {
+    ws_state_error("View or Viewed ArrayBuffer is zero-length or detached");
+    return ws_rejected_pending_box();
+  }
+  double min = 1;
+  ScrDyn *m = ws_get(options, "min");
+  if (m) {
+    if (m->kind != SCR_DYN_UNDEF) {
+      min = scr_dyn_number_coerce(m);
+      if (!scr_exc_pending() && (!(min >= 0) || min != trunc(min) || min > (double)view->len)) {
+        char insp[64];
+        const char *text = scr_dyn_inspect_lite(m, insp, sizeof insp);
+        char buf[192];
+        int n = snprintf(buf, sizeof buf,
+                         "The value of \"options.min\" is out of range. It must be <= view.length. Received %s",
+                         text);
+        scr_throw_error_msg_code(SCR_ERR_RANGE, buf, (size_t)n, "ERR_OUT_OF_RANGE");
+      }
+      if (scr_exc_pending()) {
+        scr_dyn_release(m);
+        return ws_rejected_pending_box();
+      }
+    }
+    scr_dyn_release(m);
+  }
+  if (s->state == WS_STATE_CLOSED) {
+    ScrBytes *empty = ws_view_prefix(view, 0);
+    if (!empty) return ws_rejected_pending_box();
+    ScrDyn *value = scr_dyn_new_bytes(empty);
+    scr_bytes_release(empty); /* the value holds its own reference */
+    ScrDyn *result = ws_read_result(value, true);
+    scr_dyn_release(value);
+    ScrPromise *p = ws_promise_resolved(result);
+    scr_dyn_release(result);
+    return ws_promise_box(p);
+  }
+  WsRController *c = s->controller;
+  if (s->state == WS_STATE_ERRORED) {
+    ScrPromise *rejected = ws_promise_rejected(s->stored_error);
+    ws_set_handled(rejected);
+    return ws_promise_box(rejected);
+  }
+  ScrPromise *p = scr_promise_new();
+  if (r->stream == NULL) {
+    /* The init hook released the lock while the promise was built. */
+    ws_reject(p, ws_reader_releasing_error());
+    ScrPromise *result = scr_promise_retain(p);
+    scr_promise_release(p);
+    return ws_promise_box(result);
+  }
+  /* `min` counts elements of the destination's type (bytes for a DataView),
+   * as Node's read does: minimumFill = min * elementSize. */
+  size_t min_elements = min > 0 ? (size_t)min : 1;
+  size_t min_count = min_elements * scr_bytes_elem_size(view->elem);
+  WsPullInto *d = ws_pull_into_new(view, min_count, true, p);
+  ScrPromise *result = scr_promise_retain(p);
+  scr_promise_release(p);
+  ws_pull_into_enqueue(c, d);
+  s->disturbed = true;
+  ws_bytes_process_queue(c);
+  if (c->into_head && c->close_requested) {
+    /* The bytes still queued cannot fill this read and the stream already
+     * asked to close: Node's pull-into errors the stream instead of
+     * leaving the read waiting for a source that will never be asked. */
+    ScrDyn *error = ws_state_error_value("ReadableStream closed");
+    ws_rcontroller_error(c, error);
+    scr_dyn_release(error);
+  } else if (c->into_head) {
+    ws_rcontroller_call_pull_if_needed(c);
+  }
+  return ws_promise_box(result);
+}
+
 /* readableStreamDefaultReaderRead. */
 static void ws_reader_read_request(WsReader *r, WsReadRequest *q) {
   WsReadable *s = r->stream;
+  if (!s) {
+    /* The PROMISE init hook runs inside the promise a read just built and can
+     * release the reader's lock; the request answers the releasing error
+     * instead of following the cleared stream. */
+    q->ops->error(q, ws_reader_releasing_error());
+    return;
+  }
   s->disturbed = true;
   switch (s->state) {
   case WS_STATE_CLOSED: q->ops->close(q); break;
@@ -1168,20 +1757,22 @@ static WsReadable *ws_readable_alloc(void) {
   return s;
 }
 
-static WsRController *ws_rcontroller_attach(WsReadable *s, double high_water_mark) {
-  WsRController *c = ws_obj_new(sizeof *c, &ws_rcontroller_type);
+static WsRController *ws_rcontroller_attach(WsReadable *s, double high_water_mark, bool bytes) {
+  WsRController *c = ws_obj_new(sizeof *c, bytes ? &ws_byob_controller_type : &ws_rcontroller_type);
   c->stream = ws_readable_retain(s);
   c->high_water_mark = high_water_mark;
+  c->bytes = bytes;
   s->controller = c; /* the stream's reference */
   return c;
 }
 
 /* createReadableStream with native algorithms and the nonOp start: the new
  * stream (+1). The native context's reference moves in. */
-static WsReadable *ws_readable_create_native(const WsSourceOps *ops, void *ctx, int branch, double high_water_mark) {
+static WsReadable *ws_readable_create_native(const WsSourceOps *ops, void *ctx, int branch, double high_water_mark,
+                                             bool bytes) {
   ws_install();
   WsReadable *s = ws_readable_alloc();
-  WsRController *c = ws_rcontroller_attach(s, high_water_mark);
+  WsRController *c = ws_rcontroller_attach(s, high_water_mark, bytes);
   c->native = ops;
   c->native_ctx = ctx;
   c->native_branch = branch;
@@ -1219,25 +1810,50 @@ static ScrDyn *ws_readable_construct(ScrDyn *const *args, size_t argc) {
   ScrDyn *result = NULL;
   ScrDyn *size = NULL, *hwm = NULL, *type = NULL, *start = NULL, *pull = NULL, *cancel = NULL;
   if (!ws_validate_object(source, "source", false) || !ws_validate_object(strategy, "strategy", true)) goto done;
-  if (!(size = ws_get(strategy, "size"))) goto done;
-  if (!(hwm = ws_get(strategy, "highWaterMark"))) goto done;
   if (!(type = ws_get(source, "type"))) goto done;
+  bool bytes = false;
   if (type->kind != SCR_DYN_UNDEF) {
     ScrStr *text = scr_dyn_string_coerce_js(type);
     if (!text) goto done;
-    bool bytes = text->len == 5 && memcmp(text->data, "bytes", 5) == 0;
+    bytes = text->len == 5 && memcmp(text->data, "bytes", 5) == 0;
     scr_str_release(text);
-    if (bytes) {
-      static const char message[] = "ReadableStream byte streams ({ type: 'bytes' }) are not supported yet";
-      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
+    if (!bytes) {
+      scr_dyn_arg_value_fail("source.type", NULL, type);
       goto done;
     }
-    scr_dyn_arg_value_fail("source.type", NULL, type);
-    goto done;
   }
+  double auto_allocate = 0;
+  if (bytes) {
+    /* A byte stream sizes its queue in bytes: Node refuses a size algorithm
+     * outright, and its high-water mark counts bytes. */
+    size = ws_undef();
+    ScrDyn *size_arg = ws_get(strategy, "size");
+    if (!size_arg) goto done;
+    if (size_arg->kind != SCR_DYN_UNDEF) {
+      ws_range_arg_value("strategy.size", size_arg);
+      scr_dyn_release(size_arg);
+      goto done;
+    }
+    scr_dyn_release(size_arg);
+    ScrDyn *alloc = ws_get(source, "autoAllocateChunkSize");
+    if (!alloc) goto done;
+    if (alloc->kind != SCR_DYN_UNDEF) {
+      auto_allocate = scr_dyn_number_coerce(alloc);
+      if (!scr_exc_pending() && (!(auto_allocate > 0) || auto_allocate != trunc(auto_allocate)))
+        scr_dyn_arg_value_fail("source.autoAllocateChunkSize", NULL, alloc);
+      if (scr_exc_pending()) {
+        scr_dyn_release(alloc);
+        goto done;
+      }
+    }
+    scr_dyn_release(alloc);
+  } else {
+    if (!(size = ws_get(strategy, "size"))) goto done;
+    if (size->kind != SCR_DYN_UNDEF && !ws_validate_function(size, "strategy.size")) goto done;
+  }
+  if (!(hwm = ws_get(strategy, "highWaterMark"))) goto done;
   double high_water_mark;
-  if (!ws_extract_high_water_mark(hwm, 1, &high_water_mark)) goto done;
-  if (size->kind != SCR_DYN_UNDEF && !ws_validate_function(size, "strategy.size")) goto done;
+  if (!ws_extract_high_water_mark(hwm, bytes ? 0 : 1, &high_water_mark)) goto done;
   if (!(start = ws_get(source, "start"))) goto done;
   if (!(pull = ws_get(source, "pull"))) goto done;
   if (!(cancel = ws_get(source, "cancel"))) goto done;
@@ -1246,7 +1862,8 @@ static ScrDyn *ws_readable_construct(ScrDyn *const *args, size_t argc) {
   if (has_cancel && !ws_validate_function(cancel, "source.cancel")) goto done;
   ws_install();
   WsReadable *s = ws_readable_alloc();
-  WsRController *c = ws_rcontroller_attach(s, high_water_mark);
+  WsRController *c = ws_rcontroller_attach(s, high_water_mark, bytes);
+  c->auto_allocate = auto_allocate;
   c->source = scr_dyn_retain(source);
   if (has_pull) c->pull_fn = scr_dyn_retain(pull);
   if (has_cancel) c->cancel_fn = scr_dyn_retain(cancel);
@@ -1290,6 +1907,9 @@ struct WsTee {
   ScrDyn *pending_chunk;
   ScrDyn *source_error; /* the error the source stream errored with */
   bool request_live;
+  /* ReadableStreamTee(stream, true)'s cloneForBranch2: the second branch
+   * receives a structuredClone of each chunk instead of the chunk itself. */
+  bool clone2;
 };
 
 static void ws_tee_trace(void *obj, ScrTraceVisit visit, void *ctx) {
@@ -1320,15 +1940,66 @@ static const WsObjType ws_tee_type = {ws_tee_trace, ws_tee_drop};
 
 static void ws_tee_release(WsTee *t) { ws_release(t); }
 
+/* Hands a chunk to a branch: through its byte controller when the source is
+ * a byte stream, so a branch reads as one. */
+static void ws_rcontroller_deliver(WsRController *c, ScrDyn *chunk) {
+  if (c->bytes) ws_bytes_enqueue(c, chunk);
+  else ws_rcontroller_enqueue(c, chunk);
+}
+
+/* A teed branch's end: the internal close form (no exception surfaces). */
+static bool ws_rcontroller_deliver_end(WsRController *c) {
+  if (c->bytes) return ws_bytes_close(c, false);
+  ws_rcontroller_close(c);
+  return false;
+}
+
 static void ws_tee_forward_chunk(void *ctx, ScrDyn *unused) {
   (void)unused;
   WsTee *t = ctx;
   t->reading = false;
   ScrDyn *value = t->pending_chunk;
   t->pending_chunk = NULL;
-  if (!t->canceled1) ws_rcontroller_enqueue(t->branch1->controller, value);
+  /* cloneForBranch2 clones before either branch sees the chunk, so the two
+   * branches never share the producer's object. A chunk structuredClone
+   * refuses (one with a function member, a proxy) therefore errors both
+   * branches with that error and cancels the source: Node's own tee throws
+   * the DataCloneError out of its microtask instead, an uncaught exception
+   * that ends the process (Node 24.22.1 and later). */
+  ScrDyn *second = value;
+  /* A canceled second branch needs no copy: the first branch reads the
+   * chunk itself, as it does without cloneForBranch2. */
+  if (t->clone2 && !t->canceled2) {
+    second = scr_structured_clone(value, NULL);
+    if (second == NULL) {
+      ScrCaught *caught = scr_exc_take();
+      ScrDyn *error = caught != NULL ? scr_caught_to_dyn(caught) : NULL;
+      scr_caught_release(caught);
+      if (error != NULL) {
+        if (!t->canceled1) {
+          ws_rcontroller_error(t->branch1->controller, error);
+          if (scr_exc_pending()) scr_exc_clear();
+        }
+        ws_rcontroller_error(t->branch2->controller, error);
+        if (scr_exc_pending()) scr_exc_clear();
+        ScrPromise *cancel = ws_readable_cancel(t->reader->stream, error);
+        /* Both branches are done here: a branch that asked to cancel
+         * before this chunk settles with the source's cancellation, as the
+         * tee's own cancel does — pending while its callback is, rejected
+         * if it rejects — instead of staying pending. */
+        ws_deferred_resolve_promise(&t->cancel_promise, cancel);
+        scr_promise_release(cancel);
+        scr_dyn_release(error);
+      }
+      if (scr_exc_pending()) scr_exc_clear();
+      scr_dyn_release(value);
+      return;
+    }
+  }
+  if (!t->canceled1) ws_rcontroller_deliver(t->branch1->controller, value);
   if (scr_exc_pending()) scr_exc_clear();
-  if (!t->canceled2) ws_rcontroller_enqueue(t->branch2->controller, value);
+  if (!t->canceled2) ws_rcontroller_deliver(t->branch2->controller, second);
+  if (second != value) scr_dyn_release(second);
   if (scr_exc_pending()) scr_exc_clear();
   scr_dyn_release(value);
 }
@@ -1345,9 +2016,15 @@ static void ws_tee_close_tick(void *ctx, ScrDyn *unused) {
   (void)unused;
   WsTee *t = ctx;
   t->reading = false;
-  if (!t->canceled1) ws_rcontroller_close(t->branch1->controller);
-  if (!t->canceled2) ws_rcontroller_close(t->branch2->controller);
-  if (!t->canceled1 || !t->canceled2) ws_deferred_resolve_undefined(&t->cancel_promise);
+  /* Node's byte-tee close callback closes the branches in turn; a partial
+   * BYOB read makes the first close throw, which drops the rest of the
+   * callback (the second branch's close and the cancel promise). Mirror
+   * that order without surfacing the throw. */
+  bool stopped = false;
+  if (!t->canceled1) stopped = ws_rcontroller_deliver_end(t->branch1->controller);
+  if (!stopped && !t->canceled2) stopped = ws_rcontroller_deliver_end(t->branch2->controller);
+  if (!stopped && (!t->canceled1 || !t->canceled2))
+    ws_deferred_resolve_undefined(&t->cancel_promise);
 }
 
 static void ws_tee_request_close(WsReadRequest *q) {
@@ -1426,17 +2103,20 @@ static void ws_tee_source_error(WsTee *t, ScrDyn *error) {
   ws_queue_microtask(ws_tee_source_errored, ws_retain(t));
 }
 
-/* readableStreamDefaultTee: false with the exception pending. */
-static bool ws_readable_tee(WsReadable *s, WsReadable **out1, WsReadable **out2) {
-  WsReader *reader = ws_reader_new(s);
+/* readableStreamDefaultTee: false with the exception pending. `clone2` is
+ * ReadableStreamTee's cloneForBranch2, which tee() itself never sets. */
+static bool ws_readable_tee_ex(WsReadable *s, bool clone2, WsReadable **out1, WsReadable **out2) {
+  WsReader *reader = ws_reader_new(s, false);
   if (!reader) return false;
   WsTee *t = ws_obj_new(sizeof *t, &ws_tee_type);
   t->reader = reader;
+  t->clone2 = clone2;
   ws_deferred_init(&t->cancel_promise);
   /* Each branch's controller holds the tee as its source until it clears
    * its algorithms, and the tee holds the branches. */
-  t->branch1 = ws_readable_create_native(&ws_tee_source_ops, ws_retain(t), 1, 1);
-  t->branch2 = ws_readable_create_native(&ws_tee_source_ops, ws_retain(t), 2, 1);
+  bool bytes = s->controller && s->controller->bytes;
+  t->branch1 = ws_readable_create_native(&ws_tee_source_ops, ws_retain(t), 1, 1, bytes);
+  t->branch2 = ws_readable_create_native(&ws_tee_source_ops, ws_retain(t), 2, 1, bytes);
   reader->tee = ws_retain(t);
   if (s->state == WS_STATE_ERRORED) ws_tee_source_error(t, s->stored_error);
   *out1 = ws_readable_retain(t->branch1);
@@ -1445,7 +2125,127 @@ static bool ws_readable_tee(WsReadable *s, WsReadable **out1, WsReadable **out2)
   return true;
 }
 
+/* tee(): the branches of the default tee, which never clones. */
+static bool ws_readable_tee(WsReadable *s, WsReadable **out1, WsReadable **out2) {
+  return ws_readable_tee_ex(s, false, out1, out2);
+}
+
+/* node:stream/web's ReadableStreamTee(stream[, cloneForBranch2]) (the
+ * webstream.tee libCall): the two branches tee() makes, with the second
+ * branch reading a structuredClone of each chunk when cloneForBranch2 is
+ * truthy (Node's fetch tees a body's stream this way). The argument check
+ * raises Node's TypeError from the call itself; +1. */
+ScrDyn *scr_ws_tee_call(ScrDyn *stream, ScrDyn *clone) {
+  /* The class this tee and its receiver conversion belong to, and the
+   * fetch body tag's alias to it, are installed here: a program can tee a
+   * Response body before it ever used a web stream class, and the body is
+   * a valid argument once the class exists. */
+  ws_install();
+  /* The stream this class's tee runs on: a web stream this unit made, or a
+   * fetch body's handle through the web view the fetch unit makes for it.
+   * A fetch body's pointer is that unit's stream, never a WsReadable, so
+   * only a handle of this class reaches the tee below. */
+  ScrDyn *receiver = NULL;
+  if (stream == NULL || !scr_dyn_handle_class_receiver(SCR_DYNH_WS_READABLE, stream, &receiver) ||
+      receiver == NULL) {
+    if (scr_exc_pending()) return NULL; /* the view's own failure */
+    scr_dyn_arg_type_fail("stream", "an instance of ReadableStream", stream);
+    return NULL;
+  }
+  /* Only a handle of this class carries the stream the tee reads: a view
+   * an alias answers with is checked like the argument itself. */
+  if (receiver->kind != SCR_DYN_HANDLE || receiver->v.handle.tag != SCR_DYNH_WS_READABLE) {
+    scr_dyn_release(receiver);
+    scr_dyn_arg_type_fail("stream", "an instance of ReadableStream", stream);
+    return NULL;
+  }
+  /* Node validates the flag before the tee locks the source: any value
+   * but a boolean (an absent argument and undefined are the default false)
+   * is ERR_INVALID_ARG_TYPE, never a truthiness coercion, so a rejected
+   * call leaves the stream unlocked and unread. */
+  bool clone2 = false;
+  if (clone != NULL && clone->kind != SCR_DYN_UNDEF) {
+    if (clone->kind != SCR_DYN_BOOL) {
+      scr_dyn_release(receiver);
+      scr_dyn_arg_type_fail("cloneForBranch2", "of type boolean", clone);
+      return NULL;
+    }
+    clone2 = clone->v.b;
+  }
+  WsReadable *a, *b;
+  bool ok = ws_readable_tee_ex(receiver->v.handle.ptr, clone2, &a, &b);
+  scr_dyn_release(receiver); /* the tee's reader holds the stream */
+  if (!ok) return NULL;
+  ScrDyn *pair = scr_dyn_new_arr();
+  scr_dyn_arr_push(pair, ws_stream_box(a));
+  scr_dyn_arr_push(pair, ws_stream_box(b));
+  ws_readable_release(a);
+  ws_readable_release(b);
+  return pair;
+}
+
 /* ── ReadableStream.from (readableStreamFromIterable) ─────────────── */
+
+/* A compiled program that boxes generators registers the checked functions
+ * that read a generator capsule's next and return members
+ * (scr_dyn_set_generator_members); the ordinary read of a capsule has no
+ * lowering, so the iterator protocol reads them through them. */
+extern SCR_TL ScrDyn *(*scr_generator_member_hook)(const ScrDyn *, const char *, size_t);
+
+/* A generator capsule: its next and return members are the program's
+ * getters, and a synchronous one is not an object as far as the ordinary
+ * view of a capsule goes. */
+static bool ws_is_generator(const ScrDyn *v) {
+  if (!v || v->kind != SCR_DYN_TYPED_REF) return false;
+  const char *key = v->v.typed_ref.type_key;
+  size_t len = v->v.typed_ref.type_key_len;
+  return (len >= 10 && !memcmp(key, "generator<", 10)) ||
+         (len >= 16 && !memcmp(key, "async-generator<", 16));
+}
+
+/* A generator capsule's type key is "generator<yield,return,next>"; the
+ * middle segment is the return channel. A void one carries no value, so the
+ * body has no way to observe a completion value and the generator's own
+ * .return(value) is refused. */
+static bool ws_generator_return_takes_value(const ScrDyn *v) {
+  size_t i, start;
+  int depth = 0, commas = 0;
+  if (!ws_is_generator(v)) return false;
+  const char *key = v->v.typed_ref.type_key;
+  size_t len = v->v.typed_ref.type_key_len;
+  i = key[0] == 'a' ? 16 : 10;
+  start = i;
+  for (; i < len; i++) {
+    char c = key[i];
+    if (c == '<' || c == '(') depth++;
+    else if (c == '>') {
+      /* A function type spells its arrow "=>". */
+      if (i && key[i - 1] == '=') continue;
+      if (!depth) break;
+      depth--;
+    } else if (c == ')') {
+      if (!depth) break;
+      depth--;
+    } else if (c == ',' && !depth) {
+      commas++;
+      if (commas == 1) start = i + 1;
+      else break;
+    }
+  }
+  if (commas < 2) return false;
+  return !(i - start == 4 && !memcmp(key + start, "void", 4));
+}
+
+/* The iterator's own next or return method: a generator capsule answers
+ * through the program's getters, every other iterator through the ordinary
+ * member read. */
+static ScrDyn *ws_iterator_member(const ScrDyn *iterator, const char *name) {
+  if (scr_generator_member_hook && ws_is_generator(iterator)) {
+    ScrDyn *member = scr_generator_member_hook(iterator, name, strlen(name));
+    if (member || scr_exc_pending()) return member;
+  }
+  return ws_get(iterator, name);
+}
 
 typedef struct WsFrom {
   WsObj obj;
@@ -1556,7 +2356,7 @@ static void ws_from_process_pending(void *ctx, ScrDyn *unused) {
 static ScrDyn *ws_from_pull(void *ctx, WsRController *c) {
   (void)c;
   WsFrom *f = ctx;
-  /* A native iterator (an array's) answers next as a member call. */
+  /* The protocol calls next() with no arguments. */
   ScrDyn *next = scr_dyn_is_callable(f->next_method)
                      ? ws_call(f->next_method, f->iterator, NULL, 0, "iterator.next")
                      : scr_dyn_invoke(f->iterator, "next", NULL, 0, "iterator.next");
@@ -1608,7 +2408,7 @@ static void ws_from_cancel_failed(void *ctx, ScrDyn *error) {
 static ScrPromise *ws_from_cancel(void *ctx, WsRController *c, ScrDyn *reason) {
   (void)c;
   WsFrom *f = ctx;
-  ScrDyn *method = ws_get(f->iterator, "return");
+  ScrDyn *method = ws_iterator_member(f->iterator, "return");
   if (!method) return ws_promise_rejected_pending();
   if (method->kind == SCR_DYN_UNDEF) {
     scr_dyn_release(method);
@@ -1617,7 +2417,12 @@ static ScrPromise *ws_from_cancel(void *ctx, WsRController *c, ScrDyn *reason) {
     scr_dyn_release(u);
     return p;
   }
-  ScrDyn *returned = ws_call(method, f->iterator, &reason, 1, "iterator.return");
+  /* A compiled generator whose return channel is void refuses a completion
+   * value, and its body cannot observe one, so the call drops the reason the
+   * way Node drops the result value it would have carried. */
+  size_t argc =
+      ws_is_generator(f->iterator) && !ws_generator_return_takes_value(f->iterator) ? 0 : 1;
+  ScrDyn *returned = ws_call(method, f->iterator, argc ? &reason : NULL, argc, "iterator.return");
   scr_dyn_release(method);
   if (!returned) return ws_promise_rejected_pending();
   /* `await returned`, then the check. */
@@ -1666,12 +2471,14 @@ static ScrDyn *ws_readable_from(ScrDyn *iterable) {
     free(buf);
     return NULL;
   }
-  if (!ws_is_object(iterator)) {
+  /* A generator capsule is not an object to the checked-dynamic view (that
+   * read would reflect on it), and the generator test answers without one. */
+  if (!ws_is_generator(iterator) && !ws_is_object(iterator)) {
     scr_dyn_release(iterator);
     ws_state_error("The iterator method must return an object");
     return NULL;
   }
-  ScrDyn *next = ws_get(iterator, "next");
+  ScrDyn *next = ws_iterator_member(iterator, "next");
   if (!next) {
     scr_dyn_release(iterator);
     return NULL;
@@ -1679,7 +2486,7 @@ static ScrDyn *ws_readable_from(ScrDyn *iterable) {
   WsFrom *f = ws_obj_new(sizeof *f, &ws_from_type);
   f->iterator = iterator;
   f->next_method = next;
-  WsReadable *s = ws_readable_create_native(&ws_from_source_ops, f, 0, 0);
+  WsReadable *s = ws_readable_create_native(&ws_from_source_ops, f, 0, 0, false);
   f->stream = ws_readable_retain(s);
   ScrDyn *box = ws_stream_box(s);
   ws_readable_release(s);
@@ -1774,7 +2581,57 @@ ScrDyn *scr_webstream_readable_over(const ScrWebStreamSource *source, void *ctx)
   WsOver *o = ws_obj_new(sizeof *o, &ws_over_type);
   o->source = source;
   o->ctx = ctx;
-  WsReadable *s = ws_readable_create_native(&ws_over_source_ops, o, 0, 0);
+  WsReadable *s = ws_readable_create_native(&ws_over_source_ops, o, 0, 0, false);
+  o->stream = ws_readable_retain(s);
+  ScrDyn *box = ws_stream_box(s);
+  ws_readable_release(s);
+  return box;
+}
+
+/* The over-source with an explicit queuing strategy, validated exactly as
+ * `new ReadableStream(source, strategy)` validates one: the strategy's
+ * highWaterMark and size drive the controller's pulls and desiredSize. NULL
+ * (or undefined) keeps the zero high-water mark the over-source always had;
+ * the error the check raises leaves the context's reference with the
+ * caller. */
+ScrDyn *scr_webstream_readable_over_opts(const ScrWebStreamSource *source, void *ctx,
+                                         ScrDyn *strategy) {
+  ws_install();
+  double high_water_mark = 0;
+  ScrDyn *size = NULL;
+  ScrDyn *value = NULL;
+  if (strategy != NULL && strategy->kind != SCR_DYN_UNDEF && strategy->kind != SCR_DYN_NULL) {
+    if (!ws_validate_object(strategy, "strategy", true)) return NULL;
+    ScrDyn *size_arg = ws_get(strategy, "size");
+    /* NULL: reading the member threw (a getter), and the exception is
+     * pending. */
+    if (!size_arg) return NULL;
+    if (size_arg->kind != SCR_DYN_UNDEF) {
+      if (!ws_validate_function(size_arg, "strategy.size")) {
+        scr_dyn_release(size_arg);
+        return NULL;
+      }
+      size = size_arg; /* +1, moved to the controller below */
+    } else {
+      scr_dyn_release(size_arg);
+    }
+    value = ws_get(strategy, "highWaterMark");
+    if (!value) {
+      if (size) scr_dyn_release(size);
+      return NULL;
+    }
+    if (!ws_extract_high_water_mark(value, 1, &high_water_mark)) {
+      if (size) scr_dyn_release(size);
+      scr_dyn_release(value);
+      return NULL;
+    }
+  }
+  if (value) scr_dyn_release(value);
+  WsOver *o = ws_obj_new(sizeof *o, &ws_over_type);
+  o->source = source;
+  o->ctx = ctx;
+  WsReadable *s = ws_readable_create_native(&ws_over_source_ops, o, 0, high_water_mark, false);
+  if (size) s->controller->size_fn = size;
   o->stream = ws_readable_retain(s);
   ScrDyn *box = ws_stream_box(s);
   ws_readable_release(s);
@@ -1922,7 +2779,8 @@ static ScrDyn *ws_iter_next(ScrClosure *closure, ScrDyn *const *args, size_t arg
     ws_iter_set_current(it, chained);
     result = scr_promise_retain(chained);
   } else if (!it->done && ws_dequeue_fast(it->reader->stream, &chunk)) {
-    ScrDyn *record = ws_read_result(chunk, false);
+    /* the buffered fast path's { done, value }, as in the reader's */
+    ScrDyn *record = ws_iter_result(false, chunk);
     scr_dyn_release(chunk);
     result = ws_promise_resolved(record);
     scr_dyn_release(record);
@@ -2070,7 +2928,7 @@ static ScrDyn *ws_readable_values(WsReadable *s, ScrDyn *options) {
   if (!prevent) return NULL;
   bool prevent_cancel = scr_dyn_truthy(prevent);
   scr_dyn_release(prevent);
-  WsReader *reader = ws_reader_new(s);
+  WsReader *reader = ws_reader_new(s, false);
   if (!reader) return NULL;
   WsIter *it = ws_obj_new(sizeof *it, &ws_iter_type);
   it->reader = reader;
@@ -3145,6 +4003,10 @@ struct WsTransform {
   bool pull_pending;
   bool pending_write_parked;
   ScrDyn *pending_write_chunk; /* +1 */
+  /* The handle each side's getter answers. JavaScript reads the same object
+   * every time, so the box is made once and kept. */
+  ScrDyn *readable_box; /* +1 */
+  ScrDyn *writable_box; /* +1 */
 };
 
 struct WsTController {
@@ -3156,6 +4018,20 @@ struct WsTController {
   ScrDyn *flush_fn;
   ScrDyn *cancel_fn;
   ScrPromise *finish_promise; /* +1 */
+  /* A native transformer's resume hook (scr_webstream_native_transform):
+   * the readable's pull calls it while the transformer has output it
+   * produces only as the reader asks for it. `native_box` owns one
+   * reference of the hook's state so the collector traces the edge. */
+  bool (*native_resume)(void *);
+  void *native_resume_state;
+  ScrBox *native_box; /* +1, the state's reference for the collector */
+  /* A native transformer's finish in flight keeps the cancel algorithm (the
+   * controller's own fields are cleared at finish): a readable cancelled
+   * while a flush waits for pulls runs it so the engine and the flush
+   * release, instead of waiting for a pull the cancelled readable never
+   * makes. */
+  ScrDyn *native_finish_cancel; /* +1 */
+  ScrDyn *native_finish_transformer; /* +1 */
 };
 
 static void ws_transform_trace(void *obj, ScrTraceVisit visit, void *ctx) {
@@ -3164,6 +4040,8 @@ static void ws_transform_trace(void *obj, ScrTraceVisit visit, void *ctx) {
   ws_visit(t->writable, visit, ctx);
   ws_visit(t->controller, visit, ctx);
   ws_visit(t->pending_write_chunk, visit, ctx);
+  ws_visit(t->readable_box, visit, ctx);
+  ws_visit(t->writable_box, visit, ctx);
 }
 
 static void ws_transform_drop(void *obj, bool gc) {
@@ -3172,6 +4050,8 @@ static void ws_transform_drop(void *obj, bool gc) {
   ws_drop_obj(t->writable, gc);
   ws_drop_obj(t->controller, gc);
   ws_drop_dyn(t->pending_write_chunk, gc);
+  ws_drop_dyn(t->readable_box, gc);
+  ws_drop_dyn(t->writable_box, gc);
 }
 
 static const WsObjType ws_transform_type = {ws_transform_trace, ws_transform_drop, "TransformStream", ws_transform_accessors};
@@ -3184,6 +4064,9 @@ static void ws_tcontroller_trace(void *obj, ScrTraceVisit visit, void *ctx) {
   ws_visit(c->flush_fn, visit, ctx);
   ws_visit(c->cancel_fn, visit, ctx);
   ws_visit(c->finish_promise, visit, ctx);
+  ws_visit(c->native_box, visit, ctx);
+  ws_visit(c->native_finish_cancel, visit, ctx);
+  ws_visit(c->native_finish_transformer, visit, ctx);
 }
 
 static void ws_tcontroller_drop(void *obj, bool gc) {
@@ -3194,6 +4077,10 @@ static void ws_tcontroller_drop(void *obj, bool gc) {
   ws_drop_dyn(c->flush_fn, gc);
   ws_drop_dyn(c->cancel_fn, gc);
   ws_drop_promise(c->finish_promise, gc);
+  ws_drop_dyn(c->native_finish_cancel, gc);
+  ws_drop_dyn(c->native_finish_transformer, gc);
+  if (c->native_box && !gc) scr_box_release(c->native_box);
+  c->native_box = NULL;
 }
 
 static const WsObjType ws_tcontroller_type = {ws_tcontroller_trace, ws_tcontroller_drop, "TransformStreamDefaultController", ws_tcontroller_accessors};
@@ -3460,6 +4347,11 @@ static ScrPromise *ws_transform_finish(WsTransform *t, WsFinishKind kind, ScrDyn
     callback = ws_tcontroller_callback(c, c->cancel_fn, arg, "transformer.cancel");
     scr_dyn_release(arg);
   }
+  if (kind != WS_FINISH_CANCEL && c->native_resume != NULL && c->cancel_fn != NULL &&
+      c->native_finish_cancel == NULL) {
+    c->native_finish_cancel = scr_dyn_retain(c->cancel_fn);
+    c->native_finish_transformer = scr_dyn_retain(c->transformer);
+  }
   ws_tcontroller_clear_algorithms(c);
   WsFinish *f = ws_obj_new(sizeof *f, &ws_finish_type);
   f->stream = ws_retain(t);
@@ -3508,11 +4400,44 @@ static ScrDyn *ws_transform_source_pull(void *ctx, WsRController *rc) {
   WsTransform *t = ctx;
   ws_transform_set_backpressure(t, false);
   t->pull_pending = true;
+  /* A native transformer produces its output as the reader asks for it:
+   * the pull is the moment it may enqueue the next chunk. The hook says
+   * whether the pull must stay parked: only a request it could not satisfy
+   * waits, and the next write or pull settles that pull. */
+  WsTController *c = t->controller;
+  if (c && c->native_resume) {
+    bool wait = c->native_resume(c->native_resume_state);
+    if (!wait) {
+      /* Answered: the machinery settles this pull the way it settles any
+       * synchronously answered algorithm result. An enqueue during the
+       * resume may already have settled it (backpressure crossed the
+       * high-water mark); then stay parked. */
+      if (!t->pull_pending) return WS_PARKED;
+      t->pull_pending = false;
+      return ws_undef();
+    }
+  }
   return WS_PARKED;
 }
 
 static ScrPromise *ws_transform_source_cancel(void *ctx, WsRController *rc, ScrDyn *reason) {
   (void)rc;
+  WsTransform *t = ctx;
+  WsTController *c = t->controller;
+  /* A readable cancelled while a native flush waits for its pulls never
+   * pulls again: run the transformer's cancel algorithm now so it releases
+   * the engine and settles the pending flush (the close promise rejects
+   * with this reason, as Node's does), and let the cancellation itself
+   * resolve. A user transformer keeps the generic path (the spec reuses the
+   * finish promise). */
+  if (c->finish_promise != NULL && c->native_finish_cancel != NULL) {
+    ScrDyn *arg = ws_or_undef(reason);
+    ScrDyn *ignored = ws_call(c->native_finish_cancel, c->native_finish_transformer, &arg, 1,
+                              "transformer.cancel");
+    scr_dyn_release(arg);
+    if (ignored) scr_dyn_release(ignored);
+    return ws_promise_resolved_undefined();
+  }
   return ws_transform_finish(ctx, WS_FINISH_CANCEL, reason);
 }
 
@@ -3575,7 +4500,7 @@ static ScrDyn *ws_transform_construct(ScrDyn *const *args, size_t argc) {
   if (wsize->kind != SCR_DYN_UNDEF) wc->size_fn = scr_dyn_retain(wsize);
   ws_wcontroller_started_with(wc, start_box);
   t->readable = ws_readable_alloc();
-  WsRController *rc = ws_rcontroller_attach(t->readable, readable_hwm);
+  WsRController *rc = ws_rcontroller_attach(t->readable, readable_hwm, false);
   rc->native = &ws_transform_source_ops;
   rc->native_ctx = ws_retain(t);
   if (rsize->kind != SCR_DYN_UNDEF) rc->size_fn = scr_dyn_retain(rsize);
@@ -4041,7 +4966,7 @@ static ScrDyn *ws_pipe_abort_listener(ScrClosure *closure, ScrDyn *const *args, 
 /* readableStreamPipeTo: +1 promise. The streams are unlocked. */
 static ScrPromise *ws_readable_pipe_to(WsReadable *source, WsWritable *dest, bool prevent_close, bool prevent_abort,
                                        bool prevent_cancel, ScrDyn *signal) {
-  WsReader *reader = ws_reader_new(source);
+  WsReader *reader = ws_reader_new(source, false);
   if (!reader) return ws_promise_rejected_pending();
   WsWriter *writer = ws_writer_new(dest);
   if (!writer) {
@@ -4248,32 +5173,49 @@ static ScrDyn *ws_rejected_pending_box(void) { return ws_promise_box(ws_promise_
 
 /* ReadableStream */
 
+/* setupReadableStreamBYOBReader's refusal: Node names the stream it got. */
+static void ws_byte_stream_required(const WsReadable *s) {
+  const char *state = s->state == WS_STATE_READABLE ? "readable" : s->state == WS_STATE_CLOSED ? "closed" : "errored";
+  char buf[192];
+  int n = snprintf(buf, sizeof buf,
+                   "The argument 'stream' must be a byte stream. Received ReadableStream { locked: %s, state: '%s', supportsBYOB: false }",
+                   ws_readable_locked((WsReadable *)s) ? "true" : "false", state);
+  scr_throw_error_msg_code(SCR_ERR_TYPE, buf, (size_t)n, "ERR_INVALID_ARG_VALUE");
+}
+
 static ScrDyn *ws_readable_get_reader(WsReadable *s, ScrDyn *options) {
   if (!ws_validate_object(options, "options", true)) return NULL;
   ScrDyn *mode = ws_get(options, "mode");
   if (!mode) return NULL;
+  bool byob = false;
   if (mode->kind != SCR_DYN_UNDEF) {
     ScrStr *text = scr_dyn_string_coerce_js(mode);
     if (!text) {
       scr_dyn_release(mode);
       return NULL;
     }
-    bool byob = text->len == 4 && memcmp(text->data, "byob", 4) == 0;
+    byob = text->len == 4 && memcmp(text->data, "byob", 4) == 0;
     scr_str_release(text);
-    if (byob) {
+    if (!byob) {
+      scr_dyn_arg_value_fail("options.mode", NULL, mode);
       scr_dyn_release(mode);
-      static const char message[] = "ReadableStreamBYOBReader is not supported yet";
-      scr_throw_error_msg_code(SCR_ERR_ERROR, message, sizeof message - 1, "SC2020");
       return NULL;
     }
-    scr_dyn_arg_value_fail("options.mode", NULL, mode);
-    scr_dyn_release(mode);
-    return NULL;
   }
   scr_dyn_release(mode);
-  WsReader *r = ws_reader_new(s);
+  if (byob) {
+    if (ws_readable_locked(s)) {
+      ws_state_error("ReadableStream is locked");
+      return NULL;
+    }
+    if (!s->controller->bytes) {
+      ws_byte_stream_required(s);
+      return NULL;
+    }
+  }
+  WsReader *r = ws_reader_new(s, byob);
   if (!r) return NULL;
-  ScrDyn *box = ws_reader_box(r);
+  ScrDyn *box = byob ? ws_byob_reader_box(r) : ws_reader_box(r);
   ws_reader_release(r);
   return box;
 }
@@ -4420,6 +5362,7 @@ static const char *const ws_readable_order[] = {"locked", "cancel", "getReader",
 
 static const ScrDynHandleClass ws_readable_class = {
     "ReadableStream", 0, ws_readable_construct, ws_readable_accessors, ws_readable_statics, ws_readable_order, ws_readable_method,
+    .no_own_properties = true,
 };
 
 /* ReadableStreamDefaultReader */
@@ -4431,7 +5374,7 @@ static ScrDyn *ws_reader_construct(ScrDyn *const *args, size_t argc) {
     scr_dyn_arg_type_fail("stream", "an instance of ReadableStream", stream);
     return NULL;
   }
-  WsReader *r = ws_reader_new(s);
+  WsReader *r = ws_reader_new(s, false);
   if (!r) return NULL;
   ScrDyn *box = ws_reader_box(r);
   ws_reader_release(r);
@@ -4449,12 +5392,14 @@ static ScrDyn *ws_reader_read(WsReader *r) {
   if (!r->stream) return ws_reader_detached();
   ScrDyn *chunk;
   if (ws_dequeue_fast(r->stream, &chunk)) {
-    ScrDyn *record = ws_read_result(chunk, false);
+    /* Node's fast path builds { done, value }; a read request { value, done } */
+    ScrDyn *record = ws_iter_result(false, chunk);
     scr_dyn_release(chunk);
     ScrPromise *p = ws_promise_resolved(record);
     scr_dyn_release(record);
     return ws_promise_box(p);
   }
+  if (r->stream->controller && r->stream->controller->bytes) return ws_bytes_read(r);
   WsReadRequest *q = ws_alloc(sizeof *q);
   q->ops = &ws_default_request_ops;
   q->promise = scr_promise_new();
@@ -4499,6 +5444,70 @@ static const char *const ws_reader_order[] = {"read", "releaseLock", "closed", "
 
 static const ScrDynHandleClass ws_reader_class = {
     "ReadableStreamDefaultReader", 1, ws_reader_construct, ws_reader_accessors, NULL, ws_reader_order, ws_reader_method,
+    .no_own_properties = true,
+};
+
+/* ReadableStreamBYOBReader */
+
+static ScrDyn *ws_byob_reader_construct(ScrDyn *const *args, size_t argc) {
+  ScrDyn *stream = ws_arg(args, argc, 0);
+  WsReadable *s = ws_stream_of(stream);
+  if (!s) {
+    scr_dyn_arg_type_fail("stream", "an instance of ReadableStream", stream);
+    return NULL;
+  }
+  if (ws_readable_locked(s)) {
+    ws_state_error("ReadableStream is locked");
+    return NULL;
+  }
+  if (!s->controller->bytes) {
+    ws_byte_stream_required(s);
+    return NULL;
+  }
+  WsReader *r = ws_reader_new(s, true);
+  if (!r) return NULL;
+  ScrDyn *box = ws_byob_reader_box(r);
+  ws_reader_release(r);
+  return box;
+}
+
+static ScrDyn *ws_byob_reader_method(void *ptr, ScrDyn *self, const char *method, ScrDyn *const *args, size_t argc,
+                                     const char *what) {
+  (void)self;
+  (void)what;
+  WsReader *r = ptr;
+  size_t len = strlen(method);
+  if (ws_name(method, len, "read")) return ws_byob_read(r, ws_arg(args, argc, 0), ws_arg(args, argc, 1));
+  if (ws_name(method, len, "releaseLock")) {
+    if (r->stream) ws_reader_release_lock(r);
+    return ws_undef();
+  }
+  if (ws_name(method, len, "cancel")) {
+    if (!r->stream) return ws_reader_detached();
+    return ws_promise_box(ws_readable_cancel(r->stream, ws_arg(args, argc, 0)));
+  }
+  return ws_invoke_member(self, method, args, argc, what);
+}
+WS_MEMBER_INVOKE(ws_byob_reader)
+
+static ScrDyn *ws_byob_reader_get(void *ptr, const char *key, size_t len) {
+  WsReader *r = ptr;
+  if (ws_name(key, len, "closed")) return scr_dyn_new_promise(ws_reader_closed_promise(r));
+  ScrDyn *own = ws_own_get(ptr, key, len);
+  if (own) return own;
+  return scr_dyn_handle_class_member(SCR_DYNH_WS_BYOB_READER, ptr, key, len);
+}
+
+static const ScrDynHandleMethod ws_byob_reader_methods[] = {
+    {"read", 0, true, NULL}, {"releaseLock", 0, false, NULL}, {"cancel", 0, true, NULL}, {NULL, 0, false, NULL},
+};
+
+static const char *const ws_byob_reader_order[] = {"read", "releaseLock", "closed", "cancel", NULL};
+
+static const ScrDynHandleClass ws_byob_reader_class = {
+    "ReadableStreamBYOBReader", 1, ws_byob_reader_construct, ws_reader_accessors, NULL, ws_byob_reader_order,
+    ws_byob_reader_method,
+    .no_own_properties = true,
 };
 
 /* ReadableStreamDefaultController */
@@ -4511,15 +5520,20 @@ static ScrDyn *ws_rcontroller_method(void *ptr, ScrDyn *self, const char *method
   size_t len = strlen(method);
   if (ws_name(method, len, "close")) {
     if (!ws_rcontroller_can_close_or_enqueue(c)) {
-      ws_state_error("Controller is already closed");
+      ws_rcontroller_closed_error(c);
       return NULL;
     }
-    ws_rcontroller_close(c);
+    if (c->bytes) ws_bytes_close(c, true);
+    else ws_rcontroller_close(c);
     return ws_undef();
   }
   if (ws_name(method, len, "enqueue")) {
+    if (c->bytes) {
+      if (!ws_bytes_enqueue(c, ws_arg(args, argc, 0))) return NULL;
+      return ws_undef();
+    }
     if (!ws_rcontroller_can_close_or_enqueue(c)) {
-      ws_state_error("Controller is already closed");
+      ws_rcontroller_closed_error(c);
       return NULL;
     }
     if (!ws_rcontroller_enqueue(c, ws_arg(args, argc, 0))) return NULL;
@@ -4534,10 +5548,23 @@ static ScrDyn *ws_rcontroller_method(void *ptr, ScrDyn *self, const char *method
 WS_MEMBER_INVOKE(ws_rcontroller)
 
 static ScrDyn *ws_rcontroller_get(void *ptr, const char *key, size_t len) {
-  if (ws_name(key, len, "desiredSize")) return ws_rcontroller_desired_size(ptr);
+  WsRController *c = ptr;
+  if (ws_name(key, len, "desiredSize")) return ws_rcontroller_desired_size(c);
   ScrDyn *own = ws_own_get(ptr, key, len);
   if (own) return own;
   return scr_dyn_handle_class_member(SCR_DYNH_WS_RCONTROLLER, ptr, key, len);
+}
+
+/* The byte controller answers a byobRequest getter (null when no read is
+ * waiting) on top of the default controller's members. */
+static ScrDyn *ws_byob_controller_get(void *ptr, const char *key, size_t len) {
+  WsRController *c = ptr;
+  if (ws_name(key, len, "desiredSize")) return ws_rcontroller_desired_size(c);
+  if (ws_name(key, len, "byobRequest"))
+    return c->byob ? ws_byob_box(c->byob) : scr_dyn_new_null();
+  ScrDyn *own = ws_own_get(ptr, key, len);
+  if (own) return own;
+  return scr_dyn_handle_class_member(SCR_DYNH_WS_BYOB_CONTROLLER, ptr, key, len);
 }
 
 static const ScrDynHandleMethod ws_rcontroller_methods[] = {
@@ -4549,6 +5576,128 @@ static const char *const ws_rcontroller_order[] = {"desiredSize", "close", "enqu
 
 static const ScrDynHandleClass ws_rcontroller_class = {
     "ReadableStreamDefaultController", 0, NULL, ws_rcontroller_accessors, NULL, ws_rcontroller_order, ws_rcontroller_method,
+    .no_own_properties = true,
+};
+
+/* ReadableByteStreamController */
+
+static const ScrDynHandleMethod ws_byob_controller_methods[] = {
+    {"close", 0, false, NULL}, {"enqueue", 0, false, NULL}, {"error", 0, false, NULL}, {NULL, 0, false, NULL},
+};
+
+static const char *const ws_byob_controller_order[] = {"byobRequest", "desiredSize", "close", "enqueue", "error", NULL};
+
+static const ScrDynHandleClass ws_byob_controller_class = {
+    "ReadableByteStreamController", 0, NULL, ws_byob_controller_accessors, NULL, ws_byob_controller_order,
+    ws_rcontroller_method,
+    .no_own_properties = true,
+};
+
+/* ReadableStreamBYOBRequest */
+
+static ScrDyn *ws_byob_request_view(WsByob *b) {
+  WsRController *c = b->controller;
+  WsPullInto *d = c ? c->into_head : NULL;
+  if (!d) return scr_dyn_new_null();
+  ScrBytes *window = ws_u8_window(d->view, d->filled, ws_pull_into_remaining(d));
+  if (!window) return NULL;
+  ScrDyn *value = scr_dyn_new_bytes(window);
+  scr_bytes_release(window); /* the value holds its own reference */
+  return value;
+}
+
+static ScrDyn *ws_byob_respond(WsByob *b, ScrDyn *value) {
+  WsRController *c = b->controller;
+  WsPullInto *d = c ? c->into_head : NULL;
+  if (!d) {
+    ws_state_error("This BYOB request has been invalidated");
+    return NULL;
+  }
+  double written = scr_dyn_number_coerce(value);
+  if (scr_exc_pending()) return NULL;
+  size_t remaining = ws_pull_into_remaining(d);
+  if (!(written > 0)) {
+    scr_dyn_arg_value_fail("bytesWritten", NULL, value);
+    return NULL;
+  }
+  if (written > (double)remaining) {
+    ws_range_arg_value("bytesWritten", value);
+    return NULL;
+  }
+  d->filled += (size_t)written;
+  if (d->filled >= d->min) ws_bytes_commit(c);
+  ws_rcontroller_call_pull_if_needed(c);
+  return ws_undef();
+}
+
+/* ReadableByteStreamControllerRespondWithNewView: the new view starts exactly
+ * where the read's fill stopped, and its bytes are that many more written
+ * into the destination the read already holds. The read keeps its own view,
+ * so a partial response leaves the rest of the destination for the responses
+ * that follow. Node detaches a read's buffer when the read starts, so the view
+ * can only be made over the same buffer there after the fact; this runtime
+ * does not detach, and accepts exactly the views the specification allows. */
+static ScrDyn *ws_byob_respond_with_new_view(WsByob *b, ScrDyn *value) {
+  WsRController *c = b->controller;
+  WsPullInto *d = c ? c->into_head : NULL;
+  if (!d) {
+    ws_state_error("This BYOB request has been invalidated");
+    return NULL;
+  }
+  if (value->kind != SCR_DYN_BYTES) {
+    scr_dyn_arg_type_fail("view", "an instance of Buffer, TypedArray, or DataView", value);
+    return NULL;
+  }
+  ScrBytes *view = value->v.bytes;
+  size_t written = (size_t)scr_bytes_byte_len(view);
+  if (!written) {
+    ws_state_error("View is zero-length");
+    return NULL;
+  }
+  ScrBytes *want_owner = d->view->backing ? d->view->backing : d->view;
+  ScrBytes *got_owner = view->backing ? view->backing : view;
+  double begin = (double)(d->view->data - want_owner->data);
+  double want = begin + (double)d->filled;
+  double got = (double)(view->data - got_owner->data);
+  double end = begin + (double)scr_bytes_byte_len(d->view);
+  if (got_owner != want_owner || got != want || want + (double)written > end) {
+    ws_range_arg_value("view", value);
+    return NULL;
+  }
+  d->filled += written;
+  if (d->filled >= d->min) ws_bytes_commit(c);
+  ws_rcontroller_call_pull_if_needed(c);
+  return ws_undef();
+}
+
+static ScrDyn *ws_byob_request_method(void *ptr, ScrDyn *self, const char *method, ScrDyn *const *args, size_t argc,
+                                      const char *what) {
+  WsByob *b = ptr;
+  size_t len = strlen(method);
+  if (ws_name(method, len, "respond")) return ws_byob_respond(b, ws_arg(args, argc, 0));
+  if (ws_name(method, len, "respondWithNewView")) return ws_byob_respond_with_new_view(b, ws_arg(args, argc, 0));
+  return ws_invoke_member(self, method, args, argc, what);
+}
+WS_MEMBER_INVOKE(ws_byob_request)
+
+static ScrDyn *ws_byob_request_get(void *ptr, const char *key, size_t len) {
+  WsByob *b = ptr;
+  if (ws_name(key, len, "view")) return ws_byob_request_view(b);
+  ScrDyn *own = ws_own_get(ptr, key, len);
+  if (own) return own;
+  return scr_dyn_handle_class_member(SCR_DYNH_WS_BYOB_REQUEST, ptr, key, len);
+}
+
+static const ScrDynHandleMethod ws_byob_request_methods[] = {
+    {"respond", 0, false, NULL}, {"respondWithNewView", 0, false, NULL}, {NULL, 0, false, NULL},
+};
+
+static const char *const ws_byob_request_order[] = {"view", "respond", "respondWithNewView", NULL};
+
+static const ScrDynHandleClass ws_byob_request_class = {
+    "ReadableStreamBYOBRequest", 0, NULL, ws_byob_request_accessors, NULL, ws_byob_request_order,
+    ws_byob_request_method,
+    .no_own_properties = true,
 };
 
 /* WritableStream */
@@ -4594,6 +5743,7 @@ static const char *const ws_writable_order[] = {"locked", "abort", "close", "get
 
 static const ScrDynHandleClass ws_writable_class = {
     "WritableStream", 0, ws_writable_construct, ws_writable_accessors, NULL, ws_writable_order, ws_writable_method,
+    .no_own_properties = true,
 };
 
 /* WritableStreamDefaultWriter */
@@ -4666,6 +5816,7 @@ static const char *const ws_writer_order[] = {"closed", "desiredSize", "ready", 
 
 static const ScrDynHandleClass ws_writer_class = {
     "WritableStreamDefaultWriter", 1, ws_writer_construct, ws_writer_accessors, NULL, ws_writer_order, ws_writer_method,
+    .no_own_properties = true,
 };
 
 /* WritableStreamDefaultController */
@@ -4695,13 +5846,26 @@ static const char *const ws_wcontroller_order[] = {"signal", "error", NULL};
 
 static const ScrDynHandleClass ws_wcontroller_class = {
     "WritableStreamDefaultController", 0, NULL, ws_wcontroller_accessors, NULL, ws_wcontroller_order, ws_wcontroller_method,
+    .no_own_properties = true,
 };
 
 /* TransformStream */
+/* A transform's two sides, made once: JavaScript reads the same object from a
+ * getter every time, so the identity a program compares holds. */
+static ScrDyn *ws_transform_readable_box(WsTransform *t) {
+  if (!t->readable_box) t->readable_box = ws_stream_box(t->readable);
+  return scr_dyn_retain(t->readable_box);
+}
+
+static ScrDyn *ws_transform_writable_box(WsTransform *t) {
+  if (!t->writable_box) t->writable_box = ws_writable_box(t->writable);
+  return scr_dyn_retain(t->writable_box);
+}
+
 static ScrDyn *ws_transform_get(void *ptr, const char *key, size_t len) {
   WsTransform *t = ptr;
-  if (ws_name(key, len, "readable")) return ws_stream_box(t->readable);
-  if (ws_name(key, len, "writable")) return ws_writable_box(t->writable);
+  if (ws_name(key, len, "readable")) return ws_transform_readable_box(t);
+  if (ws_name(key, len, "writable")) return ws_transform_writable_box(t);
   ScrDyn *own = ws_own_get(ptr, key, len);
   if (own) return own;
   return scr_dyn_handle_class_member(SCR_DYNH_WS_TRANSFORM, ptr, key, len);
@@ -4717,6 +5881,7 @@ WS_MEMBER_INVOKE(ws_transform)
 
 static const ScrDynHandleClass ws_transform_class = {
     "TransformStream", 0, ws_transform_construct, ws_transform_accessors, NULL, NULL, ws_transform_method,
+    .no_own_properties = true,
 };
 
 /* TransformStreamDefaultController */
@@ -4757,6 +5922,7 @@ static const char *const ws_tcontroller_order[] = {"desiredSize", "enqueue", "er
 
 static const ScrDynHandleClass ws_tcontroller_class = {
     "TransformStreamDefaultController", 0, NULL, ws_tcontroller_accessors, NULL, ws_tcontroller_order, ws_tcontroller_method,
+    .no_own_properties = true,
 };
 
 /* ── TextEncoderStream and TextDecoderStream (webstreams/encoding.js) */
@@ -4893,7 +6059,11 @@ static ScrDyn *ws_text_decoder_transform(ScrClosure *closure, ScrDyn *const *arg
     ws_release(t);
     return NULL;
   }
-  ScrBytes *bytes = scr_bytes_buffer_source(chunk);
+  /* The decoder's own input conversion: a buffer source is the bytes, and
+   * any other value throws the message TextDecoder.decode throws for it
+   * (which names utf-8's streaming decode, a single-byte decoder, or the
+   * other encodings differently). */
+  ScrBytes *bytes = scr_text_decoder_input(chunk, t->encoding, t->state, true);
   if (!bytes) {
     ws_release(t);
     return NULL;
@@ -4937,11 +6107,125 @@ static ScrDyn *ws_text_decoder_flush(ScrClosure *closure, ScrDyn *const *args, s
   return result;
 }
 
-static ScrDyn *ws_text_callback(WsTextStream *t, ScrDynThunk thunk, uint32_t arity, const char *name) {
+/* One native transformer callback: a closure whose capture box owns one
+ * reference of `state` through the given entry points. */
+static ScrDyn *ws_native_callback(ScrDynThunk thunk, uint32_t arity, const char *name, void *state,
+                                  void *(*retain)(void *), void (*release)(void *),
+                                  void (*trace)(void *, ScrTraceVisit, void *)) {
   ScrClosure *closure = scr_closure_new(NULL, 1);
-  closure->caps[0] = scr_box_new_obj(ws_retain, ws_release, ws_obj_trace);
-  scr_box_set_ref(closure->caps[0], ws_retain(t));
+  closure->caps[0] = scr_box_new_obj(retain, release, trace);
+  scr_box_set_ref(closure->caps[0], retain(state));
   return scr_dyn_new_func(closure, thunk, arity, "", name);
+}
+
+static ScrDyn *ws_text_callback(WsTextStream *t, ScrDynThunk thunk, uint32_t arity, const char *name) {
+  return ws_native_callback(thunk, arity, name, t, ws_retain, ws_release, ws_obj_trace);
+}
+
+/* ── native-transform entry points (scr_generator.h) ──────────────────
+ * The web compression streams (scr_webstream_compress.c) build their
+ * transforms here: its callbacks are C functions, so the zlib work stays in
+ * that unit while the transform machinery stays in this one. */
+
+ScrDyn *scr_webstream_native_transform(ScrDynThunk transform, ScrDynThunk flush, ScrDynThunk cancel,
+                                       void *state, void *(*retain)(void *), void (*release)(void *),
+                                       void (*trace)(void *, ScrTraceVisit, void *),
+                                       bool (*resume)(void *)) {
+  ws_install();
+  ScrDyn *transformer = scr_dyn_new_obj();
+  scr_dyn_obj_set(transformer, "transform", 9,
+                  ws_native_callback(transform, 2, "transform", state, retain, release, trace));
+  scr_dyn_obj_set(transformer, "flush", 5,
+                  ws_native_callback(flush, 1, "flush", state, retain, release, trace));
+  if (cancel)
+    scr_dyn_obj_set(transformer, "cancel", 6,
+                    ws_native_callback(cancel, 1, "cancel", state, retain, release, trace));
+  /* A readable high-water mark of one: the transformer enqueues a chunk
+   * only to satisfy a pending read and pauses while its queue is full, so
+   * a write never depends on the readable side and the queue stays small
+   * (a native transformer's output is produced on pull). */
+  ScrDyn *rstrategy = scr_dyn_new_obj();
+  ScrDyn *hwm = scr_dyn_new_num(1);
+  scr_dyn_obj_set(rstrategy, "highWaterMark", 13, hwm);
+  scr_dyn_release(hwm);
+  ScrDyn *args[3] = {transformer, scr_dyn_undefined(), rstrategy};
+  ScrDyn *box = ws_transform_construct(args, 3);
+  scr_dyn_release(rstrategy);
+  scr_dyn_release(transformer);
+  if (box && resume) {
+    WsTController *c = ((WsTransform *)box->v.handle.ptr)->controller;
+    c->native_resume = resume;
+    c->native_resume_state = state;
+    c->native_box = scr_box_new_obj(retain, release, trace);
+    scr_box_set_ref(c->native_box, retain(state));
+  }
+  return box;
+}
+
+ScrDyn *scr_webstream_transform_readable(ScrDyn *transform) {
+  return ws_transform_readable_box(transform->v.handle.ptr);
+}
+
+ScrDyn *scr_webstream_transform_writable(ScrDyn *transform) {
+  return ws_transform_writable_box(transform->v.handle.ptr);
+}
+
+void scr_webstream_controller_clear_write_backpressure(ScrDyn *controller) {
+  if (controller->kind != SCR_DYN_HANDLE || controller->v.handle.tag != SCR_DYNH_WS_TCONTROLLER)
+    return;
+  WsTController *c = controller->v.handle.ptr;
+  if (c->native_resume == NULL) return; /* user transformers keep the spec's backpressure */
+  ws_transform_set_backpressure(c->stream, false);
+}
+
+bool scr_webstream_controller_enqueue(ScrDyn *controller, ScrDyn *chunk) {
+  if (controller->kind != SCR_DYN_HANDLE || controller->v.handle.tag != SCR_DYNH_WS_TCONTROLLER)
+    return false;
+  return ws_tcontroller_enqueue(controller->v.handle.ptr, chunk);
+}
+
+/* A native transformer's chunk went straight to a waiting reader, so the
+ * pull that asked for it is complete even though the readable queue never
+ * crossed its high-water mark (which is what normally settles the parked
+ * pull). Without this the first fulfilled pull stays parked and a second
+ * read never reaches the transformer. */
+void scr_webstream_controller_pull_done(ScrDyn *controller) {
+  if (controller->kind != SCR_DYN_HANDLE || controller->v.handle.tag != SCR_DYNH_WS_TCONTROLLER)
+    return;
+  WsTController *c = controller->v.handle.ptr;
+  WsTransform *t = c->stream;
+  if (!t->pull_pending) return;
+  t->pull_pending = false;
+  ws_queue_microtask(ws_pull_fulfilled, ws_retain(t->readable->controller));
+}
+
+/* Whether the stream has an outstanding read request, which a native
+ * transformer's next output chunk can satisfy. */
+bool scr_webstream_controller_has_request(ScrDyn *controller) {
+  if (controller->kind != SCR_DYN_HANDLE || controller->v.handle.tag != SCR_DYNH_WS_TCONTROLLER)
+    return false;
+  WsTController *c = controller->v.handle.ptr;
+  WsReadable *s = c->stream->readable;
+  WsRController *rc = s->controller;
+  return (s->reader && s->reader->requests) || rc->into_head;
+}
+
+/* The readable queue's size in the strategy's units: the queued chunk
+ * count for a strategy without a size function. */
+double scr_webstream_controller_queue_size(ScrDyn *controller) {
+  if (controller->kind != SCR_DYN_HANDLE || controller->v.handle.tag != SCR_DYNH_WS_TCONTROLLER)
+    return 0;
+  WsTController *c = controller->v.handle.ptr;
+  return c->stream->readable->controller->queue_total_size;
+}
+
+/* A native transformer's asynchronous failure: errors the stream the way a
+ * rejecting transform callback does (the readable rejects with `error` and
+ * the writable errors). */
+void scr_webstream_controller_fail(ScrDyn *controller, ScrDyn *error) {
+  if (controller->kind != SCR_DYN_HANDLE || controller->v.handle.tag != SCR_DYNH_WS_TCONTROLLER)
+    return;
+  ws_transform_error(((WsTController *)controller->v.handle.ptr)->stream, error);
 }
 
 /* The transform with the stream's native transformer: false with the
@@ -4974,11 +6258,9 @@ static ScrDyn *ws_text_encoder_construct(ScrDyn *const *args, size_t argc) {
 static ScrDyn *ws_text_decoder_construct(ScrDyn *const *args, size_t argc) {
   ScrDyn *label = argc > 0 && args[0]->kind != SCR_DYN_UNDEF ? args[0] : NULL;
   ScrDyn *options = argc > 1 && args[1]->kind != SCR_DYN_UNDEF ? args[1] : NULL;
-  double encoding = -1;
-  if (label) {
-    encoding = scr_text_decoder_encoding(label);
-    if (scr_exc_pending()) return NULL;
-  }
+  /* The arguments convert in order: the options dictionary before the label
+   * reaches the decoder that validates it, so a bad label with bad options
+   * reports the options. */
   bool fatal = false, ignore_bom = false;
   if (options) {
     if (!ws_validate_object(options, "options", true)) return NULL;
@@ -4991,14 +6273,10 @@ static ScrDyn *ws_text_decoder_construct(ScrDyn *const *args, size_t argc) {
     ignore_bom = scr_dyn_truthy(b);
     scr_dyn_release(b);
   }
-  if (encoding >= 0) {
-    ScrStr *name = scr_text_decoder_name(encoding);
-    char buf[160];
-    int n = snprintf(buf, sizeof buf, "TextDecoderStream for the '%.*s' encoding is not supported yet", (int)name->len,
-                     name->data);
-    scr_str_release(name);
-    scr_throw_error_msg_code(SCR_ERR_ERROR, buf, (size_t)n, "SC2020");
-    return NULL;
+  double encoding = -1;
+  if (label) {
+    encoding = scr_text_decoder_encoding(label);
+    if (scr_exc_pending()) return NULL;
   }
   ws_install();
   WsTextStream *t = ws_obj_new(sizeof *t, &ws_text_decoder_type);
@@ -5023,8 +6301,8 @@ static ScrDyn *ws_text_get(void *ptr, const char *key, size_t len) {
     scr_str_release(name);
     return value;
   }
-  if (ws_name(key, len, "readable")) return ws_stream_box(t->transform->readable);
-  if (ws_name(key, len, "writable")) return ws_writable_box(t->transform->writable);
+  if (ws_name(key, len, "readable")) return ws_transform_readable_box(t->transform);
+  if (ws_name(key, len, "writable")) return ws_transform_writable_box(t->transform);
   if (t->decoder && ws_name(key, len, "fatal")) return scr_dyn_new_bool(t->fatal);
   if (t->decoder && ws_name(key, len, "ignoreBOM")) return scr_dyn_new_bool(t->ignore_bom);
   ScrDyn *own = ws_own_get(ptr, key, len);
@@ -5040,10 +6318,12 @@ WS_MEMBER_INVOKE(ws_text)
 
 static const ScrDynHandleClass ws_text_encoder_class = {
     "TextEncoderStream", 0, ws_text_encoder_construct, ws_text_encoder_accessors, NULL, NULL, ws_text_method,
+    .no_own_properties = true,
 };
 
 static const ScrDynHandleClass ws_text_decoder_class = {
     "TextDecoderStream", 0, ws_text_decoder_construct, ws_text_decoder_accessors, NULL, NULL, ws_text_method,
+    .no_own_properties = true,
 };
 
 /* ── queuing strategies ────────────────────────────────────────────── */
@@ -5070,10 +6350,19 @@ static ScrDyn *ws_count_size(ScrClosure *closure, ScrDyn *const *args, size_t ar
   return scr_dyn_new_num(1);
 }
 
-/* (chunk) => chunk.byteLength */
+/* (chunk) => chunk.byteLength: a property read, which throws the way one on
+ * undefined or null does. */
 static ScrDyn *ws_byte_size(ScrClosure *closure, ScrDyn *const *args, size_t argc) {
   (void)closure;
-  return ws_get(ws_arg(args, argc, 0), "byteLength");
+  const ScrDyn *chunk = ws_arg(args, argc, 0);
+  if (chunk->kind == SCR_DYN_UNDEF || chunk->kind == SCR_DYN_NULL) {
+    char message[96];
+    int n = snprintf(message, sizeof message, "Cannot read properties of %s (reading 'byteLength')",
+                     chunk->kind == SCR_DYN_UNDEF ? "undefined" : "null");
+    scr_throw_error_msg(SCR_ERR_TYPE, message, (size_t)n);
+    return NULL;
+  }
+  return ws_get(chunk, "byteLength");
 }
 
 static SCR_TL ScrDyn *ws_size_functions[2];
@@ -5148,10 +6437,12 @@ static const ScrDynHandleAccessor ws_strategy_accessors[] = {{"highWaterMark", f
 
 static const ScrDynHandleClass ws_count_strategy_class = {
     "CountQueuingStrategy", 1, ws_count_strategy_construct, ws_strategy_accessors, NULL, NULL,
+    .no_own_properties = true,
 };
 
 static const ScrDynHandleClass ws_byte_strategy_class = {
     "ByteLengthQueuingStrategy", 1, ws_byte_strategy_construct, ws_strategy_accessors, NULL, NULL,
+    .no_own_properties = true,
 };
 
 /* ── installation and the compiler's entry points ─────────────────── */
@@ -5164,7 +6455,235 @@ static bool ws_set_noop(void *h, const char *key, size_t len, const ScrDyn *valu
   return false;
 }
 
-#define WS_OPS(NAME, CLS, RETAIN, RELEASE, INVOKE, GET, SET, METHODS, INVALID) \
+/* stream.isDestroyed / isErrored / isDisturbed / isReadable / isWritable
+ * over the web stream classes: Node's kIs* symbol getters. A
+ * ReadableStream answers kIsDisturbed, kIsErrored and kIsReadable (its
+ * state is "readable" until the close is processed or an error occurs), a
+ * WritableStream kIsErrored and kIsWritable, and a TransformStream — or a
+ * TextEncoderStream/TextDecoderStream, which are one — none of them: its
+ * readable and writable sides are separate streams, so the pair answers as
+ * an object that carries no booleans. Every web stream is a non-Node
+ * stream, so isDestroyed answers null, and the side a class does not have
+ * answers null too. The readers, controllers and strategies also answer
+ * the pair's values, as Node's property reads do for them. */
+static ScrDyn *ws_stream_predicate(void *h, ScrDynHandleTag tag, double which) {
+  int w = (int)which;
+  if (tag == SCR_DYNH_WS_READABLE) {
+    WsReadable *s = h;
+    switch (w) {
+      case 0: return scr_dyn_new_null();
+      case 1: return scr_dyn_new_bool(s->state == WS_STATE_ERRORED);
+      case 2: return scr_dyn_new_bool(s->disturbed);
+      case 3: return scr_dyn_new_bool(s->state == WS_STATE_READABLE);
+      default: return scr_dyn_new_null();
+    }
+  }
+  if (tag == SCR_DYNH_WS_WRITABLE) {
+    WsWritable *s = h;
+    switch (w) {
+      case 0: return scr_dyn_new_null();
+      case 1: return scr_dyn_new_bool(s->state == WS_W_ERRORED);
+      case 2: return scr_dyn_new_bool(false);
+      case 3: return scr_dyn_new_null();
+      default: return scr_dyn_new_bool(s->state == WS_W_WRITABLE);
+    }
+  }
+  switch (w) {
+    case 0:
+    case 3:
+    case 4: return scr_dyn_new_null();
+    default: return scr_dyn_new_bool(false);
+  }
+}
+
+
+/* ── util.inspect of the class instances ─────────────────────────────
+ * Node prints each instance as its class plus the fields its custom
+ * inspector reports: the stream's state, a reader's parked requests and
+ * closed promise, a writer's promises and desired size, the queuing
+ * strategies' high-water mark, and the stream a transform or text stream
+ * wraps on each side. A nested stream prints through its own view here. */
+
+static ScrDyn *ws_inspect_text(const char *text) {
+  /* scr_dyn_new_str retains the string it wraps, so the fresh string's own
+   * reference goes back here (otherwise every inspection of a stream
+   * leaks its state string). */
+  ScrStr *value = scr_str_new(text, strlen(text));
+  ScrDyn *boxed = scr_dyn_new_str(value);
+  scr_str_release(value);
+  return boxed;
+}
+
+static ScrDyn *ws_inspect_field(ScrDyn *view, const char *key, ScrDyn *value) {
+  if (value != NULL) scr_dyn_obj_set(view, key, strlen(key), value);
+  return view;
+}
+
+/* ReadableStream { locked, state, supportsBYOB } */
+static ScrDyn *ws_readable_inspect_view(void *h) {
+  WsReadable *s = h;
+  ScrDyn *view = scr_dyn_new_obj();
+  ws_inspect_field(view, "locked", scr_dyn_new_bool(ws_readable_locked(s)));
+  const char *state =
+      s->state == WS_STATE_CLOSED ? "closed" : s->state == WS_STATE_ERRORED ? "errored" : "readable";
+  ws_inspect_field(view, "state", ws_inspect_text(state));
+  ws_inspect_field(view, "supportsBYOB", scr_dyn_new_bool(s->controller != NULL && s->controller->bytes));
+  return view;
+}
+
+/* WritableStream { locked, state } */
+static ScrDyn *ws_writable_inspect_view(void *h) {
+  WsWritable *s = h;
+  ScrDyn *view = scr_dyn_new_obj();
+  ws_inspect_field(view, "locked", scr_dyn_new_bool(s->writer != NULL));
+  const char *state = s->state == WS_W_CLOSED     ? "closed"
+                      : s->state == WS_W_ERRORED  ? "errored"
+                      : s->state == WS_W_ERRORING ? "erroring"
+                                                  : "writable";
+  ws_inspect_field(view, "state", ws_inspect_text(state));
+  return view;
+}
+
+/* TransformStream { readable, writable, backpressure } */
+static ScrDyn *ws_transform_inspect_view(void *h) {
+  WsTransform *t = h;
+  ScrDyn *view = scr_dyn_new_obj();
+  ws_inspect_field(view, "readable", ws_transform_readable_box(t));
+  ws_inspect_field(view, "writable", ws_transform_writable_box(t));
+  ws_inspect_field(view, "backpressure", scr_dyn_new_bool(t->backpressure));
+  return view;
+}
+
+/* TextEncoderStream { encoding, readable, writable } and
+ * TextDecoderStream { encoding, fatal, ignoreBOM, readable, writable }. */
+static ScrDyn *ws_text_inspect_view(void *h) {
+  WsTextStream *t = h;
+  ScrDyn *view = scr_dyn_new_obj();
+  ScrDyn *encoding = ws_text_get(h, "encoding", 8);
+  if (encoding != NULL && scr_exc_pending()) {
+    scr_dyn_release(encoding);
+    encoding = NULL;
+  }
+  ws_inspect_field(view, "encoding", encoding);
+  if (t->decoder) {
+    ws_inspect_field(view, "fatal", scr_dyn_new_bool(t->fatal));
+    ws_inspect_field(view, "ignoreBOM", scr_dyn_new_bool(t->ignore_bom));
+  }
+  ws_inspect_field(view, "readable", ws_transform_readable_box(t->transform));
+  ws_inspect_field(view, "writable", ws_transform_writable_box(t->transform));
+  return view;
+}
+
+/* CountQueuingStrategy / ByteLengthQueuingStrategy { highWaterMark } */
+static ScrDyn *ws_strategy_inspect_view(void *h) {
+  WsStrategy *s = h;
+  ScrDyn *view = scr_dyn_new_obj();
+  ws_inspect_field(view, "highWaterMark", scr_dyn_new_num(s->high_water_mark));
+  return view;
+}
+
+/* ReadableStreamDefaultReader { stream, readRequests, close } */
+static ScrDyn *ws_reader_inspect_view(void *h) {
+  WsReader *r = h;
+  ScrDyn *view = scr_dyn_new_obj();
+  /* A released reader has no stream: Node prints `stream: undefined`. */
+  if (r->stream != NULL)
+    ws_inspect_field(view, "stream", ws_stream_box(r->stream));
+  else
+    ws_inspect_field(view, "stream", scr_dyn_retain(scr_dyn_undefined()));
+  ws_inspect_field(view, "readRequests", scr_dyn_new_num((double)r->requests));
+  ScrDyn *closed = ws_reader_get(h, "closed", 6);
+  if (closed != NULL && scr_exc_pending()) {
+    scr_dyn_release(closed);
+    closed = NULL;
+  }
+  ws_inspect_field(view, "close", closed);
+  return view;
+}
+
+/* WritableStreamDefaultWriter { stream, close, ready, desiredSize } */
+static ScrDyn *ws_writer_inspect_view(void *h) {
+  WsWriter *w = h;
+  if (w->stream == NULL) {
+    /* A released writer: its desiredSize getter throws, and Node's
+     * inspector lets that error out of util.inspect instead of printing
+     * the writer. */
+    ws_state_error(ws_writer_unbound);
+    return NULL;
+  }
+  ScrDyn *view = scr_dyn_new_obj();
+  ws_inspect_field(view, "stream", ws_writable_box(w->stream));
+  ScrDyn *close = ws_writer_get(h, "closed", 6);
+  if (close != NULL && scr_exc_pending()) {
+    scr_dyn_release(close);
+    close = NULL;
+  }
+  /* Reading `closed` and `ready` creates the writer's promises, and promise
+   * creation runs the program's async_hooks init callbacks synchronously. A
+   * callback can release this writer's lock, which detaches the stream; the
+   * getters below would then dereference it. Re-check the binding after each
+   * one, as Node's getters do. */
+  if (w->stream == NULL) {
+    if (close != NULL) scr_dyn_release(close);
+    scr_dyn_release(view);
+    ws_state_error(ws_writer_unbound);
+    return NULL;
+  }
+  ws_inspect_field(view, "close", close);
+  ScrDyn *ready = ws_writer_get(h, "ready", 5);
+  if (ready != NULL && scr_exc_pending()) {
+    scr_dyn_release(ready);
+    ready = NULL;
+  }
+  if (w->stream == NULL) {
+    if (ready != NULL) scr_dyn_release(ready);
+    scr_dyn_release(view);
+    ws_state_error(ws_writer_unbound);
+    return NULL;
+  }
+  ws_inspect_field(view, "ready", ready);
+  ws_inspect_field(view, "desiredSize", ws_writer_desired_size(w));
+  return view;
+}
+
+/* The expando properties a program set on the state's object: a handle's
+ * own properties beside the class's prototype members. Borrowed. */
+static ScrDyn *ws_own_props(void *h, ScrDynHandleTag tag) {
+  /* The queuing strategies' states are not WsObj states and keep no
+   * expando. */
+  if (tag == SCR_DYNH_WS_COUNT_STRATEGY || tag == SCR_DYNH_WS_BYTE_STRATEGY) return NULL;
+  return h ? ((WsObj *)h)->own : NULL;
+}
+
+/* The classes' accessor names for the generic member read: a Reflect.get
+ * with an explicit receiver answers these from the receiver and brand-checks
+ * it, whether or not the handle-class unit is linked. */
+#define WS_ATTR(NAME) SCR_DYN_HANDLE_NAME(NAME)
+static const ScrDynHandleName ws_readable_attrs[] = {WS_ATTR("locked"), {NULL, 0}};
+static const ScrDynHandleName ws_reader_attrs[] = {WS_ATTR("closed"), {NULL, 0}};
+static const ScrDynHandleName ws_rcontroller_attrs[] = {WS_ATTR("desiredSize"), {NULL, 0}};
+static const ScrDynHandleName ws_byob_controller_attrs[] = {WS_ATTR("byobRequest"),
+                                                            WS_ATTR("desiredSize"), {NULL, 0}};
+static const ScrDynHandleName ws_byob_request_attrs[] = {WS_ATTR("view"), {NULL, 0}};
+static const ScrDynHandleName ws_writable_attrs[] = {WS_ATTR("locked"), {NULL, 0}};
+static const ScrDynHandleName ws_writer_attrs[] = {WS_ATTR("closed"), WS_ATTR("desiredSize"),
+                                                   WS_ATTR("ready"), {NULL, 0}};
+static const ScrDynHandleName ws_wcontroller_attrs[] = {WS_ATTR("signal"), {NULL, 0}};
+static const ScrDynHandleName ws_transform_attrs[] = {WS_ATTR("readable"), WS_ATTR("writable"),
+                                                      {NULL, 0}};
+static const ScrDynHandleName ws_tcontroller_attrs[] = {WS_ATTR("desiredSize"), {NULL, 0}};
+static const ScrDynHandleName ws_text_encoder_attrs[] = {
+    WS_ATTR("encoding"), WS_ATTR("readable"), WS_ATTR("writable"), {NULL, 0}};
+static const ScrDynHandleName ws_text_decoder_attrs[] = {
+    WS_ATTR("encoding"), WS_ATTR("fatal"), WS_ATTR("ignoreBOM"), WS_ATTR("readable"),
+    WS_ATTR("writable"), {NULL, 0}};
+static const ScrDynHandleName ws_strategy_attrs[] = {WS_ATTR("highWaterMark"), WS_ATTR("size"),
+                                                     {NULL, 0}};
+/* Accessors that answer a rejected promise for an incompatible receiver. */
+static const ScrDynHandleName ws_reader_rejects[] = {WS_ATTR("closed"), {NULL, 0}};
+static const ScrDynHandleName ws_writer_rejects[] = {WS_ATTR("closed"), WS_ATTR("ready"), {NULL, 0}};
+
+#define WS_OPS(NAME, CLS, RETAIN, RELEASE, INVOKE, GET, SET, METHODS, INVALID, ATTR, REJECTS, INSPECT) \
   static const ScrDynHandleOps NAME = {                                           \
       .cls = CLS,                                                                 \
       .retain = RETAIN,                                                           \
@@ -5175,8 +6694,13 @@ static bool ws_set_noop(void *h, const char *key, size_t len, const ScrDyn *valu
       .json_empty_object = true,                                                  \
       .to_string_tag = CLS,                                                       \
       .methods = METHODS,                                                         \
+      .attributes = ATTR,                                                         \
+      .rejecting_names = REJECTS,                                                 \
       .invalid_this = INVALID,                                                    \
+      .inspect_view = INSPECT,                                                    \
       .rejected = ws_rejected_value,                                              \
+      .stream_predicate = ws_stream_predicate,                                    \
+      .own_props = ws_own_props,                                                  \
   }
 
 static const ScrDynHandleOps ws_readable_ops = {
@@ -5190,23 +6714,32 @@ static const ScrDynHandleOps ws_readable_ops = {
     .to_string_tag = "ReadableStream",
     .symbol_get = ws_readable_symbol_get,
     .methods = ws_readable_methods,
+    .attributes = ws_readable_attrs,
+    .inspect_view = ws_readable_inspect_view,
     .invalid_this = "Value of \"this\" must be of type ReadableStream",
     .rejected = ws_rejected_value,
+    .stream_predicate = ws_stream_predicate,
+    .own_props = ws_own_props,
 };
 
 WS_OPS(ws_reader_ops, "ReadableStreamDefaultReader", ws_retain, ws_release, ws_reader_invoke, ws_reader_get, ws_own_set, ws_reader_methods,
-       "Value of \"this\" must be of type ReadableStreamDefaultReader");
+       "Value of \"this\" must be of type ReadableStreamDefaultReader", ws_reader_attrs, ws_reader_rejects, ws_reader_inspect_view);
 WS_OPS(ws_rcontroller_ops, "ReadableStreamDefaultController", ws_retain, ws_release, ws_rcontroller_invoke, ws_rcontroller_get, ws_own_set, ws_rcontroller_methods,
-       "Value of \"this\" must be of type ReadableStreamDefaultController");
+       "Value of \"this\" must be of type ReadableStreamDefaultController", ws_rcontroller_attrs, NULL, NULL);
+WS_OPS(ws_byob_controller_ops, "ReadableByteStreamController", ws_retain, ws_release, ws_rcontroller_invoke, ws_byob_controller_get, ws_own_set,
+       ws_byob_controller_methods, "Value of \"this\" must be of type ReadableByteStreamController", ws_byob_controller_attrs, NULL, NULL);
+WS_OPS(ws_byob_reader_ops, "ReadableStreamBYOBReader", ws_retain, ws_release, ws_byob_reader_invoke, ws_byob_reader_get, ws_own_set,
+       ws_byob_reader_methods, "Value of \"this\" must be of type ReadableStreamBYOBReader", ws_reader_attrs, ws_reader_rejects, NULL);
+WS_OPS(ws_byob_request_ops, "ReadableStreamBYOBRequest", ws_retain, ws_release, ws_byob_request_invoke, ws_byob_request_get, ws_own_set,
+       ws_byob_request_methods, "Value of \"this\" must be of type ReadableStreamBYOBRequest", ws_byob_request_attrs, NULL, NULL);
 WS_OPS(ws_writable_ops, "WritableStream", ws_retain, ws_release, ws_writable_invoke, ws_writable_get, ws_own_set,
-       ws_writable_methods, "Value of \"this\" must be of type WritableStream");
+       ws_writable_methods, "Value of \"this\" must be of type WritableStream", ws_writable_attrs, NULL, ws_writable_inspect_view);
 WS_OPS(ws_writer_ops, "WritableStreamDefaultWriter", ws_retain, ws_release, ws_writer_invoke, ws_writer_get, ws_own_set,
-       ws_writer_methods, "Value of \"this\" must be of type WritableStreamDefaultWriter");
-WS_OPS(ws_wcontroller_ops, "WritableStreamDefaultController", ws_retain, ws_release, ws_wcontroller_invoke, ws_wcontroller_get, ws_own_set, ws_wcontroller_methods, "Value of \"this\" must be of type WritableStreamDefaultController");
+       ws_writer_methods, "Value of \"this\" must be of type WritableStreamDefaultWriter", ws_writer_attrs, ws_writer_rejects, ws_writer_inspect_view);
+WS_OPS(ws_wcontroller_ops, "WritableStreamDefaultController", ws_retain, ws_release, ws_wcontroller_invoke, ws_wcontroller_get, ws_own_set, ws_wcontroller_methods, "Value of \"this\" must be of type WritableStreamDefaultController", ws_wcontroller_attrs, NULL, NULL);
 WS_OPS(ws_transform_ops, "TransformStream", ws_retain, ws_release, ws_transform_invoke, ws_transform_get, ws_own_set, NULL,
-       "Value of \"this\" must be of type TransformStream");
-WS_OPS(ws_tcontroller_ops, "TransformStreamDefaultController", ws_retain, ws_release, ws_tcontroller_invoke, ws_tcontroller_get, ws_own_set, ws_tcontroller_methods, "Value of \"this\" must be of type TransformStreamDefaultController");
-/* TextEncoderStream and TextDecoderStream have no @@toStringTag. */
+       "Value of \"this\" must be of type TransformStream", ws_transform_attrs, NULL, ws_transform_inspect_view);
+WS_OPS(ws_tcontroller_ops, "TransformStreamDefaultController", ws_retain, ws_release, ws_tcontroller_invoke, ws_tcontroller_get, ws_own_set, ws_tcontroller_methods, "Value of \"this\" must be of type TransformStreamDefaultController", ws_tcontroller_attrs, NULL, NULL);/* TextEncoderStream and TextDecoderStream have no @@toStringTag. */
 static const ScrDynHandleOps ws_text_encoder_ops = {
     .cls = "TextEncoderStream",
     .retain = ws_retain,
@@ -5215,8 +6748,12 @@ static const ScrDynHandleOps ws_text_encoder_ops = {
     .get = ws_text_get,
     .set = ws_own_set,
     .json_empty_object = true,
+    .attributes = ws_text_encoder_attrs,
+    .inspect_view = ws_text_inspect_view,
     .invalid_this = "Value of \"this\" must be of type TextEncoderStream",
     .rejected = ws_rejected_value,
+    .stream_predicate = ws_stream_predicate,
+    .own_props = ws_own_props,
 };
 static const ScrDynHandleOps ws_text_decoder_ops = {
     .cls = "TextDecoderStream",
@@ -5226,18 +6763,115 @@ static const ScrDynHandleOps ws_text_decoder_ops = {
     .get = ws_text_get,
     .set = ws_own_set,
     .json_empty_object = true,
+    .attributes = ws_text_decoder_attrs,
+    .inspect_view = ws_text_inspect_view,
     .invalid_this = "Value of \"this\" must be of type TextDecoderStream",
     .rejected = ws_rejected_value,
+    .stream_predicate = ws_stream_predicate,
+    .own_props = ws_own_props,
 };
-WS_OPS(ws_count_strategy_ops, "CountQueuingStrategy", ws_strategy_retain, ws_strategy_release, ws_strategy_invoke, ws_strategy_get, ws_set_noop, NULL, "Value of \"this\" must be of type CountQueuingStrategy");
+WS_OPS(ws_count_strategy_ops, "CountQueuingStrategy", ws_strategy_retain, ws_strategy_release, ws_strategy_invoke, ws_strategy_get, ws_set_noop, NULL, "Value of \"this\" must be of type CountQueuingStrategy", ws_strategy_attrs, NULL, ws_strategy_inspect_view);
 WS_OPS(ws_byte_strategy_ops, "ByteLengthQueuingStrategy", ws_strategy_retain, ws_strategy_release, ws_strategy_invoke, ws_strategy_get, ws_set_noop, NULL,
-       "Value of \"this\" must be of type ByteLengthQueuingStrategy");
-
+       "Value of \"this\" must be of type ByteLengthQueuingStrategy", ws_strategy_attrs, NULL, ws_strategy_inspect_view);
 static SCR_TL bool ws_installed;
+
+/* Both are the stream unit's, and a program using web streams without it
+ * (no node:stream) links this object alone. ELF reads the weak references as
+ * 0 there; Mach-O refuses an undefined weak reference in an executable, so
+ * the Apple branch gives them weak definitions instead, and the stream unit's
+ * strong definitions replace them when it is linked. */
+#if defined(__APPLE__)
+__attribute__((weak)) ScrStream *(*scr_stream_web_pair_hook)(ScrDyn *value, double flags) = NULL;
+__attribute__((weak)) ScrStream *scr_stream_duplex_from_web(ScrDyn *pair, double flags) {
+  (void)pair;
+  (void)flags;
+  return NULL;
+}
+#else
+extern ScrStream *(*scr_stream_web_pair_hook)(ScrDyn *value, double flags) __attribute__((weak));
+extern ScrStream *scr_stream_duplex_from_web(ScrDyn *pair, double flags) __attribute__((weak));
+#endif
+/* duplexify.js reads a body's `writable` alone as a writable-only Duplex
+ * (Duplex.from over a lone web WritableStream): the hook answers that writer's
+ * adapter and the stream unit duplexifies it. Weak for the same reason, with
+ * a weak definition on Mach-O for the same reason as the two above. */
+#if defined(__APPLE__)
+__attribute__((weak)) ScrStream *scr_stream_writable_from_web(ScrDyn *web, double flags) {
+  (void)web;
+  (void)flags;
+  return NULL;
+}
+#else
+extern ScrStream *scr_stream_writable_from_web(ScrDyn *web, double flags) __attribute__((weak));
+#endif
+/* The stream unit marks the adapter's chunks as web values. The hook only
+ * runs when that unit is linked, and a web-streams-only program links this
+ * object without it, so the reference is weak; Mach-O refuses an undefined
+ * weak reference in an executable, so it gets a weak definition there. */
+#if defined(__APPLE__)
+__attribute__((weak)) void scr_stream_set_web_chunks(ScrStream *s, bool on) {
+  (void)s;
+  (void)on;
+}
+#else
+extern void scr_stream_set_web_chunks(ScrStream *s, bool on) __attribute__((weak));
+#endif
+
+static ScrStream *ws_stream_web_pair(ScrDyn *value, double flags) {
+  if (value == NULL) return NULL;
+  ScrDyn *view = NULL;
+  const ScrDyn *target = value;
+  if (value->kind == SCR_DYN_TYPED_REF) {
+    view = scr_dyn_typed_ref_materialize(value); /* +1 */
+    if (!view) return NULL;
+    target = view;
+  }
+  ScrDyn *readable = scr_dyn_obj_read(target, "readable", 8);
+  ScrDyn *writable = scr_dyn_obj_read(target, "writable", 8);
+  bool pair = readable != NULL && readable->kind == SCR_DYN_HANDLE &&
+              (readable->v.handle.tag == SCR_DYNH_WS_READABLE ||
+               readable->v.handle.tag == SCR_DYNH_WEB_STREAM) &&
+              writable != NULL && writable->kind == SCR_DYN_HANDLE &&
+              (writable->v.handle.tag == SCR_DYNH_WS_WRITABLE ||
+               writable->v.handle.tag == SCR_DYNH_WEB_WRITABLE);
+  /* A lone web WritableStream is the value itself: it has no `writable`
+   * member the way a TransformStream's pair does. */
+  bool self_writable = target->kind == SCR_DYN_HANDLE &&
+                       (target->v.handle.tag == SCR_DYNH_WS_WRITABLE ||
+                        target->v.handle.tag == SCR_DYNH_WEB_WRITABLE);
+  bool has_readable = readable != NULL && readable->kind != SCR_DYN_UNDEF &&
+                      readable->kind != SCR_DYN_NULL;
+  if (readable) scr_dyn_release(readable);
+  if (writable) scr_dyn_release(writable);
+  /* Bit 16 is the compose tail: the stages before it hand a lone web
+   * WritableStream its chunks untouched, as the pipeline's stages do, where
+   * Duplex.from decodes them for its byte-mode writable. A pair keeps the
+   * flags it came with (its readable side must stay byte mode). */
+  int bits = (int)flags;
+  ScrStream *out = NULL;
+  if (!scr_exc_pending() && pair && scr_stream_duplex_from_web != NULL) {
+    out = scr_stream_duplex_from_web((ScrDyn *)target, (double)(bits & ~16));
+  } else if (!scr_exc_pending() && self_writable && !has_readable &&
+             scr_stream_writable_from_web != NULL) {
+    double wflags =
+        bits == 0 ? 0 : (double)(((bits & 16) != 0 ? (bits & ~16) | 2 : bits) | 8);
+    out = scr_stream_writable_from_web((ScrDyn *)target, wflags);
+    /* That adapter's flags name its options (bit 2 object mode, bit 4
+     * decodeStrings), so a pipeline or compose stage — any flagged body —
+     * keeps its web chunks here: a null a stage enqueued is a value its write
+     * carries, where Duplex.from's body (no flags) keeps node's null-write
+     * error. */
+    if (out != NULL && bits != 0 && scr_stream_set_web_chunks != NULL)
+      scr_stream_set_web_chunks(out, true);
+  }
+  if (view) scr_dyn_release(view);
+  return out;
+}
 
 static void ws_install(void) {
   if (ws_installed) return;
   ws_installed = true;
+  if (&scr_stream_web_pair_hook != NULL) scr_stream_web_pair_hook = ws_stream_web_pair;
   /* Symbol.asyncIterator, which the streams answer async iteration by
    * (scr_dyn_iterable_kind, for await). */
   ScrStr *name = scr_str_new("asyncIterator", 13);
@@ -5247,6 +6881,9 @@ static void ws_install(void) {
   scr_dyn_handle_class_install(SCR_DYNH_WS_READABLE, &ws_readable_ops, &ws_readable_class);
   scr_dyn_handle_class_install(SCR_DYNH_WS_READER, &ws_reader_ops, &ws_reader_class);
   scr_dyn_handle_class_install(SCR_DYNH_WS_RCONTROLLER, &ws_rcontroller_ops, &ws_rcontroller_class);
+  scr_dyn_handle_class_install(SCR_DYNH_WS_BYOB_CONTROLLER, &ws_byob_controller_ops, &ws_byob_controller_class);
+  scr_dyn_handle_class_install(SCR_DYNH_WS_BYOB_READER, &ws_byob_reader_ops, &ws_byob_reader_class);
+  scr_dyn_handle_class_install(SCR_DYNH_WS_BYOB_REQUEST, &ws_byob_request_ops, &ws_byob_request_class);
   scr_dyn_handle_class_install(SCR_DYNH_WS_COUNT_STRATEGY, &ws_count_strategy_ops, &ws_count_strategy_class);
   scr_dyn_handle_class_install(SCR_DYNH_WS_BYTE_STRATEGY, &ws_byte_strategy_ops, &ws_byte_strategy_class);
   scr_dyn_handle_class_install(SCR_DYNH_WS_WRITABLE, &ws_writable_ops, &ws_writable_class);
@@ -5273,6 +6910,7 @@ static ScrDynHandleTag ws_class_tag(double kind) {
       SCR_DYNH_WS_COUNT_STRATEGY, SCR_DYNH_WS_BYTE_STRATEGY, SCR_DYNH_WS_WRITABLE,
       SCR_DYNH_WS_WRITER,        SCR_DYNH_WS_WCONTROLLER,  SCR_DYNH_WS_TRANSFORM,
       SCR_DYNH_WS_TCONTROLLER,   SCR_DYNH_WS_TEXT_ENCODER, SCR_DYNH_WS_TEXT_DECODER,
+      SCR_DYNH_WS_BYOB_CONTROLLER, SCR_DYNH_WS_BYOB_READER, SCR_DYNH_WS_BYOB_REQUEST,
   };
   int index = (int)kind;
   if (index < 0 || index >= (int)(sizeof tags / sizeof tags[0])) scr_trap("scriptc: unknown web stream class\n");
@@ -5293,7 +6931,13 @@ ScrDyn *scr_webstream_class(double kind) {
 bool scr_webstream_instanceof(ScrDyn *value, double kind) {
   ws_install();
   ScrDynHandleTag tag = ws_class_tag(kind);
-  if (value->kind == SCR_DYN_HANDLE) return scr_dyn_handle_class_tag_of(value) == tag;
+  if (value->kind == SCR_DYN_HANDLE) {
+    ScrDynHandleTag actual = scr_dyn_handle_class_tag_of(value);
+    // fetch's body streams are native ReadableStreams under the fetch tier
+    // (scr_fetch.c's WEB_STREAM), and Node answers true for them here.
+    if (tag == SCR_DYNH_WS_READABLE && actual == SCR_DYNH_WEB_STREAM) return true;
+    return actual == tag;
+  }
   if (value->kind != SCR_DYN_OBJ && value->kind != SCR_DYN_ARR && value->kind != SCR_DYN_FUNC) return false;
   ScrDyn *prototype = scr_dyn_handle_class_prototype(tag);
   bool found = false;
@@ -5311,4 +6955,121 @@ bool scr_webstream_instanceof(ScrDyn *value, double kind) {
   if (scr_exc_pending()) scr_exc_clear();
   scr_dyn_release(prototype);
   return found;
+}
+
+/* `ReadableStream.from(iterable)` (webstream.from): the class's static for
+ * a call site the compiler lowers directly, so the class value's member
+ * lookup is not needed. The iterable is borrowed. */
+ScrDyn *scr_webstream_from(ScrDyn *iterable) {
+  ws_install();
+  return ws_readable_from(iterable);
+}
+
+/* ── a native source as a type: "bytes" stream ──────────────────────
+ * Node's file streams are byte streams: a reader may hand the stream a view
+ * of its own (a BYOB reader), and the controller's auto-allocated reads park
+ * a destination view too. The default-type adapter above enqueues whole
+ * chunks; this one writes each chunk into the pending read's destination and
+ * answers through the BYOB request, which is what a bytes controller's pull
+ * waits for. EOF closes the stream once its queued bytes drain. */
+static void ws_bytes_over_chunk(void *ctx, ScrDyn *value) {
+  WsOver *o = ctx;
+  WsRController *c = ws_over_controller(o);
+  if (c) {
+    WsPullInto *d = c->into_head;
+    ScrBytes *bytes = scr_dyn_bytes_is(value, SCR_BYTES_U8)
+                          ? scr_dyn_bytes_unbox(value) /* +1 */
+                          : NULL;
+    if (bytes != NULL && d != NULL && c->byob != NULL) {
+      /* The read's view is filled where its fill stopped and answered
+       * through the BYOB request, whose respond advances the fill and
+       * commits the read; the adapter must not advance it itself. The
+       * source was asked for no more than the view holds, so the chunk
+       * fits whole. */
+      size_t take = ws_pull_into_remaining(d);
+      if (take > (size_t)scr_bytes_byte_len(bytes)) take = (size_t)scr_bytes_byte_len(bytes);
+      if (take > 0) {
+        ws_copy_bytes(d->view, d->filled, bytes, 0, take);
+        ScrDyn *count = scr_dyn_new_num((double)take);
+        ScrDyn *answer = ws_byob_respond(c->byob, count);
+        scr_dyn_release(count);
+        if (answer) scr_dyn_release(answer);
+      } else {
+        /* A chunk that fits nowhere (an empty one, or a filled read): the
+         * next pull takes it. */
+        ws_pull_fulfilled(c, NULL);
+      }
+    } else if (bytes != NULL && d == NULL) {
+      /* No parked destination: queue the bytes as a chunk, as the
+       * default-type adapter does. */
+      if (ws_rcontroller_enqueue(c, value)) ws_pull_fulfilled(c, NULL);
+      else {
+        ScrDyn *error = ws_take_pending();
+        ws_rcontroller_error(c, error);
+        scr_dyn_release(error);
+      }
+    }
+    scr_bytes_release(bytes);
+    /* The parked read is answered: let the controller start the next pull
+     * (a read issued meanwhile waits in pull_again for exactly this). */
+    ws_pull_fulfilled(c, NULL);
+  }
+  ws_release(o);
+}
+
+static void ws_bytes_over_close(void *ctx) {
+  WsOver *o = ctx;
+  WsRController *c = ws_over_controller(o);
+  if (c) {
+    ws_bytes_close(c, false); /* a source's EOF inside a reaction */
+    ws_pull_fulfilled(c, NULL);
+  }
+  ws_release(o);
+}
+
+static void ws_bytes_over_error(void *ctx, ScrDyn *reason) {
+  WsOver *o = ctx;
+  WsRController *c = ws_over_controller(o);
+  if (c) ws_rcontroller_error(c, reason ? reason : scr_dyn_undefined());
+  ws_release(o);
+}
+
+static const ScrFetchReadSink ws_bytes_over_sink = {ws_bytes_over_chunk, ws_bytes_over_close,
+                                                    ws_bytes_over_error};
+
+static ScrDyn *ws_bytes_over_pull(void *ctx, WsRController *c) {
+  WsOver *o = ctx;
+  /* Ask the source for no more than the pending read's view still needs,
+   * so a view smaller than a whole chunk does not discard the rest. */
+  if (o->source->set_read_limit) {
+    WsPullInto *d = c->into_head;
+    o->source->set_read_limit(o->ctx, d ? ws_pull_into_remaining(d) : 0);
+  }
+  if (!o->source->read_into(o->ctx, &ws_bytes_over_sink, ws_retain(o))) {
+    ws_release(o);
+    return NULL;
+  }
+  return WS_PARKED;
+}
+
+static ScrPromise *ws_bytes_over_cancel(void *ctx, WsRController *c, ScrDyn *reason) {
+  (void)c;
+  WsOver *o = ctx;
+  return o->source->cancel(o->ctx, reason);
+}
+
+static const WsSourceOps ws_bytes_over_source_ops = {ws_bytes_over_pull, ws_bytes_over_cancel};
+
+ScrDyn *scr_webstream_bytes_over(const ScrWebStreamSource *source, void *ctx) {
+  ws_install();
+  WsOver *o = ws_obj_new(sizeof *o, &ws_over_type);
+  o->source = source;
+  o->ctx = ctx;
+  WsReadable *s = ws_readable_create_native(&ws_bytes_over_source_ops, o, 0, 0, true);
+  /* Node's auto-allocated byte reads are 16 KiB (its file stream's chunk). */
+  if (s->controller) s->controller->auto_allocate = 16384;
+  o->stream = ws_readable_retain(s);
+  ScrDyn *box = ws_stream_box(s);
+  ws_readable_release(s);
+  return box;
 }

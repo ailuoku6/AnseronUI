@@ -171,7 +171,14 @@ typedef struct ScrArrExt {
    * results of one exec or matchAll call share (SCR_DYNH_MATCH_SOURCE,
    * scr_regex.c), and match_index is the result's UTF-16 start index. */
   struct ScrDyn *metadata;
+  /* Object.setPrototypeOf's prototype this array owns (NULL: none; a
+   * null-kind value: the null prototype). The collector visits it with the
+   * array's other children, and the teardown releases it. */
+  struct ScrDyn *prototype;
   double match_index;
+  /* match_index is the result's UTF-16 start index even when the result
+   * carries no match source (a result whose captures are all unread). */
+  bool match_index_valid;
   /* The element ops of an array whose ops have no registry id
    * (SCR_ARR_OPS_OVERFLOW). */
   const ScrArrOps *ops;
@@ -181,6 +188,11 @@ typedef struct ScrArrExt {
   /* Some slot may hold SCR_ARR_FOREIGN; release and copies walk the states
    * for their payloads only then. */
   bool foreign;
+  /* A traced Array subclass whose element type is an array the program
+   * never made cycle-capable: its rows carry no collector header, so the
+   * instance's trace leaves them to the teardown instead of handing them to
+   * the collector as objects. */
+  bool untraced_rows;
 } ScrArrExt;
 
 /* A program class that extends Array. Its instances are emitted structs
@@ -202,6 +214,10 @@ typedef struct ScrArrClass {
    * and flatMap, and Array.of / Array.from called on the class. NULL when
    * the class's constructor cannot take that argument. */
   ScrArr *(*species)(double length, bool with_length);
+  /* The names of the methods and accessors the class declares (immortal
+   * strings), which `in` answers on an instance as its prototype's. */
+  size_t member_count;
+  ScrStr *const *members;
 } ScrArrClass;
 /* The LLVM backend mirrors ScrArr as %ScrArr: its inline retain/release read
  * `cyc` (field 4, i8) to decide mark-live / candidate buffering exactly like
@@ -258,10 +274,28 @@ bool scr_arr_is_frozen(const ScrArr *a);
  * `op` makes to a frozen array of length `len`, or answers false when the
  * operation writes nothing. op: 0 index write (x = index), 1 push (y =
  * argument count), 2 pop, 3 length write, 4 unshift (y = argument count),
- * 5 delete (x = index), 6 shift, 7 reverse or sort, 8 fill (x = start, y =
- * end), 9 copyWithin (x = target, y = start, z = end), 10 splice (x =
- * start, y = delete count, z = item count). */
+ * 5 delete (x = index), 6 shift, 7 reverse, 8 fill (x = start, y = end),
+ * 9 copyWithin (x = target, y = start, z = end), 10 splice (x = start, y =
+ * delete count, z = item count), 11 default (no comparator) sort. */
 bool scr_array_frozen_error(int op, size_t len, double x, double y, double z);
+/* How the immutable-array guard's operation ends. */
+enum {
+  /* The operation must run (the array is not immutable, or its writes
+   * happen outside the guard's walk). */
+  SCR_FROZEN_RUN = 0,
+  /* The operation threw Node's TypeError. */
+  SCR_FROZEN_THREW = 1,
+  /* The operation writes nothing (Node returns the receiver): the caller
+   * must not run the mutating helper, which would rebuild the storage of
+   * an array that stays as it is. */
+  SCR_FROZEN_NOOP = 2,
+};
+/* The same walk for an emitted guard that has the array: it follows the
+ * elements the array actually holds (a hole is absent) and answers
+ * SCR_FROZEN_NOOP where the operation writes nothing. `a` may be NULL when
+ * the caller has no array (scr_array_frozen_error): presence is then
+ * unknown and every index counts as holding a value. */
+int scr_array_frozen_guard(int op, const ScrArr *a, size_t len, double x, double y, double z);
 /* Node's TypeErrors for a write that a non-extensible or sealed array
  * refuses: adding the element at `index`, or deleting it. */
 void scr_array_not_extensible_error(double index);
@@ -382,7 +416,7 @@ static inline void scr_arr_need_states(ScrArr *a) {
 }
 /* A CREF slot's pointer, and the slot of a pointer (NULL or a compact
  * instance below 32 GiB). */
-static inline uint64_t scr_cref_decode(uint32_t ref) { return (uint64_t)ref << 3; }
+static inline uint64_t scr_cref_decode(uint32_t ref) { return scr_compact_ref_address(ref); }
 static inline uint32_t scr_cref_encode(uint64_t slot) { return (uint32_t)(slot >> 3); }
 
 /* The bits of `d` as a slot, and back. */
@@ -659,8 +693,9 @@ double scr_math_min_arr(ScrArr *a);
 double scr_math_hypot_arr(ScrArr *a);
 /* The scalar Math statics (scr_lib.c): min/max are the ECMA two-argument
  * folds (NaN poisons; max prefers +0, min prefers -0 — NOT C's fmin/fmax);
- * random is a uniform [0,1) double at 53-bit granularity from
- * arc4random_buf (SEMANTICS.md 62: Node's distribution, not its sequence). */
+ * random is a uniform [0,1) double at 53-bit granularity from a per-thread
+ * xorshift128+ seeded once from arc4random_buf (Node's distribution, not its
+ * sequence; not a cryptographic source, as in Node). */
 double scr_math_min(double a, double b);
 double scr_math_round(double x);
 double scr_math_pow(double base, double exponent);
@@ -849,9 +884,29 @@ bool scr_arr_includes_ref(ScrArr *a, void *v);
  * verbatim — with sep between. f64/bool/str element kinds only (the
  * compiler rejects the rest). Borrows both args; returns +1. */
 ScrStr *scr_arr_join(ScrArr *a, ScrStr *sep);
+/* join(sep) where the compiler knows the elements are strings
+ * (scr_arr_join_str.c, an optional unit): a hole-free string array is sized
+ * and copied in two passes, and every other array goes to scr_arr_join.
+ * Borrows both args; returns +1. */
+ScrStr *scr_arr_join_str(ScrArr *a, ScrStr *sep);
 /* String.raw over the raw literals and pre-stringified substitutions
  * (both SCR_ELEM_STR): the spec's interleave — extra substitutions drop,
  * missing ones skip. Borrows both; +1 result; never throws. */
 ScrStr *scr_str_raw(ScrArr *raw, ScrArr *subs);
+
+/* Marks an element kind whose arrays the program can give a prototype: such
+ * arrays carry the collector header, so a prototype whose closure captures
+ * the array is a cycle the collector can reclaim. Called from the compiled
+ * entry at startup, once per kind the program prototypes. */
+void scr_arr_force_cyclic_kind(double kind);
+
+/* The prototype Object.setPrototypeOf installed on this array (+1), or NULL
+ * when none was: *present tells an absent override from a null-prototype
+ * one. It lives in the array's own out-of-line storage, so the reference is
+ * the array's — traced with it and released with it, never an external table
+ * and never a JavaScript property. */
+ScrDyn *scr_arr_prototype_override(ScrArr *a, bool *present);
+/* Installs the override (borrowed; NULL installs the null prototype). */
+void scr_arr_set_prototype_override(ScrArr *a, ScrDyn *prototype);
 
 #endif /* SCR_ARRAY_H */

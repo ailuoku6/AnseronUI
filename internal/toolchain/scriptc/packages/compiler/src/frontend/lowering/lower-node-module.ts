@@ -15,9 +15,11 @@ import {
   BOOL,
   DYN,
   F64,
+  isUnitType,
   type IrExpr,
   type IrStmt,
   type IrType,
+  type SrcLoc,
   NULL_T,
   STRING,
   UNDEFINED_T,
@@ -25,6 +27,8 @@ import {
   arrayOf,
 } from "../../ir/ir.js";
 import { boolLit, numLit, strLit, varRef } from "../../ir/build.js";
+import { withoutParenthesesTypeWrappers } from "../outer-expressions.js";
+import { dynUndefinedExpr } from "../../ir/build.js";
 
 const MODULE_FIELDS = new Set([
   "children",
@@ -192,13 +196,114 @@ export function isNodeModuleValue(lowerer: Lowerer, node: ts.Expression): boolea
   return isCjsModuleGlobal(lowerer, node) || nodeModuleType(lowerer, node);
 }
 
+/** Whether `node`'s value is a CommonJS module object (or one or
+ * undefined/null: `require.main`, `module.parent`), by its type: the
+ * `Module` class the standard library declares, which is a number handle in
+ * typed storage. A number-typed node answers false on the type flags. */
+export function isNodeModuleHandle(lowerer: Lowerer, node: ts.Node): boolean {
+  return isNodeModuleType(
+    lowerer,
+    lowerer.checker.getNonNullableType(lowerer.checker.getTypeAtLocation(node)),
+  );
+}
+
+/** Whether `type` is the `Module` class the standard library declares. */
+export function isNodeModuleType(lowerer: Lowerer, type: ts.Type): boolean {
+  if ((type.flags & ts.TypeFlags.Object) === 0) return false;
+  const symbol = type.getSymbol();
+  return (
+    symbol !== undefined &&
+    (ts.symbolName(symbol) === "Module" || ts.symbolName(symbol) === "ScriptcModule") &&
+    symbol.declarations.some((decl) => lowerer.isStdlibFile(ts.getSourceFileOfNode(decl)))
+  );
+}
+
 export function isRequireCacheExpr(lowerer: Lowerer, node: ts.Expression): boolean {
   if (!ts.isPropertyAccessExpression(node) || node.name.text !== "cache") return false;
   return cjsGlobal(lowerer, node.expression, "require");
 }
 
+/** `require.main`, `module.parent`, and `module.parent.parent`: a property
+ * path the module registry answers, even in a JS file whose implicit
+ * `module.exports` assignment leaves `module` typed as `any`. */
+/** Whether the program has a CommonJS entry module — Node's require.main.
+ * An ES-module entry has no CommonJS main, so `require.main` is undefined
+ * there even inside the CommonJS modules it imports. */
+function requireMainPresent(lowerer: Lowerer): boolean {
+  return !isNodeEsmFile(lowerer.entry, lowerer.program);
+}
+
+function isRequireMainExpr(lowerer: Lowerer, node: ts.Expression): boolean {
+  const value = withoutParenthesesTypeWrappers(node);
+  if (ts.isPropertyAccessExpression(value) && !value.questionDotToken && value.name.text === "main")
+    return cjsGlobal(lowerer, withoutParenthesesTypeWrappers(value.expression), "require");
+  return false;
+}
+
+/** `typeof <module value>` for the two spellings whose value the entry kind
+ * decides: `require.main` (parenthesized or not) and a const bound from it.
+ * A CommonJS entry always has a main module ("object"); an ES-module entry
+ * has none, so the value is undefined ("undefined"). Null for every other
+ * operand. */
+export function lowerModuleValueTypeof(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
+  const loc = locOf(node);
+  const answer = (): IrExpr => strLit(requireMainPresent(lowerer) ? "object" : "undefined", loc);
+  if (isRequireMainExpr(lowerer, node)) return answer();
+  const value = withoutParenthesesTypeWrappers(node);
+  if (!ts.isIdentifier(value)) return null;
+  const symbol = lowerer.checker.getSymbolAtLocation(value);
+  const decl = symbol?.valueDeclaration;
+  if (
+    decl === undefined ||
+    !ts.isVariableDeclaration(decl) ||
+    decl.initializer === undefined ||
+    !ts.isVariableDeclarationList(decl.parent) ||
+    (decl.parent.flags & ts.NodeFlags.Const) === 0
+  )
+    return null;
+  return isRequireMainExpr(lowerer, decl.initializer) ? answer() : null;
+}
+
+function moduleObjectExpression(lowerer: Lowerer, node: ts.Expression): boolean {
+  if (!ts.isPropertyAccessExpression(node) || node.questionDotToken) return false;
+  if (node.name.text === "main" && cjsGlobal(lowerer, node.expression, "require"))
+    return requireMainPresent(lowerer);
+  if (node.name.text !== "parent") return false;
+  return (
+    isCjsModuleGlobal(lowerer, node.expression) || moduleObjectExpression(lowerer, node.expression)
+  );
+}
+
 function nodeModuleType(lowerer: Lowerer, node: ts.Expression): boolean {
+  // `require.main` in an ES-module-entry program is undefined, so its
+  // declared module arm must not make `typeof` answer "object".
+  if (
+    ts.isPropertyAccessExpression(node) &&
+    node.name.text === "main" &&
+    !node.questionDotToken &&
+    cjsGlobal(lowerer, node.expression, "require") &&
+    !requireMainPresent(lowerer)
+  )
+    return false;
+  if (isRequireMainExpr(lowerer, node)) return requireMainPresent(lowerer);
+  if (moduleObjectExpression(lowerer, node)) return true;
   const type = lowerer.typeOf(node);
+  // `require.main` and `module.parent` are typed `ScriptcModule |
+  // undefined`; the module arm is what the value is when it is present, so
+  // the union answers through it (the member lowering narrows the arm).
+  if (type.isUnionType()) {
+    return ts
+      .constituentTypes(type)
+      .some(
+        (arm) =>
+          (arm.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) === 0 &&
+          nodeModuleTypeOf(lowerer, arm),
+      );
+  }
+  return nodeModuleTypeOf(lowerer, type);
+}
+
+function nodeModuleTypeOf(lowerer: Lowerer, type: ts.Type): boolean {
   const mapped = lowerer.mapTypeOf(type);
   const symbol = type.getSymbol();
   if (
@@ -359,13 +464,34 @@ export function lowerCjsTopLevelThis(lowerer: Lowerer, expr: ts.Expression): IrE
   return varRef(global.id, DYN, locOf(expr));
 }
 
+/** The declared type of the module member `node` names, which the checker
+ * keeps even where the site type is `any` (a JS file that assigns
+ * `module.exports`). */
+function declaredModuleMemberType(
+  lowerer: Lowerer,
+  node: ts.Expression,
+): IrType | null | undefined {
+  if (!ts.isPropertyAccessExpression(node)) return undefined;
+  const symbol = lowerer.checker.getSymbolAtLocation(node.name);
+  if (!symbol) return undefined;
+  const type = lowerer.checker.getTypeOfSymbolAtLocation(symbol, node);
+  return type ? lowerer.mapTypeOf(type) : undefined;
+}
+
 function optionalModule(
   lowerer: Lowerer,
   node: ts.Expression,
   raw: IrExpr,
   absent: "undefined" | "parent",
 ): IrExpr {
-  const target = lowerer.irTypeOf(node);
+  let target = lowerer.irTypeOf(node);
+  if (target.kind !== "union") {
+    // `module.exports = ...` in a JavaScript file leaves `module` typed as
+    // any while the ambient declaration still says the member is nullable;
+    // the union is what the value is, and the fields it serves need it.
+    const declared = declaredModuleMemberType(lowerer, node);
+    if (declared != null && declared.kind === "union") target = declared;
+  }
   if (target.kind !== "union") return raw;
   const loc = locOf(node);
   const slot = lowerer.declareHiddenLocal("%module", F64);
@@ -425,14 +551,122 @@ export function lowerRequireMainProperty(
   )
     return null;
   const entryId = lowerer.cjsModuleIdOf.get(lowerer.entry);
-  const raw = entryId === undefined ? numLit(-1, locOf(expr)) : numLit(entryId, locOf(expr));
+  const loc = locOf(expr);
+  // JavaScript types `require.main` as `any`: Node's Module object, the same
+  // one `module.children[i]` answers, so identity comparisons hold.
+  if (isAnyTyped(lowerer, expr) || isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)) {
+    if (entryId === undefined) return dynUndefined(loc);
+    return {
+      kind: "libCall",
+      fn: "module.dynObject",
+      args: [numLit(entryId, loc)],
+      type: DYN,
+      loc,
+    };
+  }
+  const raw = entryId === undefined ? numLit(-1, loc) : numLit(entryId, loc);
   return lowerer.maybeNarrow(optionalModule(lowerer, expr, raw, "undefined"), expr);
+}
+
+/** Whether the use of the CommonJS `module` identifier `expr` keeps the
+ * module object where its type is known: a member or element read, a
+ * comparison, `typeof`, a truthiness test, or a position that hands the
+ * value on with its type (an initializer, an assignment, a return, a
+ * literal's element, a logical or conditional operand, an argument for a
+ * parameter typed as the module). The value is a number handle there. Any
+ * other use (an argument for an untyped parameter, a string conversion, a
+ * template, an operator, `in`, a spread) would read that number where Node
+ * reads the object. A typed position that later hands the value to an
+ * untyped one is refused there (Lowerer.coerceIntoSlot). */
+function keepsModuleTyped(lowerer: Lowerer, expr: ts.Identifier): boolean {
+  let node: ts.Node = expr;
+  for (;;) {
+    const parent = node.parent;
+    if (parent === undefined) return true;
+    if (
+      ts.isParenthesizedExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isTypeAssertion(parent) ||
+      ts.isNonNullExpression(parent) ||
+      ts.isSatisfiesExpression(parent)
+    ) {
+      node = parent;
+      continue;
+    }
+    if (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent))
+      return parent.expression === node;
+    if (ts.isBinaryExpression(parent)) {
+      switch (parent.operatorToken.kind) {
+        case ts.SyntaxKind.EqualsEqualsEqualsToken:
+        case ts.SyntaxKind.ExclamationEqualsEqualsToken:
+        case ts.SyntaxKind.EqualsEqualsToken:
+        case ts.SyntaxKind.ExclamationEqualsToken:
+        case ts.SyntaxKind.AmpersandAmpersandToken:
+        case ts.SyntaxKind.BarBarToken:
+        case ts.SyntaxKind.QuestionQuestionToken:
+        case ts.SyntaxKind.CommaToken:
+          return true;
+        case ts.SyntaxKind.EqualsToken:
+          return parent.right === node;
+        default:
+          return false;
+      }
+    }
+    if (ts.isPrefixUnaryExpression(parent))
+      return parent.operator === ts.SyntaxKind.ExclamationToken;
+    if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) {
+      if (parent.expression === node) return true;
+      const contextual = lowerer.checker.getContextualType(node as ts.Expression);
+      return (
+        contextual !== undefined &&
+        isNodeModuleType(lowerer, lowerer.checker.getNonNullableType(contextual))
+      );
+    }
+    return (
+      ts.isTypeOfExpression(parent) ||
+      ts.isVoidExpression(parent) ||
+      ts.isConditionalExpression(parent) ||
+      ts.isIfStatement(parent) ||
+      ts.isWhileStatement(parent) ||
+      ts.isDoStatement(parent) ||
+      ts.isForStatement(parent) ||
+      ts.isVariableDeclaration(parent) ||
+      ts.isReturnStatement(parent) ||
+      ts.isArrowFunction(parent) ||
+      ts.isPropertyAssignment(parent) ||
+      ts.isShorthandPropertyAssignment(parent) ||
+      ts.isArrayLiteralExpression(parent) ||
+      ts.isExpressionStatement(parent)
+    );
+  }
+}
+
+/** The refusal of the CommonJS module object in an untyped position. */
+export function untypedModuleValueFence(lowerer: Lowerer, node: ts.Node): never {
+  lowerer.unsupported(
+    "SC1090",
+    node,
+    "the CommonJS 'module' object as a value in an untyped position (its members, typeof, and comparisons such as require.main === module lower; an untyped use would see a number where Node has the object)",
+  );
 }
 
 export function lowerNodeModuleIdentifier(lowerer: Lowerer, expr: ts.Identifier): IrExpr | null {
   if (!isCjsModuleGlobal(lowerer, expr)) return null;
   const ref = cjsModuleRef(lowerer, expr);
-  if (ref) return ref;
+  if (ref) {
+    // In JavaScript the identifier is itself a value (`child.parent ===
+    // module`, `module === require.main`), and Node compares objects: answer
+    // the checked-dynamic view of this module, the same object its children
+    // and `require.main` answer.
+    if (
+      (isAnyTyped(lowerer, expr) || isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)) &&
+      ref.type.kind === "f64"
+    ) {
+      return { kind: "libCall", fn: "module.dynObject", args: [ref], type: DYN, loc: locOf(expr) };
+    }
+    if (!keepsModuleTyped(lowerer, expr)) untypedModuleValueFence(lowerer, expr);
+    return ref;
+  }
   if (isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)) {
     lowerer.unsupported(
       "SC1090",
@@ -443,6 +677,29 @@ export function lowerNodeModuleIdentifier(lowerer: Lowerer, expr: ts.Identifier)
   lowerer.unsupported("SC1090", expr, "the CommonJS 'module' object in an ES module");
 }
 
+/** The single non-unit arm of a module-valued union (`require.main`,
+ * `module.parent`), or the type itself when it is not such a union. */
+function moduleArmOf(lowerer: Lowerer, type: IrType): IrType {
+  if (type.kind !== "union") return type;
+  const arms = lowerer.unions.get(type.unionId)?.arms.filter((arm) => !isUnitType(arm)) ?? [];
+  return arms.length === 1 ? arms[0]! : type;
+}
+
+/** Whether the checker gives this expression `any` (an untyped JavaScript
+ * position, where Node's object itself is the value). */
+function isAnyTyped(lowerer: Lowerer, node: ts.Expression): boolean {
+  return (lowerer.typeOf(node).flags & ts.TypeFlags.Any) !== 0;
+}
+
+/** The checked-dynamic undefined value, for a branch of a dynamic ternary. */
+function dynUndefined(loc: SrcLoc): IrExpr {
+  return { kind: "dynFrom", value: unitUndefined(loc), type: DYN, loc };
+}
+
+function unitUndefined(loc: SrcLoc): IrExpr {
+  return { kind: "unitLit", unit: "undefined", type: UNDEFINED_T, loc };
+}
+
 export function lowerNodeModuleProperty(
   lowerer: Lowerer,
   expr: ts.PropertyAccessExpression,
@@ -451,6 +708,13 @@ export function lowerNodeModuleProperty(
   if (!direct && !nodeModuleType(lowerer, expr.expression)) return null;
   if (expr.questionDotToken) return null;
   const member = expr.name.text;
+  if (member === "exports" && direct) {
+    // A module whose whole export a run-time write chooses: the read is the
+    // checked-dynamic slot that write filled (an empty object before it).
+    const slot = lowerer.cjsRuntimeWholeExportValueSlotOf(ts.getSourceFileOfNode(expr));
+    if (slot !== null && !moduleExportsAlwaysTruthy(lowerer, expr))
+      return { kind: "varRef", localId: slot.id, type: DYN, loc: locOf(expr) };
+  }
   if (member === "exports" && direct && moduleExportsAlwaysTruthy(lowerer, expr))
     return boolLit(true, locOf(expr));
   if (member === "exports" && direct) {
@@ -461,8 +725,15 @@ export function lowerNodeModuleProperty(
   let moduleRef = direct
     ? cjsModuleRef(lowerer, expr.expression)
     : lowerer.lowerExpr(expr.expression);
+  // A binding that holds a module view in checked-dynamic storage reads as
+  // the view itself: the checker's handle type must not narrow the read back
+  // to a number before the member is chosen.
+  if (moduleRef && moduleRef.kind === "dynCheck" && moduleRef.value.type.kind === "dyn")
+    moduleRef = moduleRef.value;
   if (moduleRef?.type.kind === "union") {
-    const present = lowerer.stripUndefinedArm(moduleRef.type);
+    // `module.parent` is `ScriptcModule | null | undefined`; the module arm
+    // is the only non-unit arm, and it is the one every field read wants.
+    const present = moduleArmOf(lowerer, moduleRef.type);
     const helper =
       present.kind === "f64"
         ? lowerer.narrowedArmHelper(moduleRef.type.unionId, present, locOf(expr.expression))
@@ -477,8 +748,35 @@ export function lowerNodeModuleProperty(
       };
     }
   }
+  if (moduleRef && moduleRef.type.kind === "dyn") {
+    // A JavaScript binding holds the checked-dynamic Module object (an alias
+    // of `module`, `require.main` or `module.children[i]`), so its members
+    // read from that object.
+    const memberLoc = locOf(expr);
+    return {
+      kind: "dynKeyGet",
+      value: moduleRef,
+      key: strLit(member, memberLoc),
+      type: DYN,
+      loc: memberLoc,
+    };
+  }
   if (!moduleRef || moduleRef.type.kind !== "f64") return null;
   const loc = locOf(expr);
+  // `exports` read off ANOTHER module's handle is that module's own exports
+  // object — what Node's Module view answers — so it lowers to the
+  // checked-dynamic value the registry holds, not to a static exports table.
+  // `require.cache[file].exports` and the module's own `module.exports`
+  // therefore name one object.
+  if (!direct && member === "exports") {
+    return {
+      kind: "dynKeyGet",
+      value: { kind: "libCall", fn: "module.dynObject", args: [moduleRef], type: DYN, loc },
+      key: strLit("exports", loc),
+      type: DYN,
+      loc,
+    };
+  }
   const call = (
     fn:
       | "module.filename"
@@ -500,16 +798,28 @@ export function lowerNodeModuleProperty(
     case "paths":
       return call("module.paths", arrayOf(STRING));
     case "children":
-      return call("module.children", arrayOf(F64));
+      // JavaScript reads the CommonJS `module` global as `{ exports }`, so
+      // the member is `any`: Node's array of Module objects as checked
+      // values, where `children[i].id` and identity comparisons answer what
+      // Node answers (the static handle array is for typed programs).
+      return isAnyTyped(lowerer, expr) || isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)
+        ? { kind: "libCall", fn: "module.dynChildren", args: [moduleRef], type: DYN, loc }
+        : call("module.children", arrayOf(F64));
     case "loaded":
       return call("module.loaded", BOOL);
     case "isPreloading":
       return boolLit(false, loc);
-    case "parent":
+    case "parent": {
+      if (isAnyTyped(lowerer, expr) || isCjsJsFile(ts.getSourceFileOfNode(expr), lowerer.program)) {
+        // The runtime keeps Node's two absent cases apart: the entry is
+        // `null` and a module with no CommonJS parent is `undefined`.
+        return { kind: "libCall", fn: "module.dynParent", args: [moduleRef], type: DYN, loc };
+      }
       return lowerer.maybeNarrow(
         optionalModule(lowerer, expr, call("module.parent", F64), "parent"),
         expr,
       );
+    }
     default:
       lowerer.noLowering(
         `module.${member}`,
@@ -517,6 +827,119 @@ export function lowerNodeModuleProperty(
         "the static CommonJS module surface is id, filename, path, paths, loaded, isPreloading, parent, children, exports, and require",
       );
   }
+}
+
+/** `require.extensions`: Node's loader table (node:module's
+ * Module._extensions), one shared null-prototype object whose three
+ * handlers are function values that refuse when called — a compiled
+ * program loads no module at run time. */
+export function lowerRequireExtensionsProperty(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (expr.questionDotToken || expr.name.text !== "extensions") return null;
+  if (!isCjsRequireGlobal(lowerer, expr.expression)) return null;
+  return { kind: "libCall", fn: "module.extensions", args: [], type: DYN, loc: locOf(expr) };
+}
+
+/** `typeof module.parent`: null (the CommonJS entry) and a module (a module
+ * required by CommonJS) both answer "object"; a module loaded by an ES-module
+ * entry has no CommonJS parent and answers "undefined". The registry's
+ * absent marker (-2) is the only one that renders "undefined". */
+export function lowerModuleParentTypeof(lowerer: Lowerer, node: ts.Expression): IrExpr | null {
+  if (!ts.isPropertyAccessExpression(node) || node.questionDotToken) return null;
+  if (node.name.text !== "parent" || !isCjsModuleGlobal(lowerer, node.expression)) return null;
+  const id = cjsModuleRef(lowerer, node.expression);
+  if (!id) return null;
+  const loc = locOf(node);
+  return {
+    kind: "ternary",
+    cond: {
+      kind: "bin",
+      op: "===",
+      left: { kind: "libCall", fn: "module.parent", args: [id], type: F64, loc },
+      right: numLit(-2, loc),
+      type: BOOL,
+      loc,
+    },
+    then: { kind: "strLit", value: "undefined", type: STRING, loc },
+    else_: { kind: "strLit", value: "object", type: STRING, loc },
+    type: STRING,
+    loc,
+  };
+}
+
+/** The module handle a require.cache read names: `module.cacheGet` answers
+ * the record's id, or -1 for a filename the cache does not hold. */
+function cacheViewHandleOf(lowerer: Lowerer, read: ts.ElementAccessExpression): IrExpr {
+  const key = lowerer.coerceInto(
+    read.argumentExpression,
+    lowerer.lowerExpr(read.argumentExpression),
+    STRING,
+  );
+  return { kind: "libCall", fn: "module.cacheGet", args: [key], type: F64, loc: locOf(read) };
+}
+
+/** The require.cache read `receiver` stands for: the read itself, or the
+ * initializer of a binding that holds one. */
+function cacheReadReceiverOf(
+  lowerer: Lowerer,
+  receiver: ts.Expression,
+): ts.ElementAccessExpression | null {
+  const direct = withoutParenthesesTypeWrappers(receiver);
+  const isCacheRead = (e: ts.Expression): e is ts.ElementAccessExpression =>
+    ts.isElementAccessExpression(e) &&
+    !e.questionDotToken &&
+    isRequireCacheExpr(lowerer, e.expression);
+  if (isCacheRead(direct)) return direct;
+  if (!ts.isIdentifier(direct)) return null;
+  let symbol = lowerer.checker.getSymbolAtLocation(direct);
+  if (symbol !== undefined && (symbol.flags & ts.SymbolFlags.Alias) !== 0)
+    symbol = lowerer.checker.getAliasedSymbol(symbol);
+  const decl = symbol ? symbol.declarations[0] : undefined;
+  if (decl === undefined || !ts.isVariableDeclaration(decl) || decl.initializer === undefined)
+    return null;
+  const init = withoutParenthesesTypeWrappers(decl.initializer);
+  return isCacheRead(init) ? init : null;
+}
+
+/** `require.cache[file].member` — and the same read through a binding that
+ * holds it: the Module view's live member, read from the registry, because
+ * Node's view IS the module's own object. `exports` is therefore the module's
+ * own exports object, the one its `module.exports` reads, so identity holds
+ * across the two. Null off the shape. */
+export function lowerModuleViewMember(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (expr.questionDotToken) return null;
+  // A private name is never a plain member read: it runs the declaring
+  // class's brand check, which throws Node's TypeError for a value that is
+  // not one of its instances.
+  if (ts.isPrivateIdentifier(expr.name)) return null;
+  const read = cacheReadReceiverOf(lowerer, expr.expression);
+  if (read === null) return null;
+  const loc = locOf(expr);
+  // A binding already holds the module the cache key picked: read it, and do
+  // not run the key expression again (its side effects happen once, and the
+  // module it picked then is the one this read answers).
+  const receiver = withoutParenthesesTypeWrappers(expr.expression);
+  const handle = ts.isIdentifier(receiver)
+    ? lowerer.coerceInto(receiver, lowerer.lowerExpr(receiver), F64)
+    : cacheViewHandleOf(lowerer, read);
+  return {
+    kind: "dynKeyGet",
+    value: {
+      kind: "libCall",
+      fn: "module.dynObjectOrAbsent",
+      args: [handle],
+      type: DYN,
+      loc,
+    },
+    key: strLit(expr.name.text, loc),
+    type: DYN,
+    loc,
+  };
 }
 
 export function lowerRequireCacheElement(
@@ -574,6 +997,21 @@ export function lowerRequireCacheKeys(
 
 function modulePropertyReceiver(lowerer: Lowerer, node: ts.Expression): boolean {
   return isNodeModuleValue(lowerer, node);
+}
+
+/** `require.cache` read as a VALUE — typeof, identity with Module._cache,
+ * storing it, `for..in` over it: the live cache object the runtime keeps (the
+ * same records the lookup, `in` and Object.keys lowerings walk). A program
+ * cannot change it (every write through require.cache is refused where it
+ * stands), so the object a program holds and the one the lookups read stay
+ * the same. `typeOfNode` answers `any` for the read, so its uses lower as
+ * checked-dynamic values. */
+export function lowerRequireCacheValue(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (expr.questionDotToken || !isRequireCacheExpr(lowerer, expr)) return null;
+  return { kind: "libCall", fn: "module.cacheObject", args: [], type: DYN, loc: locOf(expr) };
 }
 
 export function fenceNodeModuleMutation(
@@ -641,4 +1079,204 @@ export function fenceNodeModuleMutationCall(
     call,
     "module.paths is introspection-only in a fixed compiled graph; configure resolution at build time",
   );
+}
+
+/** True when `expr` evaluates to node:module's `Module` class value: the
+ * member read on the node:module namespace, directly or through a const
+ * binding initialized with it. */
+export function isModuleClassValue(lowerer: Lowerer, expr: ts.Expression): boolean {
+  const value = withoutParenthesesTypeWrappers(expr);
+  const moduleMember = (e: ts.Expression): boolean => {
+    if (!ts.isPropertyAccessExpression(e) || e.questionDotToken || e.name.text !== "Module")
+      return false;
+    const bi = lowerer.builtinMemberOf(e);
+    return bi !== null && bi.module === "module" && bi.member === "Module";
+  };
+  if (moduleMember(value)) return true;
+  if (!ts.isIdentifier(value)) return false;
+  const symbol = lowerer.checker.getSymbolAtLocation(value);
+  const decl = symbol?.valueDeclaration;
+  if (
+    decl === undefined ||
+    !ts.isVariableDeclaration(decl) ||
+    decl.initializer === undefined ||
+    !ts.isVariableDeclarationList(decl.parent) ||
+    (decl.parent.flags & ts.NodeFlags.Const) === 0
+  )
+    return false;
+  return moduleMember(withoutParenthesesTypeWrappers(decl.initializer));
+}
+
+/** A static member of node:module's `Module` class read as a value
+ * (`Module.isBuiltin`, `Module.builtinModules`): the class carries the
+ * module surface as statics, identical to the namespace's exports, so the
+ * read lowers through the same member tables. Null when the class value is
+ * not the receiver or the member has no value lowering (an internal such as
+ * `_cache` stays unrepresented). */
+/** The members node:module's `Module` class carries as statics that the
+ * compiled surface can answer. */
+const MODULE_CLASS_STATIC_NAMES: readonly string[] = [
+  "Module",
+  "builtinModules",
+  "constants",
+  "isBuiltin",
+  "syncBuiltinESMExports",
+  "enableCompileCache",
+  "flushCompileCache",
+  "getCompileCacheDir",
+  "findPackageJSON",
+  "createRequire",
+  "getSourceMapsSupport",
+  "setSourceMapsSupport",
+  "findSourceMap",
+  "SourceMap",
+  "register",
+  "registerHooks",
+  "runMain",
+  "stripTypeScriptTypes",
+];
+
+/** `value`, preceded by the receiver's own evaluation when the receiver is
+ * an awaited literal import (`(await import("node:module")).Module`), which
+ * the read does not lower: Node evaluates the await where the member is
+ * read, before the call's own arguments and the computed key. */
+export function withModuleClassReceiverLoad(
+  lowerer: Lowerer,
+  receiver: ts.Expression,
+  value: IrExpr,
+  loc: SrcLoc,
+): IrExpr {
+  const load = lowerer.builtinReceiverLoad(receiver, loc);
+  return load === null
+    ? value
+    : { kind: "seqExpr", stmts: [load], result: value, type: value.type, loc };
+}
+
+/** `Module[key]` with a runtime STRING key: the key is evaluated once and
+ * matched against the class's statics the compiled surface answers, so a
+ * computed name reads the same value its own spelling does; any other name
+ * reads the class value itself, which answers the constructor's own `name`,
+ * `length` and `prototype` and undefined for a name it lacks. Non-string
+ * keys keep the general element-read behavior (Node's ToPropertyKey would
+ * stringify them, which no static needs here). */
+export function lowerModuleClassDynamicStatic(
+  lowerer: Lowerer,
+  expr: ts.ElementAccessExpression,
+): IrExpr | null {
+  if (expr.questionDotToken !== undefined) return null;
+  if (!isModuleClassValue(lowerer, expr.expression)) return null;
+  if (lowerer.foldedStringKeyOf(expr.argumentExpression) !== null) return null;
+  const type = lowerer.mapTypeOf(lowerer.typeOf(expr.argumentExpression));
+  if (type === null || type.kind !== "string") return null;
+  const loc = locOf(expr);
+  const keyLocal = lowerer.declareHiddenLocal("%moduleStaticKey", STRING);
+  const classValue = lowerer.lowerBuiltinMemberDynValue("module", "Module", loc);
+  let chain: IrExpr =
+    classValue === null
+      ? dynUndefinedExpr(loc)
+      : {
+          kind: "dynKeyGet",
+          value: classValue,
+          key: varRef(keyLocal.id, STRING, loc),
+          type: DYN,
+          loc,
+        };
+  for (let i = MODULE_CLASS_STATIC_NAMES.length - 1; i >= 0; i--) {
+    const member = MODULE_CLASS_STATIC_NAMES[i]!;
+    const value = lowerer.lowerBuiltinMemberDynValue("module", member, loc);
+    if (value === null) continue;
+    chain = {
+      kind: "ternary",
+      cond: {
+        kind: "strEq",
+        negated: false,
+        left: varRef(keyLocal.id, STRING, loc),
+        right: { kind: "strLit", value: member, type: STRING, loc },
+        type: { kind: "bool" },
+        loc,
+      },
+      then: lowerer.coerceInto(expr, value, DYN),
+      else_: chain,
+      type: DYN,
+      loc,
+    };
+  }
+  const load = lowerer.builtinReceiverLoad(expr.expression, loc);
+  return {
+    kind: "seqExpr",
+    stmts: [
+      ...(load === null ? [] : [load]),
+      {
+        kind: "varDecl",
+        localId: keyLocal.id,
+        init: lowerer.coerceInto(
+          expr.argumentExpression,
+          lowerer.lowerExpr(expr.argumentExpression),
+          STRING,
+        ),
+        loc,
+      },
+    ],
+    result: chain,
+    type: DYN,
+    loc,
+  };
+}
+
+export function lowerModuleClassStatic(
+  lowerer: Lowerer,
+  expr: ts.PropertyAccessExpression,
+): IrExpr | null {
+  if (expr.questionDotToken) return null;
+  if (!isModuleClassValue(lowerer, expr.expression)) return null;
+  const value = lowerer.lowerBuiltinMemberDynValue("module", expr.name.text, locOf(expr));
+  return value === null
+    ? null
+    : withModuleClassReceiverLoad(lowerer, expr.expression, value, locOf(expr));
+}
+
+/** A call to a static of node:module's `Module` class (`Module.isBuiltin(
+ * "fs")`): the static is the module surface's own value, so the call runs
+ * the same callable the namespace export is. Null when the receiver is not
+ * the class value, the call spreads, or the member has no value lowering. */
+export function lowerModuleClassStaticCall(
+  lowerer: Lowerer,
+  call: ts.CallExpression,
+): IrExpr | null {
+  const callee = call.expression;
+  if (call.questionDotToken !== undefined) return null;
+  let member: string | null = null;
+  let receiver: ts.Expression;
+  if (ts.isPropertyAccessExpression(callee) && !callee.questionDotToken) {
+    member = callee.name.text;
+    receiver = callee.expression;
+  } else if (ts.isElementAccessExpression(callee) && callee.questionDotToken === undefined) {
+    member = lowerer.foldedStringKeyOf(callee.argumentExpression);
+    receiver = callee.expression;
+  } else {
+    return null;
+  }
+  if (member === null) return null;
+  if (!isModuleClassValue(lowerer, receiver)) return null;
+  if (call.arguments.nodes.some(ts.isSpreadElement)) return null;
+  const value = lowerer.lowerBuiltinMemberDynValue("module", member, locOf(callee));
+  if (value === null) return null;
+  const loc = locOf(call);
+  const args = call.arguments.nodes.map((arg) =>
+    lowerer.coerceInto(arg, lowerer.lowerExpr(arg), DYN),
+  );
+  const called: IrExpr = {
+    kind: "dynCall",
+    callee: value,
+    calleeName: ts.getTextOfNode(callee),
+    args,
+    type: DYN,
+    loc,
+  };
+  const result = lowerer.mapTypeOf(lowerer.typeOf(call));
+  const value_ =
+    result !== null && result.kind !== "dyn" ? lowerer.coerceToExpected(called, result) : called;
+  // The receiver evaluates before the call's own arguments: an awaited
+  // literal import does its microtask hop where the call stands.
+  return withModuleClassReceiverLoad(lowerer, receiver, value_, loc);
 }

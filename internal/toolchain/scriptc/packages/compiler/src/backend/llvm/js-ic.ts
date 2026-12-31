@@ -33,16 +33,29 @@
  *                v.typed_ref {ptr +16, type_key +40}.
  *   ScrJsIc      entries of 40 bytes {layout, target, holder,
  *                holder_layout, slot}; 168 bytes in all */
-import { BOOL, DYN, F64, STRING, type IrExpr, type IrFunction, type IrStmt } from "../../ir/ir.js";
+import { classCaseBranches, isClassCaseDispatch } from "../../ir/class-case.js";
+import {
+  BOOL,
+  DYN,
+  F64,
+  STRING,
+  type IrExpr,
+  type IrFunction,
+  type IrStmt,
+  type IrType,
+} from "../../ir/ir.js";
+import { CLASS_NORMALIZER } from "../../ir/function-references.js";
 import { inertValue } from "../../ir/js-groups.js";
-import { jsIcMethodSites, type JsIcSite } from "../../ir/js-ic.js";
+import { jsIcMethodSites, DYN_INDEX_FASTPATH, type JsIcSite } from "../../ir/js-ic.js";
+import { jsObjectModelFact } from "../../ir/runtime-features.js";
 import { mangleBorrowedFunction } from "../mangle.js";
 import { emitBorrowedInput } from "./borrowed-inputs.js";
 import { classFieldBase, classFieldIndex } from "./classes.js";
+import { DYN_INDEX_SET } from "./common.js";
 import { DYN_KIND } from "./dyn.js";
 import { dispatchesCall } from "./integer-clones.js";
 import type { ExprOf, LlValue, LlvmEmitterContext } from "./expr-context.js";
-import { JS_BITS } from "./jsval-encoding.js";
+import { JS_BITS, JS_TAGS } from "./jsval-encoding.js";
 import { emitGroupedGet, emitGroupedSet } from "./js-groups.js";
 import { jsImmediates } from "./jsval.js";
 
@@ -50,6 +63,12 @@ type Host = LlvmEmitterContext;
 
 /** Words of one ScrJsIc record. */
 export const JS_IC_WORDS = 21;
+
+/** The site's record address: the record itself, or in table mode its place
+ * in the per-thread table of the site's source file (emitter.jsIcPointer). */
+function sitePointer(host: Host): string {
+  return host.jsIcPointer(host.jsIcSite());
+}
 
 /** The cache site a call is, when it is emitted in a dynamic-tier function
  * of a 64-bit target. */
@@ -78,6 +97,15 @@ export function load(host: Host, type: string, base: string, offset: number): st
   const v = host.B.tmp();
   host.B.line(`${v} = load ${type}, ptr ${offset === 0 ? base : gep(host, base, offset)}`);
   return v;
+}
+
+/** The offset of an array's own length in its ScrDyn payload: the
+ * JavaScript object model build keeps `v.arr.length` one field past
+ * `v.arr.region` (+72), because a far element write or a length assignment
+ * can move it past the dense prefix `v.arr.len` (+16). A program that does
+ * not link that build reads the prefix field, which is then the length. */
+function arrLengthOffset(host: Host): number {
+  return jsObjectModelFact(host.runtimeFeatures) ? 72 : 16;
 }
 
 /** Branches to `yes` when the dyn cell `d` has kind `kind`. */
@@ -125,13 +153,187 @@ const LITERAL_PROBE: string =
   IC_WAYS_DEBUG === null ? "scr_js_store_probe" : "scr_js_literal_probe";
 const INLINE_PROTO = true;
 
-/** The address of slot `slot` of layout-mode object `d`. */
+/** The address of slot `slot` of layout-mode object `d`. The slot holds one
+ * jsval word (scr_dyn.h's layout slots), not a ScrDyn pointer. */
 function slotAt(host: Host, d: string, slot: string): string {
   const B = host.B;
   const slots = load(host, "ptr", d, 32);
   const address = B.tmp();
   B.line(`${address} = getelementptr inbounds ptr, ptr ${slots}, i64 ${slot}`);
   return address;
+}
+
+/** The cell pointer a cell-tagged jsval word holds. */
+function cellOf(host: Host, word: string): string {
+  const B = host.B;
+  const bits = B.tmp();
+  const address = B.tmp();
+  const cell = B.tmp();
+  B.line(`${bits} = ptrtoint ptr ${word} to i64`);
+  B.line(`${address} = and i64 ${bits}, ${JS_BITS.payloadMask}`);
+  B.line(`${cell} = inttoptr i64 ${address} to ptr`);
+  return cell;
+}
+
+/** A layout slot's word as an OWNED value of `type`. The slot holds a jsval
+ * (scr_dyn.h): an immediate owns nothing, a cell is retained, and a string
+ * or bigint word (which no store here writes) is boxed by the generic
+ * rising entry. On a 32-bit target the word is the cell pointer itself. */
+export function slotValue(host: Host, word: string, type: IrType): string {
+  const B = host.B;
+  const jsval = type.kind === "jsval";
+  if (!jsImmediates(host)) return host.retainFrame(word, type);
+  host.declare(`declare ptr @scr_dyn_new_num(double)`);
+  host.declare(`declare ptr @scr_dyn_slot_take(ptr)`);
+  const done = B.newLabel("slv.j");
+  const incoming: string[] = [];
+  const bits = B.tmp();
+  const isDouble = B.tmp();
+  B.line(`${bits} = ptrtoint ptr ${word} to i64`);
+  B.line(`${isDouble} = icmp ult i64 ${bits}, ${JS_BITS.limit}`);
+  const immediate = B.newLabel("slv.i");
+  const heap = B.newLabel("slv.h");
+  B.condBr(isDouble, immediate, heap);
+  B.startBlock(immediate);
+  if (jsval) {
+    // The slot's doubles are canonical, so the word is the result as is.
+    incoming.push(`[ ${word}, %${B.currentLabel()} ]`);
+  } else {
+    const d = B.tmp();
+    const cell = B.tmp();
+    B.line(`${d} = bitcast i64 ${bits} to double`);
+    B.line(`${cell} = call ptr @scr_dyn_new_num(double ${d})`);
+    incoming.push(`[ ${cell}, %${B.currentLabel()} ]`);
+  }
+  B.br(done);
+  B.startBlock(heap);
+  const tag = B.tmp();
+  const isCell = B.tmp();
+  B.line(`${tag} = lshr i64 ${bits}, 48`);
+  B.line(`${isCell} = icmp eq i64 ${tag}, ${JS_TAGS.cell}`);
+  const cellBlock = B.newLabel("slv.c");
+  const otherBlock = B.newLabel("slv.o");
+  B.condBr(isCell, cellBlock, otherBlock);
+  B.startBlock(cellBlock);
+  {
+    const held = host.retainFrame(cellOf(host, word), DYN);
+    incoming.push(`[ ${jsval ? cellWord(host, held) : held}, %${B.currentLabel()} ]`);
+  }
+  B.br(done);
+  B.startBlock(otherBlock);
+  {
+    // undefined, null, false and true own nothing; a string or bigint word
+    // needs a box, which the rising entry retains.
+    const special = B.tmp();
+    B.line(`${special} = icmp ult i64 ${tag}, ${JS_TAGS.cell}`);
+    const keep = B.newLabel("slv.k");
+    const box = B.newLabel("slv.b");
+    B.condBr(special, keep, box);
+    B.startBlock(keep);
+    if (jsval) {
+      incoming.push(`[ ${word}, %${B.currentLabel()} ]`);
+    } else {
+      const cell = B.tmp();
+      B.line(`${cell} = call ptr @scr_dyn_slot_take(ptr ${word})`);
+      incoming.push(`[ ${cell}, %${B.currentLabel()} ]`);
+    }
+    B.br(done);
+    B.startBlock(box);
+    const boxed = B.tmp();
+    B.line(`${boxed} = call ptr @scr_dyn_slot_take(ptr ${word})`);
+    incoming.push(`[ ${jsval ? cellWord(host, boxed) : boxed}, %${B.currentLabel()} ]`);
+    B.br(done);
+  }
+  B.startBlock(done);
+  const out = B.tmp();
+  B.line(`${out} = phi ptr ${incoming.join(", ")}`);
+  return out;
+}
+
+/** Stores the jsval `word` (borrowed; the slot takes its own reference)
+ * into the layout slot at `address`, releasing the word it replaced. A
+ * double or primitive immediate is written directly — the common store
+ * allocates and calls nothing — and the rare heap word goes through
+ * scr_js_slot_put, which retains a cell or boxes a string or bigint. */
+export function slotStore(host: Host, address: string, word: string): void {
+  const B = host.B;
+  if (!jsImmediates(host)) {
+    // The word is a cell pointer: the runtime takes the reference.
+    host.declare(`declare void @scr_js_slot_put(ptr, ptr)`);
+    B.line(`call void @scr_js_slot_put(ptr ${address}, ptr ${word})`);
+    return;
+  }
+  const done = B.newLabel("sst.j");
+  const bits = B.tmp();
+  B.line(`${bits} = ptrtoint ptr ${word} to i64`);
+  const immediate = B.tmp();
+  B.line(`${immediate} = icmp ult i64 ${bits}, ${JS_BITS.limit}`);
+  const write = B.newLabel("sst.w");
+  const heap = B.newLabel("sst.h");
+  B.condBr(immediate, write, heap);
+  B.startBlock(heap);
+  {
+    // A cell word (a string or object the program read) is the common heap
+    // store: retain it and store the word, as the runtime would, without the
+    // call. Only a string or bigint *word* still needs the runtime's boxing.
+    const heapTag = B.tmp();
+    const heapCell = B.tmp();
+    B.line(`${heapTag} = lshr i64 ${bits}, 48`);
+    B.line(`${heapCell} = icmp eq i64 ${heapTag}, ${JS_TAGS.cell}`);
+    const cellStore = B.newLabel("sst.c");
+    const boxed = B.newLabel("sst.b");
+    B.condBr(heapCell, cellStore, boxed);
+    B.startBlock(cellStore);
+    host.declare(`declare ptr @scr_dyn_retain_v(ptr)`);
+    B.line(`call ptr @scr_dyn_retain_v(ptr ${cellOf(host, word)})`);
+    const held = B.tmp();
+    B.line(`${held} = load ptr, ptr ${address}`);
+    B.line(`store ptr ${word}, ptr ${address}`);
+    const heldBits = B.tmp();
+    const heldTag = B.tmp();
+    const heldCell = B.tmp();
+    B.line(`${heldBits} = ptrtoint ptr ${held} to i64`);
+    B.line(`${heldTag} = lshr i64 ${heldBits}, 48`);
+    B.line(`${heldCell} = icmp eq i64 ${heldTag}, ${JS_TAGS.cell}`);
+    const heldRelease = B.newLabel("sst.cr");
+    B.condBr(heldCell, heldRelease, done);
+    B.startBlock(heldRelease);
+    B.line(`call void @scr_dyn_release_v(ptr ${cellOf(host, held)})`);
+    B.br(done);
+    B.startBlock(boxed);
+    host.declare(`declare void @scr_js_slot_put(ptr, ptr)`);
+    B.line(`call void @scr_js_slot_put(ptr ${address}, ptr ${word})`);
+    B.br(done);
+  }
+  B.startBlock(write);
+  // Write first and release after: a release can run a cycle collection,
+  // and a slot that still referenced the value being released would be a
+  // dangling edge during that pass. An immediate owns nothing, so only a
+  // cell takes the release.
+  const old = B.tmp();
+  B.line(`${old} = load ptr, ptr ${address}`);
+  B.line(`store ptr ${word}, ptr ${address}`);
+  host.declare(`declare void @scr_dyn_release_v(ptr)`);
+  const oldBits = B.tmp();
+  const oldTag = B.tmp();
+  const oldCell = B.tmp();
+  B.line(`${oldBits} = ptrtoint ptr ${old} to i64`);
+  B.line(`${oldTag} = lshr i64 ${oldBits}, 48`);
+  B.line(`${oldCell} = icmp eq i64 ${oldTag}, ${JS_TAGS.cell}`);
+  const release = B.newLabel("sst.r");
+  B.condBr(oldCell, release, done);
+  B.startBlock(release);
+  B.line(`call void @scr_dyn_release_v(ptr ${cellOf(host, old)})`);
+  B.br(done);
+  B.startBlock(done);
+}
+
+/** Stores the dynamic value `cell` (borrowed) into the layout slot at
+ * `address`, releasing the word it replaced. */
+export function slotStoreCell(host: Host, address: string, cell: string): void {
+  const B = host.B;
+  host.declare(`declare void @scr_js_slot_put_dyn(ptr, ptr)`);
+  B.line(`call void @scr_js_slot_put_dyn(ptr ${address}, ptr ${cell})`);
 }
 
 /** The inline part of a load site, entered for an ordinary object `d`:
@@ -145,7 +347,7 @@ function inlineLoad(
   ic: string,
   ways: number,
   proto: boolean,
-  result: (cell: string) => string,
+  result: (word: string) => string,
   incoming: string[],
   join: string,
   miss: string,
@@ -178,8 +380,8 @@ function inlineLoad(
     B.condBr(own, ownLabel, protoLabel);
     const hit = (holder: string): void => {
       const slot = load(host, "i64", ic, base + 32);
-      const value = load(host, "ptr", slotAt(host, holder, slot), 0);
-      const out = result(value);
+      const word = load(host, "ptr", slotAt(host, holder, slot), 0);
+      const out = result(word);
       incoming.push(`[ ${out}, %${B.currentLabel()} ]`);
       B.br(join);
     };
@@ -408,16 +610,22 @@ function capsuleReads(host: Host, helper: IrFunction): CapsuleRead[] {
 
 /** A class table's branches in the order a receiver that matches none of
  * them reaches their guards: the statements of the body, with a
- * `dyn.classHash` switch replaced by its cases' branches. A capsule whose
+ * `dyn.classHash` switch replaced by its cases' branches and a class-case
+ * switch by the branches it was built from. A capsule whose
  * key is a branch's selects that case, whose guard is then true, so the
  * site can treat the branches as the chain they were lowered from. */
 function tableBranches(body: readonly IrStmt[]): readonly IrStmt[] {
-  if (!body.some(isClassHashSwitch)) return body;
+  if (!body.some((stmt) => isClassHashSwitch(stmt) || isClassCaseDispatch(stmt))) return body;
   const branches: IrStmt[] = [];
   for (const stmt of body) {
-    if (isClassHashSwitch(stmt))
-      for (const { body: caseBody } of stmt.cases) branches.push(...caseBody);
-    else branches.push(stmt);
+    // A class-case switch selects one of its branches by the receiver's
+    // key with the exact test each branch was guarded by.
+    if (isClassCaseDispatch(stmt)) branches.push(...classCaseBranches(stmt));
+    else if (isClassHashSwitch(stmt)) {
+      // A case of branches that can complete ends with a `break`.
+      for (const { body: caseBody } of stmt.cases)
+        for (const branch of caseBody) if (branch.kind !== "break") branches.push(branch);
+    } else branches.push(stmt);
   }
   return branches;
 }
@@ -425,7 +633,11 @@ function tableBranches(body: readonly IrStmt[]): readonly IrStmt[] {
 /** The switch the compiler builds over a generated class table's branches
  * (frontend/lowering/class-dynamic-dispatch.ts). */
 function isClassHashSwitch(stmt: IrStmt): stmt is IrStmt & { kind: "switch" } {
-  return stmt.kind === "switch" && stmt.disc.kind === "libCall" && stmt.disc.fn === "dyn.classHash";
+  return (
+    stmt.kind === "switch" &&
+    stmt.disc.kind === "libCall" &&
+    (stmt.disc.fn === "dyn.classHash" || stmt.disc.fn === "dyn.classValueHash")
+  );
 }
 
 /** `p = %dyn.class.normalize(p)`. */
@@ -486,7 +698,7 @@ function capsuleRead(
  * may rebox to; null when the normalization has another form. */
 function normalizationTargets(host: Host): Map<string, string[]> | null {
   const targets = new Map<string, string[]>();
-  const normalize = host.fnByName.get("%dyn.class.normalize");
+  const normalize = host.fnByName.get(CLASS_NORMALIZER);
   if (normalize === undefined) return targets;
   const value = normalize.params[0]?.localId;
   if (value === undefined) return null;
@@ -558,6 +770,7 @@ function inlineCapsuleLoad(
   host: Host,
   d: string,
   reads: readonly CapsuleRead[],
+  result: (cell: string) => string,
   incoming: string[],
   join: string,
   miss: string,
@@ -587,7 +800,7 @@ function inlineCapsuleLoad(
     const hit = B.newLabel("icc.hit");
     B.condBr(set, hit, miss);
     B.startBlock(hit);
-    incoming.push(`[ ${cell}, %${B.currentLabel()} ]`);
+    incoming.push(`[ ${result(cell)}, %${B.currentLabel()} ]`);
     B.br(join);
   });
 }
@@ -920,6 +1133,10 @@ export function emitJsIcCall(
       return emitSet(host, e, callee, site.key);
     case "keyed":
       return emitKeyed(host, e, callee);
+    case "keyedSet":
+      return emitKeyedSet(host, e, callee);
+    case "namedSet":
+      return emitNamedSet(host, e, callee, site.write);
   }
 }
 
@@ -931,7 +1148,7 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   const B = host.B;
   const receiver = emitBorrowedInput(host, e.args[0]!);
   const name = keyString(host, key, e);
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const object = B.newLabel("icg.obj");
   const probe = B.newLabel("icg.probe");
   const slow = B.newLabel("icg.slow");
@@ -944,7 +1161,7 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
     const other = B.newLabel("icg.other");
     kindIs(host, receiver.name, DYN_KIND.ARR, array, other);
     B.startBlock(array);
-    const len = load(host, "i64", receiver.name, 16);
+    const len = load(host, "i64", receiver.name, arrLengthOffset(host));
     const count = B.tmp();
     B.line(`${count} = uitofp i64 ${len} to double`);
     incoming.push(`[ ${numberResult(host, count, e)}, %${B.currentLabel()} ]`);
@@ -968,10 +1185,28 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   const other = reads.length > 0 ? B.newLabel("icg.other") : probe;
   kindIs(host, receiver.name, DYN_KIND.OBJ, object, other);
   B.startBlock(object);
-  inlineLoad(host, receiver.name, ic, INLINE_WAYS, INLINE_PROTO, (cell) => cell, hits, hit, probe);
+  inlineLoad(
+    host,
+    receiver.name,
+    ic,
+    INLINE_WAYS,
+    INLINE_PROTO,
+    (word) => slotValue(host, word, e.type),
+    hits,
+    hit,
+    probe,
+  );
   if (reads.length > 0) {
     B.startBlock(other);
-    inlineCapsuleLoad(host, receiver.name, reads, hits, hit, probe);
+    inlineCapsuleLoad(
+      host,
+      receiver.name,
+      reads,
+      (cell) => asResult(host, cell, e, false),
+      hits,
+      hit,
+      probe,
+    );
   }
   B.startBlock(probe);
   // The read's probe also answers keys the receiver's plain chain lacks.
@@ -984,18 +1219,21 @@ function emitGet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   B.line(`${probed} = call ptr @${probeFn}(ptr ${receiver.name}, ptr ${name}, ptr ${ic})`);
   const found = B.tmp();
   B.line(`${found} = icmp ne ptr ${probed}, null`);
-  const probeEnd = B.currentLabel();
-  B.condBr(found, hit, slow);
+  // Every inline hit and the probe's answer is converted to an owned value
+  // of the site's type here, so the hit's phi needs no ownership bit. The
+  // conversion reads the probe's cell, so it runs only once `found` holds.
+  const probeHit = B.newLabel("icg.h");
+  B.condBr(found, probeHit, slow);
+  B.startBlock(probeHit);
+  {
+    const out = asResult(host, probed, e, true);
+    hits.push(`[ ${out}, %${B.currentLabel()} ]`);
+  }
+  B.br(hit);
   B.startBlock(hit);
   const cell = B.tmp();
-  const owned = B.tmp();
-  const ownedIn = hits.map((h) => h.replace(/^\[ [^,]+,/, "[ false,"));
-  B.line(`${cell} = phi ptr ${[...hits, `[ ${probed}, %${probeEnd} ]`].join(", ")}`);
-  B.line(`${owned} = phi i1 ${[...ownedIn, `[ true, %${probeEnd} ]`].join(", ")}`);
-  {
-    const out = asResult(host, cell, e, owned);
-    incoming.push(`[ ${out}, %${B.currentLabel()} ]`);
-  }
+  B.line(`${cell} = phi ptr ${hits.join(", ")}`);
+  incoming.push(`[ ${cell}, %${B.currentLabel()} ]`);
   B.br(join);
   B.startBlock(slow);
   const result = helperCall(host, e, callee, [receiver]);
@@ -1029,18 +1267,45 @@ function numberResult(host: Host, d: string, e: IrExpr): string {
  * operand of `js.toDyn`. The word of a double is its bits with NaN
  * canonicalized, the same word the pass carries for it. */
 function storeWord(host: Host, value: IrExpr): string | null {
+  const B = host.B;
   if (value.kind === "libCall" && value.fn === "js.toDyn")
     return host.emitExpr(value.args[0]!).name;
+  // A static number or boolean boxed for the store (ir/jsval.ts's
+  // STATIC_SOURCES): its jsval word is built here, so the slot takes the
+  // immediate and nothing is boxed on the fast path.
+  if (value.kind !== "dynFrom" || value.liveRef !== undefined || value.fnName !== undefined)
+    return null;
+  const source = value.value;
+  if (source.type.kind === "f64") {
+    const d = host.emitExpr(source).name;
+    const bits = B.tmp();
+    const nan = B.tmp();
+    const canonical = B.tmp();
+    const word = B.tmp();
+    B.line(`${bits} = bitcast double ${d} to i64`);
+    B.line(`${nan} = fcmp uno double ${d}, ${d}`);
+    B.line(`${canonical} = select i1 ${nan}, i64 ${JS_BITS.canonicalNan}, i64 ${bits}`);
+    B.line(`${word} = inttoptr i64 ${canonical} to ptr`);
+    return word;
+  }
+  if (source.type.kind === "bool") {
+    const b = host.emitExpr(source).name;
+    const bits = B.tmp();
+    const word = B.tmp();
+    B.line(`${bits} = select i1 ${b}, i64 ${JS_BITS.true}, i64 ${JS_BITS.false}`);
+    B.line(`${word} = inttoptr i64 ${bits} to ptr`);
+    return word;
+  }
   return null;
 }
 
 function emitSet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string): LlValue {
   const B = host.B;
   const receiver = emitBorrowedInput(host, e.args[0]!);
-  // A value the jsval pass left as `js.toDyn(x)` is stored from the jsval
-  // itself: a number replaces the value of an unshared number cell in place
-  // instead of boxing a new one, and the generic path boxes it only where it
-  // must store a cell.
+  // A value the jsval pass left as `js.toDyn(x)`, or a static number or
+  // boolean, is stored from its jsval word (storeWord): the slot takes the
+  // immediate instead of a box, and the sites that need a cell (the probe,
+  // the helper) box it there.
   const stored = e.args[1]!;
   const word = storeWord(host, stored);
   const value = word === null ? emitBorrowedInput(host, stored) : null;
@@ -1051,7 +1316,7 @@ function emitSet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   const grouped = emitGroupedSet(host, e, callee, receiver, word, value);
   if (grouped !== null) return grouped;
   const name = keyString(host, key, e);
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const object = B.newLabel("ics.obj");
   const probe = B.newLabel("ics.probe");
   const slow = B.newLabel("ics.slow");
@@ -1079,49 +1344,15 @@ function emitSet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
     B.condBr(outside, unshared, probe);
   }
   B.startBlock(unshared);
-  host.declare(`declare ptr @scr_js_to_dyn_borrow(ptr)`);
+  host.declare(`declare ptr @scr_dyn_slot_take(ptr)`);
   inlineReplace(
     host,
     receiver.name,
     ic,
     INLINE_WAYS,
     (slot) => {
-      const old = B.tmp();
-      B.line(`${old} = load ptr, ptr ${slot}`);
-      if (word === null) {
-        B.line(`store ptr ${host.retainHeap(value!.name, DYN)}, ptr ${slot}`);
-        host.releaseHeap(old, DYN);
-        B.br(join);
-        return;
-      }
-      const bits = B.tmp();
-      const isDouble = B.tmp();
-      B.line(`${bits} = ptrtoint ptr ${word} to i64`);
-      B.line(`${isDouble} = icmp ult i64 ${bits}, ${JS_BITS.limit}`);
-      const number = B.newLabel("ics.dbl");
-      const box = B.newLabel("ics.box");
-      B.condBr(isDouble, number, box);
-      B.startBlock(number);
-      const oldKind = load(host, "i32", old, 8);
-      const oldRc = load(host, "i64", old, 0);
-      const isNumber = B.tmp();
-      const unshared = B.tmp();
-      const inPlace = B.tmp();
-      B.line(`${isNumber} = icmp eq i32 ${oldKind}, ${DYN_KIND.NUM}`);
-      B.line(`${unshared} = icmp eq i64 ${oldRc}, 1`);
-      B.line(`${inPlace} = and i1 ${isNumber}, ${unshared}`);
-      const update = B.newLabel("ics.inplace");
-      B.condBr(inPlace, update, box);
-      B.startBlock(update);
-      const d = B.tmp();
-      B.line(`${d} = bitcast i64 ${bits} to double`);
-      B.line(`store double ${d}, ptr ${gep(host, old, 16)}`);
-      B.br(join);
-      B.startBlock(box);
-      const cell = B.tmp();
-      B.line(`${cell} = call ptr @scr_js_to_dyn_borrow(ptr ${word})`);
-      B.line(`store ptr ${cell}, ptr ${slot}`);
-      host.releaseHeap(old, DYN);
+      if (word === null) slotStoreCell(host, slot, value!.name);
+      else slotStore(host, slot, word);
       B.br(join);
     },
     probe,
@@ -1130,7 +1361,8 @@ function emitSet(host: Host, e: ExprOf<"call">, callee: IrFunction, key: string)
   let cell: string;
   if (word !== null) {
     cell = B.tmp();
-    B.line(`${cell} = call ptr @scr_js_to_dyn_borrow(ptr ${word})`);
+    host.declare(`declare ptr @scr_dyn_slot_take(ptr)`);
+    B.line(`${cell} = call ptr @scr_dyn_slot_take(ptr ${word})`);
     B.line(`store ptr ${cell}, ptr ${boxedSlot}`);
   } else {
     cell = value!.name;
@@ -1320,13 +1552,42 @@ function emitNativeNumberElement(
   B.br(join);
 }
 
+/** `xs[i]` on a receiver whose runtime keeps its own indexes (a typed array
+ * or a string): the helper answers the element at an integral index below
+ * the length (+1) and NULL for every other key or index, which the probe
+ * and the helper answer as before. The result joins `incoming` at `join`. */
+function emitIndexRead(
+  host: Host,
+  receiver: string,
+  helper: "scr_dyn_bytes_index_get" | "scr_dyn_string_index_get",
+  e: IrExpr,
+  indexIn: (next: string) => string,
+  miss: string,
+  join: string,
+  incoming: string[],
+): void {
+  const B = host.B;
+  const index = indexIn(B.newLabel("ick.idx"));
+  host.declare(`declare ptr @${helper}(ptr, double)`);
+  const cell = B.tmp();
+  B.line(`${cell} = call ptr @${helper}(ptr ${receiver}, double ${index})`);
+  const found = B.tmp();
+  B.line(`${found} = icmp ne ptr ${cell}, null`);
+  const hit = B.newLabel("ick.hit");
+  B.condBr(found, hit, miss);
+  B.startBlock(hit);
+  const out = asResult(host, cell, e, true);
+  incoming.push(`[ ${out}, %${B.currentLabel()} ]`);
+  B.br(join);
+}
+
 function emitKeyed(host: Host, e: ExprOf<"call">, callee: IrFunction): LlValue {
   const B = host.B;
   const receiver = emitBorrowedInput(host, e.args[0]!);
   const keyExpr = e.args[1]!;
   const numeric = numberKey(host, keyExpr);
   const key = numeric === null ? emitBorrowedInput(host, keyExpr) : null;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const array = B.newLabel("ick.arr");
   const number = B.newLabel("ick.num");
   const probe = B.newLabel("ick.probe");
@@ -1356,6 +1617,41 @@ function emitKeyed(host: Host, e: ExprOf<"call">, callee: IrFunction): LlValue {
   const other = B.newLabel("ick.other");
   kindIs(host, receiver.name, DYN_KIND.ARR, array, other);
   B.startBlock(other);
+  if (DYN_INDEX_FASTPATH) {
+    // A typed array and a string keep their own indexes, so an integral
+    // number below their length reads the element without forming the key
+    // string. Everything else keeps the keyed path.
+    const bytes = B.newLabel("ick.bytes");
+    const notBytes = B.newLabel("ick.nbytes");
+    kindIs(host, receiver.name, DYN_KIND.BYTES, bytes, notBytes);
+    B.startBlock(bytes);
+    emitIndexRead(
+      host,
+      receiver.name,
+      "scr_dyn_bytes_index_get",
+      e,
+      indexIn,
+      probe,
+      join,
+      incoming,
+    );
+    B.startBlock(notBytes);
+    const text = B.newLabel("ick.str");
+    const notText = B.newLabel("ick.nstr");
+    kindIs(host, receiver.name, DYN_KIND.STR, text, notText);
+    B.startBlock(text);
+    emitIndexRead(
+      host,
+      receiver.name,
+      "scr_dyn_string_index_get",
+      e,
+      indexIn,
+      probe,
+      join,
+      incoming,
+    );
+    B.startBlock(notText);
+  }
   emitNativeNumberElement(host, receiver.name, e, indexIn, probe, join, incoming);
   B.startBlock(array);
   const index = indexIn(number);
@@ -1432,12 +1728,137 @@ function emitKeyed(host: Host, e: ExprOf<"call">, callee: IrFunction): LlValue {
   return host.own({ name: out, type: e.type });
 }
 
+/** A computed write whose receiver and key the shortcut stores an element
+ * of: a Number key on a dense array or a typed array. The runtime helper
+ * borrows both operands and answers whether it stored the element,
+ * raised while coercing the value or fencing the receiver, or left the
+ * write to the site's own helper, which every other receiver, key and
+ * rejected store reaches unchanged (so its mode decides assignment
+ * failures). */
+function emitKeyedSet(host: Host, e: ExprOf<"call">, callee: IrFunction): LlValue {
+  const B = host.B;
+  const receiver = emitBorrowedInput(host, e.args[0]!);
+  const keyExpr = e.args[1]!;
+  const numeric = numberKey(host, keyExpr);
+  const key = numeric === null ? emitBorrowedInput(host, keyExpr) : null;
+  const value = emitBorrowedInput(host, e.args[2]!);
+  const array = B.newLabel("iks.arr");
+  const bytes = B.newLabel("iks.bytes");
+  const slow = B.newLabel("iks.slow");
+  const join = B.newLabel("iks.j");
+  // The boxed key of the slow path when the site stores through a double;
+  // the statement's frame releases it.
+  let keySlot: string | null = null;
+  if (numeric !== null) {
+    keySlot = B.slot();
+    B.entryAllocas.push(`${keySlot} = alloca ptr`);
+    B.line(`store ptr null, ptr ${keySlot}`);
+    host.ownSlot(keySlot, DYN);
+  }
+  /** The key as a double in block `next`; other keys are the helper's. */
+  const indexIn = (next: string): string => {
+    if (numeric === null) {
+      kindIs(host, key!.name, DYN_KIND.NUM, next, slow);
+      B.startBlock(next);
+      return load(host, "double", key!.name, 16);
+    }
+    B.condBr(numeric.present, next, slow);
+    B.startBlock(next);
+    return numeric.value;
+  };
+  /** One arm of the receiver's kind: the element store, or the helper. */
+  const store = (): void => {
+    const index = indexIn(B.newLabel("iks.idx"));
+    host.declare(`declare i32 @scr_dyn_index_set(ptr, double, ptr)`);
+    const status = B.tmp();
+    B.line(
+      `${status} = call i32 @scr_dyn_index_set(ptr ${receiver.name}, double ${index}, ptr ${value.name})`,
+    );
+    const unhandled = B.tmp();
+    const failed = B.tmp();
+    B.line(`${unhandled} = icmp eq i32 ${status}, ${DYN_INDEX_SET.NOT_HANDLED}`);
+    B.line(`${failed} = icmp eq i32 ${status}, ${DYN_INDEX_SET.THREW}`);
+    const done = B.newLabel("iks.done");
+    B.condBr(unhandled, slow, done);
+    B.startBlock(done);
+    host.emitPendingCheck(undefined, false, failed);
+    B.br(join);
+  };
+  const other = B.newLabel("iks.other");
+  kindIs(host, receiver.name, DYN_KIND.ARR, array, other);
+  B.startBlock(other);
+  kindIs(host, receiver.name, DYN_KIND.BYTES, bytes, slow);
+  B.startBlock(bytes);
+  store();
+  B.startBlock(array);
+  store();
+  B.startBlock(slow);
+  let keyCell: string;
+  if (numeric === null) {
+    keyCell = key!.name;
+  } else {
+    keyCell = numeric.box();
+    B.line(`store ptr ${keyCell}, ptr ${keySlot}`);
+  }
+  helperCall(host, e, callee, [receiver, { name: keyCell, type: DYN }, value]);
+  B.br(join);
+  B.startBlock(join);
+  return { name: "", type: e.type };
+}
+
+/** A write under a run-time name (`receiver[name] = value`, the name a
+ * string): an ordinary object takes the helper's generic write here, with
+ * the site's borrowed operands, and every other receiver (a class
+ * instance, a class object, an array, a proxy, a primitive) calls the
+ * helper. A plain record's member is assigned through its layout by the
+ * site's own runtime entry (scr_json.c scr_dyn_key_set_record), which only
+ * these sites call, so a program without one links none of it; it throws
+ * nothing. Every other ordinary object takes the runtime entry the
+ * helper's own tail calls, the sloppy-mode one for a sloppy helper, so the
+ * assignment is the one the helper defines. */
+function emitNamedSet(
+  host: Host,
+  e: ExprOf<"call">,
+  callee: IrFunction,
+  write: IrExpr & { kind: "libCall" },
+): LlValue {
+  const B = host.B;
+  const receiver = emitBorrowedInput(host, e.args[0]!);
+  const key = emitBorrowedInput(host, e.args[1]!);
+  const value = emitBorrowedInput(host, e.args[2]!);
+  const object = B.newLabel("ins.obj");
+  const general = B.newLabel("ins.gen");
+  const slow = B.newLabel("ins.slow");
+  const join = B.newLabel("ins.j");
+  const operands = `ptr ${receiver.name}, ptr ${key.name}, ptr ${value.name}`;
+  kindIs(host, receiver.name, DYN_KIND.OBJ, object, slow);
+  B.startBlock(object);
+  host.declare(`declare zeroext i1 @scr_dyn_key_set_record(ptr, ptr, ptr)`);
+  const assigned = B.tmp();
+  B.line(`${assigned} = call zeroext i1 @scr_dyn_key_set_record(${operands})`);
+  B.condBr(assigned, join, general);
+  B.startBlock(general);
+  const sloppy = host.sloppyDynWrites.has(
+    `${write.loc.file}\0${write.loc.start}\0${write.loc.end}`,
+  );
+  const entry = sloppy ? "scr_dyn_key_set_sloppy" : "scr_dyn_key_set";
+  host.declare(`declare void @${entry}(ptr, ptr, ptr)`);
+  B.line(`call void @${entry}(${operands})`);
+  host.emitPendingCheck();
+  B.br(join);
+  B.startBlock(slow);
+  helperCall(host, e, callee, [receiver, key, value]);
+  B.br(join);
+  B.startBlock(join);
+  return { name: "", type: e.type };
+}
+
 /** One member of an object literal (ir/js-ic.ts jsIcLiteralKey) added to
  * the fresh object `obj` through the site's store cache, else with
  * scr_dyn_key_set. The key and value are borrowed. */
 export function emitJsIcLiteralMember(host: Host, obj: string, key: string, value: string): void {
   const B = host.B;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   host.declare(`declare zeroext i1 @${LITERAL_PROBE}(ptr, ptr, ptr, ptr)`);
   const done = B.tmp();
   B.line(
@@ -1459,10 +1880,12 @@ export function emitJsIcLiteralMember(host: Host, obj: string, key: string, valu
 export function emitJsIcMethod(host: Host, e: ExprOf<"dynInvoke">, receiver: string): string {
   const B = host.B;
   const method = e.method;
-  const ic = host.jsIcSite();
+  const ic = sitePointer(host);
   const name = keyString(host, method, e);
   host.declare(`declare ptr @scr_js_load_probe(ptr, ptr, ptr)`);
-  host.declare(`declare ptr @scr_dyn_prepare_method(ptr, ptr)`);
+  const prepare =
+    method === "isPrototypeOf" ? "scr_dyn_prepare_method_inherited" : "scr_dyn_prepare_method";
+  host.declare(`declare ptr @${prepare}(ptr, ptr)`);
   const object = B.newLabel("icm.obj");
   const probe = B.newLabel("icm.probe");
   const slow = B.newLabel("icm.slow");
@@ -1476,7 +1899,7 @@ export function emitJsIcMethod(host: Host, e: ExprOf<"dynInvoke">, receiver: str
     ic,
     INLINE_WAYS,
     INLINE_PROTO,
-    (cell) => host.retainFrame(cell, DYN),
+    (word) => slotValue(host, word, DYN),
     incoming,
     join,
     probe,
@@ -1490,9 +1913,7 @@ export function emitJsIcMethod(host: Host, e: ExprOf<"dynInvoke">, receiver: str
   B.condBr(found, join, slow);
   B.startBlock(slow);
   const prepared = B.tmp();
-  B.line(
-    `${prepared} = call ptr @scr_dyn_prepare_method(ptr ${receiver}, ptr ${host.cstr(method)}) cold`,
-  );
+  B.line(`${prepared} = call ptr @${prepare}(ptr ${receiver}, ptr ${host.cstr(method)}) cold`);
   incoming.push(`[ ${prepared}, %${B.currentLabel()} ]`);
   B.br(join);
   B.startBlock(join);

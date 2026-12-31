@@ -1,7 +1,9 @@
 #include "diagnostics.h"
 #include "emit.h"
+#include "partition.h"
 #include "profile.h"
 #include "runtime-unit.h"
+#include "server.h"
 #include "target.h"
 
 #include "llvm/ADT/StringRef.h"
@@ -61,7 +63,8 @@ int version(int Argc, char **Argv) {
       // Commands and options added within one protocol version, for callers
       // that also run against older helpers.
       {"features", json::Array{"runtime-unit-profile", "profile-functions",
-                                "runtime-unit-optional-bitcode"}},
+                                "runtime-unit-optional-bitcode",
+                                "partition-jobs", "dispatch-opt", "partition"}},
   };
   outs() << formatv("{0}\n", json::Value(std::move(Response)));
   return 0;
@@ -69,8 +72,7 @@ int version(int Argc, char **Argv) {
 
 } // namespace
 
-int main(int Argc, char **Argv) {
-  scriptc::installFatalDiagnosticHandler();
+int scriptc::runCommand(int Argc, char **Argv) {
   // Process-isolated test seam for the fatal handler itself. It is inert in
   // every ordinary invocation and ensures a future LLVM fatal never becomes
   // an unstructured abort/stack trace in the Node caller.
@@ -86,6 +88,8 @@ int main(int Argc, char **Argv) {
     return scriptc::mergeProfiles(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "profile-functions")
     return scriptc::profileFunctions(Argc, Argv);
+  if (Argc >= 2 && StringRef(Argv[1]) == "partition")
+    return scriptc::partitionOnly(Argc, Argv);
   if (Argc >= 2 && StringRef(Argv[1]) == "emit") {
     std::optional<scriptc::EmitOptions> Options =
         scriptc::parseEmitOptions(Argc, Argv);
@@ -96,11 +100,18 @@ int main(int Argc, char **Argv) {
           "--filetype <obj|asm> --target <triple> --opt-level <0|1|2|3|s|z> "
           "--relocation-model pic --diagnostic-format json "
           "--source-path <path> --import-bitcode <file> --cache-dir <dir> "
-          "--profile-generate <pattern> --profile-use <file.profdata>");
+          "--jobs <n> --profile-generate <pattern> --profile-use <file.profdata>");
     return scriptc::emit(*Options);
   }
   return scriptc::reportError("usage",
-                              "expected 'version --format=json', 'emit', 'runtime-unit', "
-                              "'prune-import', 'merge-profiles', or "
-                              "'profile-functions'");
+                              "expected 'version --format=json', 'emit', 'partition', "
+                              "'runtime-unit', 'prune-import', 'merge-profiles', "
+                              "'profile-functions', or 'serve --socket <path>'");
+}
+
+int main(int Argc, char **Argv) {
+  scriptc::installFatalDiagnosticHandler();
+  if (Argc >= 2 && StringRef(Argv[1]) == "serve")
+    return scriptc::serve(Argc, Argv);
+  return scriptc::runCommand(Argc, Argv);
 }

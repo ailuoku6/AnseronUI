@@ -7,7 +7,7 @@
 iOS 模拟器和设备构建固定 arm64，需要 Apple Silicon Mac。Android 支持 `arm64-v8a` 和 `x86_64`，可在 Linux CI 中构建并运行 x86_64 模拟器。
 
 - 通用：Node.js 24+、npm、Python 3、C/C++ 工具链；`prepare:compiler` 安装编译器依赖时还需要 pnpm。
-- 编译器：仓库包含固定版本的 [scriptc](https://github.com/vercel-labs/scriptc) 0.4.8 及异步 embedding 适配；首次准备会安装 npm 依赖。
+- 编译器：仓库包含固定版本的 [scriptc](https://github.com/vercel-labs/scriptc) 0.6.0 及异步 embedding 适配；首次准备会安装 npm 依赖。
 - iOS：完整 Xcode 和已选择的 Developer 目录；部署目标为 iOS 15+。
 - Android：JDK 17、Android SDK（compileSdk 35）、NDK；应用最低 Android API 26。x86_64 的异步 AOT 需要 LLVM 22+，可用 `ANSERONUI_ANDROID_LLVM_CLANG` 指定编译器路径。
 - macOS：Apple Silicon、macOS 15+ 构建主机与完整 Xcode；产物声明最低 macOS 14，兼容性验证边界见 [AppKit Renderer](../../packages/render-macos/README.md)。
@@ -21,7 +21,7 @@ npm run prepare:tools
 npm run prepare:compiler
 ```
 
-`internal/toolchain/scriptc` 是主仓库内管理的 [scriptc](https://github.com/vercel-labs/scriptc) 0.4.8 上游源码，已包含 `internal/toolchain/async-embedding.patch` 的适配。`prepare:compiler` 安装必要依赖、复用匹配的 LLVM helper 并编译编译器入口，不会克隆 Git 子仓。
+`internal/toolchain/scriptc` 是主仓库内管理的 [scriptc](https://github.com/vercel-labs/scriptc) 0.6.0 上游源码，已包含 `internal/toolchain/async-embedding.patch` 的适配。`prepare:compiler` 安装必要依赖、复用匹配的 LLVM helper 并编译编译器入口，不会克隆 Git 子仓。
 
 ## 用本仓库源码创建应用
 

@@ -9,6 +9,7 @@
  * code after it); here the lines are DROPPED instead, and emitStmts skips
  * whole statements once the current block is terminated, so no dropped
  * definition can leak into a later block. */
+import { sanitizeLlvmComments } from "../literals.js";
 import { UNWIND_RESUME, UNWIND_SLOT } from "./unwind-abi.js";
 
 /** An inline dyn release call, and the comment that marks one emitted
@@ -26,10 +27,6 @@ export class BlockBuilder {
   private tempCounter = 0;
   private labelCounter = 0;
   debugLocation: string | null = null;
-  sourceFrameName: string | null = null;
-  sourceFrameLocation: string | null = null;
-  sourceFrameTextSlot: string | null = null;
-  sourceFrameConstant: ((text: string) => string) | null = null;
   /** The body is a synchronous IR function: the active exception cell is one
    * value from entry to every pending check. Other builders (adapters,
    * runtime helpers) keep loading it at each check. */
@@ -47,6 +44,10 @@ export class BlockBuilder {
   /** Loops of the IR function enclosing the lines being emitted; inline dyn
    * releases inside one carry LOOP_SITE (shapes.ts limitInlineReleases). */
   loopDepth = 0;
+  /** Calls emitted now carry `nomerge`: LLVM leaves each where it is instead
+   * of sinking it into a block it shares with matching calls of other paths
+   * (the shared release blocks of throw sites, emit-function.ts). */
+  unmergedCalls = false;
 
   constructor() {
     this.cur = { label: "entry", lines: [], term: null };
@@ -69,18 +70,26 @@ export class BlockBuilder {
 
   line(s: string): void {
     if (this.cur.term === null) {
-      if (
-        this.sourceFrameTextSlot !== null &&
-        this.sourceFrameLocation !== null &&
-        this.sourceFrameConstant !== null &&
-        /\bcall\b/.test(s) &&
-        !s.startsWith(";")
-      )
-        this.cur.lines.push(
-          `  store ptr ${this.sourceFrameConstant(this.sourceFrameLocation)}, ptr ${this.sourceFrameTextSlot}`,
-        );
-      const marked = this.loopDepth > 0 && s.startsWith(DYN_RELEASE_CALL) ? s + LOOP_SITE : s;
-      this.cur.lines.push(`  ${this.withDebugLocation(marked)}`);
+      const call = this.unmergedCalls && s.startsWith("call ") ? `${s} nomerge` : s;
+      const marked = this.loopDepth > 0 && s.startsWith(DYN_RELEASE_CALL) ? call + LOOP_SITE : call;
+      this.cur.lines.push(`  ${this.withDebugLocation(sanitizeLlvmComments(marked))}`);
+    }
+  }
+
+  /** Appends IR rendered by the allocation helpers (llvm/alloc.ts): a line
+   * that starts with a block label opens that block, a `br` ends the
+   * current one, and everything else is an instruction of the open block. */
+  rendered(lines: readonly string[]): void {
+    for (const raw of lines) {
+      const s = raw.trim();
+      if (s === "") continue;
+      const label = /^[A-Za-z$._][A-Za-z0-9$._-]*:/.exec(s);
+      if (label !== null) {
+        this.startBlock(s.slice(0, s.indexOf(":")));
+        continue;
+      }
+      if (s.startsWith("br ")) this.terminate(s);
+      else this.line(s);
     }
   }
 
@@ -125,15 +134,6 @@ export class BlockBuilder {
         this.resumeUnwind(exception);
         return;
       }
-      if (
-        this.sourceFrameTextSlot !== null &&
-        this.sourceFrameLocation !== null &&
-        this.sourceFrameConstant !== null &&
-        /\b(?:call|invoke)\b/.test(s)
-      )
-        this.cur.lines.push(
-          `  store ptr ${this.sourceFrameConstant(this.sourceFrameLocation)}, ptr ${this.sourceFrameTextSlot}`,
-        );
       this.cur.term = `  ${this.withDebugLocation(s)}`;
     }
   }

@@ -1,3 +1,7 @@
+/*
+ * Modified by AnseronUI contributors in 2026 for embedded library builds.
+ * Distributed under Apache-2.0. See internal/toolchain/async-embedding.patch.
+ */
 import { afterEach, describe, expect, test, vi } from "vitest";
 import {
   IOS_ARM64_TARGET,
@@ -13,6 +17,7 @@ import {
   MACOS_X64_TARGET,
   WASM32_WASI_TARGET,
   WINDOWS_X64_MSVC_TARGET,
+  executableHardeningLinkerArgs,
   executableOptimizationLinkerArgs,
   executableStaticLinkerArgs,
   ffiExtendsNarrowIntegers,
@@ -228,6 +233,26 @@ describe("native code-generation targets", () => {
     },
   );
 
+  test.each(["x64", "arm64"])(
+    "GNU %s accepts any explicit glibc floor and links for it",
+    (architecture) => {
+      const arch = architecture === "x64" ? "x86_64" : "aarch64";
+      // Both spellings name the same target, and zig links the vendor-less
+      // triple: it rejects a vendor component in a versioned GNU triple.
+      for (const raw of [`${arch}-linux-gnu.2.31`, `${arch}-unknown-linux-gnu.2.31`]) {
+        expect(
+          nativeCodegenTarget({ SCRIPTC_TARGET: raw }, "linux", architecture, "6.8.0", "gnu"),
+        ).toMatchObject({
+          name: `linux-${architecture}-gnu`,
+          minimumOs: "glibc 2.34",
+          defaultLinker: "zig",
+          defaultLinkerArgs: ["cc"],
+          linkerTargetTriple: `${arch}-linux-gnu.2.31`,
+        });
+      }
+    },
+  );
+
   test("owns helper executable linker arguments in the target specification", () => {
     expect(MACOS_ARM64_TARGET.executableLinkerArgs).toEqual([
       "-target",
@@ -245,6 +270,37 @@ describe("native code-generation targets", () => {
     expect(executableOptimizationLinkerArgs("wasi", "release")).toEqual(["-Wl,--strip-debug"]);
     expect(executableOptimizationLinkerArgs("wasi", "dev")).toEqual([]);
     expect(executableOptimizationLinkerArgs("linux", "release")).toEqual([]);
+  });
+
+  test("strips the debug info of zig's musl from release executables", () => {
+    expect(executableOptimizationLinkerArgs("linux", "release", true)).toEqual([
+      "-Wl,--strip-debug",
+    ]);
+    expect(executableOptimizationLinkerArgs("linux", "speed", true)).toEqual(["-Wl,--strip-debug"]);
+    expect(executableOptimizationLinkerArgs("linux", "dev", true)).toEqual([]);
+    expect(executableOptimizationLinkerArgs("linux", "release", false)).toEqual([]);
+  });
+
+  test("binds a glibc executable's imports at load and protects their table", () => {
+    const hardening = ["-Wl,-z,relro,-z,now"];
+    expect(executableHardeningLinkerArgs("linux", false)).toEqual(hardening);
+    for (const target of [LINUX_X64_GNU_TARGET, LINUX_ARM64_GNU_TARGET])
+      expect(target.executableLinkerArgs).toEqual(expect.arrayContaining(hardening));
+    // Static musl executables import nothing, and the other formats bind
+    // through their own loaders.
+    expect(executableHardeningLinkerArgs("linux", true)).toEqual([]);
+    expect(LINUX_X64_MUSL_TARGET.executableLinkerArgs).not.toEqual(
+      expect.arrayContaining(hardening),
+    );
+    for (const platform of ["darwin", "win32", "wasi"])
+      expect(executableHardeningLinkerArgs(platform, false)).toEqual([]);
+  });
+
+  test("keeps Windows release links free of debug info so dead COMDATs drop", () => {
+    expect(executableOptimizationLinkerArgs("win32", "release")).toEqual(["-Wl,--strip-debug"]);
+    expect(executableOptimizationLinkerArgs("win32", "speed")).toEqual(["-Wl,--strip-debug"]);
+    expect(executableOptimizationLinkerArgs("win32", "dev")).toEqual([]);
+    expect(executableOptimizationLinkerArgs("darwin", "release")).toEqual([]);
   });
 
   test("selects the PE GUI subsystem without changing default console links", () => {

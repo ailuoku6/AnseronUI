@@ -15,6 +15,7 @@
  * keep the lean 1-word header and never touch the collector.
  */
 #include "scr_runtime.h"
+#include "scr_dyn_ops.h"
 #include "scr_key.h"
 
 #include <stdio.h>
@@ -103,9 +104,19 @@ static uint64_t scr_map_slot_from_ptr(void *p) { return (uint64_t)(uintptr_t)p; 
 
 static void *scr_map_slot_to_ptr(uint64_t s) { return (void *)(uintptr_t)s; }
 
+/* A promise's key identity is the cell its adapter boxes share. The adapter
+ * comes from the map's ops, so this file links without the promise runtime:
+ * only a map that holds such a key carries it. */
+static uint64_t scr_map_promise_identity(const ScrMap *m, void *promise) {
+  const ScrMapIdentityOps *ops = (const ScrMapIdentityOps *)m->ops;
+  return scr_map_slot_from_ptr(ops->key_identity(promise));
+}
+
 /* Union boxes are a compiler representation, not JavaScript objects. Keep
  * the box as the owned key, but hash and compare its reference payload. */
 static uint64_t scr_map_identity(const ScrMap *m, uint64_t key) {
+  if (m->key_kind == SCR_MAP_KEY_PROMISE)
+    return scr_map_promise_identity(m, scr_map_slot_to_ptr(key));
   if (m->key_kind == SCR_MAP_KEY_UNION_REF) {
     const ScrUnion *u = (const ScrUnion *)scr_map_slot_to_ptr(key);
     return scr_map_slot_from_ptr(scr_union_peek(u));
@@ -114,6 +125,22 @@ static uint64_t scr_map_identity(const ScrMap *m, uint64_t key) {
     return scr_map_slot_from_ptr(scr_closure_identity(scr_map_slot_to_ptr(key)));
   return key;
 }
+
+/* A boxed promise's key. A promise with a typed settled value enters a
+ * checked-dynamic position as another adapter promise at every boxing, and
+ * the adapters share their source's identity cell: the cell is the key, the
+ * one a typed promise key reads through its map's ops
+ * (scr_promise_map_identity) and the one strict equality compares, so two
+ * boxes of one promise hash alike as they compare equal. Only a program
+ * that links the checked-dynamic promise unit (scr_async_dyn.c) can make
+ * such an adapter, and it links this build (SCR_DYN_PROMISE_KEYS). In every
+ * other program a boxed promise has one address, which the default build
+ * hashes without the promise runtime. */
+#ifdef SCR_DYN_PROMISE_KEYS
+#define SCR_MAP_DYN_PROMISE_KEY(promise) scr_promise_map_identity(promise)
+#else
+#define SCR_MAP_DYN_PROMISE_KEY(promise) (promise)
+#endif
 
 /* Checked-dynamic keys use the JavaScript value, not the temporary box.
  * Typed capsules preserve a native object's identity across repeated
@@ -132,7 +159,7 @@ static uint64_t scr_map_hash_dyn(const ScrDyn *d) {
   case SCR_DYN_FUNC: value = scr_map_slot_from_ptr(d->v.fn.class_obj ? (void *)d->v.fn.class_obj : (void *)scr_closure_identity(d->v.fn.clo)); break;
   case SCR_DYN_BYTES: value = scr_map_slot_from_ptr(d->v.bytes); break;
   case SCR_DYN_HANDLE: value = scr_map_slot_from_ptr(d->v.handle.ptr); break;
-  case SCR_DYN_PROMISE: value = scr_map_slot_from_ptr(d->v.promise); break;
+  case SCR_DYN_PROMISE: value = scr_map_slot_from_ptr(SCR_MAP_DYN_PROMISE_KEY(d->v.promise)); break;
   case SCR_DYN_OBJ: value = scr_map_slot_from_ptr(d->v.obj.source_identity ? d->v.obj.source_identity : (void *)d); break;
   case SCR_DYN_TYPED_REF:
     value = scr_map_slot_from_ptr(d->v.typed_ref.ptr);
@@ -166,6 +193,7 @@ static uint64_t scr_map_hash_union(const ScrMap *m, const ScrUnion *key) {
   case SCR_MAP_KEY_NULL:
   case SCR_MAP_KEY_UNDEFINED: return scr_key_word_hash((uint64_t)kind);
   case SCR_MAP_KEY_CLOSURE: return scr_key_word_hash(scr_map_slot_from_ptr(scr_closure_identity(scr_union_peek(key))));
+  case SCR_MAP_KEY_PROMISE: return scr_key_word_hash(scr_map_promise_identity(m, scr_union_peek(key)));
   default: return scr_key_word_hash(key->slot);
   }
 }
@@ -181,6 +209,9 @@ static bool scr_map_union_eq(const ScrMap *m, const ScrUnion *a, const ScrUnion 
   case SCR_MAP_KEY_NULL:
   case SCR_MAP_KEY_UNDEFINED: return true;
   case SCR_MAP_KEY_CLOSURE: return scr_closure_identity_equal(scr_union_peek(a), scr_union_peek(b));
+  case SCR_MAP_KEY_PROMISE:
+    return scr_map_promise_identity(m, scr_union_peek(a)) ==
+           scr_map_promise_identity(m, scr_union_peek(b));
   default: return a->slot == b->slot;
   }
 }
@@ -277,7 +308,7 @@ static inline void scr_map_kill_at(ScrMap *m, size_t e) {
 
 /* A compact value's 4-byte form and back (scr_cref_encode in scr_array.h). */
 static inline uint32_t scr_map_cref_encode(uint64_t val) { return (uint32_t)(val >> 3); }
-static inline uint64_t scr_map_cref_decode(uint32_t val) { return (uint64_t)val << 3; }
+static inline uint64_t scr_map_cref_decode(uint32_t val) { return scr_compact_ref_address(val); }
 
 /* The value of entry e as an 8-byte slot, and its store. */
 static inline uint64_t scr_map_val_at(const ScrMap *m, size_t e) {
@@ -436,25 +467,54 @@ static void scr_map_bucket_set(ScrMap *m, size_t slot, size_t entry, uint64_t ha
   }
 }
 
+#ifdef SCR_MAP_WORK_AUDIT
+/* Probe steps the churn tests count: one per bucket examined while looking a
+ * key up or placing it. A direct-index map makes no probe; a bucket-backed one
+ * is linear in the probe chain, so this counter shows a chain that grows with
+ * the refresh count without depending on wall-clock time. */
+unsigned long scr_map_audit_probe_steps;
+#endif
+
 static inline __attribute__((always_inline)) size_t scr_map_probe_with(
     const ScrMap *m, uint64_t hash, uint64_t key, ScrMapLookup lookup) {
   if (m->nbuckets == 0) return SCR_MAP_EMPTY;
   size_t mask = m->nbuckets - 1;
+  /* A deleted entry keeps its bucket so probe chains stay intact. An absent
+   * key belongs in the first dead bucket its tag reaches on the chain, so
+   * deleting and re-adding a key reuses its slot instead of leaving another
+   * dead one behind for every cycle. The compact path tests the tag before
+   * the entry: an unrelated bucket is rejected without loading its ordered
+   * entry. */
+  size_t dead = SCR_MAP_EMPTY;
   if (scr_map_compact_buckets(m->nbuckets)) {
     const uint32_t *buckets = m->buckets;
     uint32_t tag = (uint32_t)(hash >> 32 & UINT32_C(0xff000000));
     for (size_t i = hash & mask;; i = (i + 1) & mask) {
+#ifdef SCR_MAP_WORK_AUDIT
+      scr_map_audit_probe_steps++;
+#endif
       uint32_t bucket = buckets[i];
-      if (!bucket) return i;
+      if (!bucket) return dead == SCR_MAP_EMPTY ? i : dead;
       if ((bucket & ~SCR_MAP_INDEX_MASK) != tag) continue;
       size_t b = (bucket & SCR_MAP_INDEX_MASK) - 1;
+      if (!scr_map_live_at(m, b)) {
+        if (dead == SCR_MAP_EMPTY) dead = i;
+        continue;
+      }
       if (scr_map_match_at(m, b, hash, key, lookup)) return i;
     }
   }
   const size_t *buckets = m->buckets;
   for (size_t i = hash & mask;; i = (i + 1) & mask) {
+#ifdef SCR_MAP_WORK_AUDIT
+    scr_map_audit_probe_steps++;
+#endif
     size_t b = buckets[i];
-    if (b == SCR_MAP_EMPTY) return i;
+    if (b == SCR_MAP_EMPTY) return dead == SCR_MAP_EMPTY ? i : dead;
+    if (!scr_map_live_at(m, b)) {
+      if (dead == SCR_MAP_EMPTY) dead = i;
+      continue;
+    }
     if (scr_map_match_at(m, b, hash, key, lookup)) return i;
   }
 }
@@ -468,6 +528,9 @@ static inline __attribute__((always_inline)) size_t scr_map_probe_entry_with(
     const uint32_t *buckets = m->buckets;
     uint32_t tag = (uint32_t)(hash >> 32 & UINT32_C(0xff000000));
     for (size_t i = hash & mask;; i = (i + 1) & mask) {
+#ifdef SCR_MAP_WORK_AUDIT
+      scr_map_audit_probe_steps++;
+#endif
       uint32_t bucket = buckets[i];
       if (!bucket) return SCR_MAP_EMPTY;
       if ((bucket & ~SCR_MAP_INDEX_MASK) != tag) continue;
@@ -477,6 +540,9 @@ static inline __attribute__((always_inline)) size_t scr_map_probe_entry_with(
   }
   const size_t *buckets = m->buckets;
   for (size_t i = hash & mask;; i = (i + 1) & mask) {
+#ifdef SCR_MAP_WORK_AUDIT
+    scr_map_audit_probe_steps++;
+#endif
     size_t b = buckets[i];
     if (b == SCR_MAP_EMPTY) return SCR_MAP_EMPTY;
     if (scr_map_match_at(m, b, hash, key, lookup)) return b;
@@ -622,6 +688,10 @@ bool scr_map_get_span_bool(const ScrMap *m, const char *bytes, size_t length, bo
 void *scr_map_get_span_ref(const ScrMap *m, const char *bytes, size_t length) {
   size_t e = scr_map_find_span(m, bytes, length);
   return e == SCR_MAP_EMPTY ? NULL : scr_map_val_retain(m, scr_map_val_at(m, e));
+}
+
+bool scr_map_has_span(const ScrMap *m, const char *bytes, size_t length) {
+  return scr_map_find_span(m, bytes, length) != SCR_MAP_EMPTY;
 }
 
 /* Rebuild the bucket table (size must be a power of two >= 2 * nentries):
@@ -792,23 +862,32 @@ static void scr_map_compact(ScrMap *m, bool reindex) {
  * range. */
 #define SCR_MAP_MAX_ENTRIES ((size_t)1 << 30)
 
-/* The entry capacity after `cap`: 1, 2, 3, 4, 6, 8, 12, 16, then doubling.
- * Most maps hold one to four entries, so a small map keeps at most a third
- * of its slots unused, and appends stay amortized constant. */
+/* The entry capacity after `cap`: 2, 4, 8, 16, then doubling. Most maps
+ * hold one to four entries, so a map that grows one entry at a time pays
+ * three reallocs to reach four entries; a map seeded from an array reserves
+ * its size up front (scr_set_add_all), and the larger steps leave a small
+ * map at most half its slots unused while keeping appends amortized. */
 static size_t scr_map_next_ecap(size_t cap) {
-  if (cap < 4) return cap + 1;
-  if (cap < 16) return cap < 8 ? cap + 2 : cap + 4;
-  return cap * 2;
+  return cap < 2 ? 2 : cap * 2;
 }
 
-static void scr_map_grow_entries(ScrMap *m) {
-  size_t cap = scr_map_next_ecap(m->ecap);
-  while (cap < m->nentries + 1) cap = scr_map_next_ecap(cap);
+/* Make room for `want` entries in one realloc: seeding a Set from an array
+ * of n elements reaches n entries without walking the growth chain. */
+static void scr_map_reserve_entries(ScrMap *m, size_t want) {
+  if (want <= m->ecap) return;
+  size_t cap = m->ecap;
+  do {
+    cap = scr_map_next_ecap(cap);
+  } while (cap < want);
   if (cap > SCR_MAP_MAX_ENTRIES) scr_map_oom();
   ScrMapEntry *entries = scr_mem_realloc(m->entries, cap * scr_map_entry_size(m));
   if (!entries) scr_map_oom();
   m->entries = entries;
   m->ecap = (uint32_t)cap;
+}
+
+static void scr_map_grow_entries(ScrMap *m) {
+  scr_map_reserve_entries(m, m->nentries + 1);
 }
 
 /* Make room to append one entry. Prefers compaction (tombstone-heavy maps
@@ -845,7 +924,8 @@ static void scr_map_reserve_append(ScrMap *m) {
 
 static bool scr_map_ref_key(ScrMapKeyKind kind) {
   return kind == SCR_MAP_KEY_REF || kind == SCR_MAP_KEY_UNION_REF || kind == SCR_MAP_KEY_DYN ||
-         kind == SCR_MAP_KEY_BIGINT || kind == SCR_MAP_KEY_UNION_VALUE || kind == SCR_MAP_KEY_CLOSURE;
+         kind == SCR_MAP_KEY_BIGINT || kind == SCR_MAP_KEY_UNION_VALUE ||
+         kind == SCR_MAP_KEY_CLOSURE || kind == SCR_MAP_KEY_PROMISE;
 }
 
 static void scr_map_release_key(ScrMap *m, uint64_t key) {
@@ -1161,6 +1241,9 @@ static inline __attribute__((always_inline)) void scr_map_set_with(
   } else {
     slot = scr_map_probe_with(m, hash, key, lookup);
     e = scr_map_bucket(m, slot);
+    /* The probe answers a deleted entry's bucket for a key that is absent;
+     * the entry belongs to the new key, so it is not an overwrite. */
+    if (e != SCR_MAP_EMPTY && !scr_map_live_at(m, e)) e = SCR_MAP_EMPTY;
   }
   if (e != SCR_MAP_EMPTY) {
     if (scr_map_lookup_c(lookup)) {
@@ -1389,19 +1472,16 @@ static __attribute__((noinline)) const ScrMapEntry *scr_map_entry_str_bytes(cons
   return scr_map_entry_str_slow(m, key);
 }
 
-/* Every string-key read of generated code lands here. The common shapes, a
- * key with a cached hash probing linear or compact-bucket storage, run
- * without a stack frame: a hash match on another string object tail-calls
- * the byte comparison, and anything else (an uncached hash, wide buckets)
- * the complete lookup. */
-const ScrMapEntry *scr_map_entry_str(const ScrMap *m, const ScrStr *key) {
-#if SCR_STR_HASH_CACHE
-  uint32_t h = key->hash;
+/* Every string-key read of generated code with a cached hash lands here,
+ * the second half of scr_map_entry_str: the caller tested the map's
+ * absent-key filter already, so only the probe remains. The common shapes,
+ * linear or compact-bucket storage, run without a stack frame: a hash match
+ * on another string object tail-calls the byte comparison, and anything
+ * else (wide buckets) the complete lookup. */
+const ScrMapEntry *scr_map_entry_str_h(const ScrMap *m, const ScrStr *key, uint32_t h) {
   size_t nbuckets = m->nbuckets;
   if (__builtin_expect(h != 0 && scr_map_compact_buckets(nbuckets), 1)) {
     uint64_t hash = scr_map_hash_widen(h);
-    uint64_t bits = scr_map_filter_bits(hash);
-    if ((m->filter & bits) != bits) return NULL;
     const ScrMapEntry *entries = m->entries;
     if (nbuckets == 0) {
       for (size_t e = 0, n = m->nentries; e < n; e++) {
@@ -1424,13 +1504,30 @@ const ScrMapEntry *scr_map_entry_str(const ScrMap *m, const ScrStr *key) {
       return scr_map_entry_str_bytes(m, key, e);
     }
   }
+  return scr_map_entry_str_slow(m, key);
+}
+
+/* The complete string-key entry lookup for callers without the key's cached
+ * hash (32-bit targets) and for wide bucket tables. Generated code on
+ * 64-bit targets tests the filter and passes the hash to scr_map_entry_str_h
+ * itself. */
+const ScrMapEntry *scr_map_entry_str(const ScrMap *m, const ScrStr *key) {
+#if SCR_STR_HASH_CACHE
+  uint32_t h = key->hash;
+  if (__builtin_expect(h != 0, 1)) {
+    uint64_t bits = scr_map_filter_bits(scr_map_hash_widen(h));
+    if ((m->filter & bits) != bits) return NULL;
+    return scr_map_entry_str_h(m, key, h);
+  }
 #endif
   return scr_map_entry_str_slow(m, key);
 }
 
 static __attribute__((noinline)) const ScrMapCEntry *scr_map_entry_str_c_slow(const ScrMap *m,
                                                                               const ScrStr *key) {
-  size_t e = scr_map_find_str(m, key);
+  if (m->nlive == 0) return NULL;
+  size_t e = scr_map_find_with(m, scr_map_hash_str(key), scr_map_slot_from_ptr((void *)key),
+                               SCR_MAP_LOOKUP_STR_C);
   return e == SCR_MAP_EMPTY ? NULL : scr_map_c_at(m, e);
 }
 
@@ -1443,15 +1540,12 @@ static __attribute__((noinline)) const ScrMapCEntry *scr_map_entry_str_c_bytes(c
 }
 
 /* scr_map_entry_str over a SCR_MAP_VAL_CREF map's 16-byte entries, whose
- * hash is the low half of the widened one. */
-const ScrMapCEntry *scr_map_entry_str_c(const ScrMap *m, const ScrStr *key) {
-#if SCR_STR_HASH_CACHE
-  uint32_t h = key->hash;
+ * hash is the low half of the widened one: the filter test stays with the
+ * caller, as it does for scr_map_entry_str_h. */
+const ScrMapCEntry *scr_map_entry_str_c_h(const ScrMap *m, const ScrStr *key, uint32_t h) {
   size_t nbuckets = m->nbuckets;
   if (__builtin_expect(h != 0 && scr_map_compact_buckets(nbuckets), 1)) {
     uint64_t hash = scr_map_hash_widen(h);
-    uint64_t bits = scr_map_filter_bits(hash);
-    if ((m->filter & bits) != bits) return NULL;
     const ScrMapCEntry *entries = (const ScrMapCEntry *)m->entries;
     if (nbuckets == 0) {
       for (size_t e = 0, n = m->nentries; e < n; e++) {
@@ -1473,6 +1567,20 @@ const ScrMapCEntry *scr_map_entry_str_c(const ScrMap *m, const ScrStr *key) {
       if (e->key == scr_map_slot_from_ptr((void *)key)) return e;
       return scr_map_entry_str_c_bytes(m, key, e);
     }
+  }
+  return scr_map_entry_str_c_slow(m, key);
+}
+
+/* The complete lookup for callers without the key's cached hash (32-bit
+ * targets); 64-bit generated code passes the hash to
+ * scr_map_entry_str_c_h. */
+const ScrMapCEntry *scr_map_entry_str_c(const ScrMap *m, const ScrStr *key) {
+#if SCR_STR_HASH_CACHE
+  uint32_t h = key->hash;
+  if (__builtin_expect(h != 0, 1)) {
+    uint64_t bits = scr_map_filter_bits(scr_map_hash_widen(h));
+    if ((m->filter & bits) != bits) return NULL;
+    return scr_map_entry_str_c_h(m, key, h);
   }
 #endif
   return scr_map_entry_str_c_slow(m, key);
@@ -1729,7 +1837,7 @@ ScrMap *scr_map_clone_dyn(const ScrMap *source, bool keys_only) {
     ScrDyn *key = scr_map_dyn_key(source, (double)i);
     uint64_t value = keys_only ? 0 : scr_map_slot_from_ptr(scr_map_dyn_value(source, (double)i));
     scr_map_set(out, scr_map_hash_dyn(key), scr_map_slot_from_ptr(key), value);
-    scr_dyn_release(key);
+    scr_dyn_consumer_ops_acquire()->release(key);
   }
   return out;
 }
@@ -1740,7 +1848,7 @@ void scr_map_values_into(ScrMap *set, const ScrMap *source, bool checked) {
     uint64_t value = checked ? scr_map_slot_from_ptr(scr_map_dyn_value(source, (double)i)) : scr_map_val_at(source, i);
     if (set->key_kind == SCR_MAP_KEY_F64) value = scr_map_f64_bits(scr_map_slot_to_f64(value));
     scr_map_set(set, scr_map_hash_key(set, value), value, 0);
-    if (checked) scr_dyn_release(scr_map_slot_to_ptr(value));
+    if (checked) scr_dyn_consumer_ops_acquire()->release(scr_map_slot_to_ptr(value));
   }
 }
 
@@ -1776,6 +1884,11 @@ void scr_map_iter_exit(ScrMap *m) {
 
 /* ── seeded Set construction ───────────────────────────────────────────── */
 
+/* Upper bound on the entries a seeded Set reserves up front: 24 bytes of
+ * entry per element of the seed array, so a small array's duplicates never
+ * cost more than this many slots. */
+#define SCR_MAP_SEED_RESERVE_MAX 256
+
 /* `new Set(values)`: add() every element of one borrowed T[] in order —
  * duplicates overwrite the unit value in place, so first insertion
  * position wins (SameValueZero, exactly JS). The map is a set (value kind
@@ -1783,6 +1896,14 @@ void scr_map_iter_exit(ScrMap *m) {
  * f64, string, or an identity reference matching the array's element kind. */
 void scr_set_add_all(ScrMap *set, ScrArr *values) {
   size_t n = values->len;
+  /* The seed array's size is the entry count's upper bound, so reserve it
+   * once instead of growing through the capacity chain. Capped: a heavily
+   * duplicated seed array would otherwise over-allocate, and past the cap
+   * the usual geometric growth is a handful of reallocs. */
+  if (n > 2) {
+    size_t want = n < SCR_MAP_SEED_RESERVE_MAX ? n : SCR_MAP_SEED_RESERVE_MAX;
+    scr_map_reserve_entries(set, set->nentries + want);
+  }
   for (size_t i = 0; i < n; i++) {
     /* Packed values stay owned by the seed array throughout construction.
      * Avoid taking a temporary owner only to release it after insertion.

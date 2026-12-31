@@ -11,6 +11,7 @@
  * first touch them. Only an exiting worker thread returns pages, those
  * holding nothing but free blocks (scr_sa_trim, Linux). */
 #include "scr_runtime.h"
+#include <errno.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
@@ -61,6 +62,12 @@ static void scr_sa_thread_large_note(void);
 #include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/auxv.h>
+#include <sys/personality.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 
 /* Page policy. Chunk pages are committed by first touch, which on 4 KiB
  * pages is one fault (and page clear) per 4 KiB the bump pointers cross.
@@ -284,7 +291,7 @@ static void scr_sa_pf_populate(char *lo, char *hi) {
  * SCR_SA_PREFAULT_HEAP=0 keeps glibc's defaults and no polling.
  *
  * Where THP is in madvise mode none of this runs. The heap policy below
- * moves the heap to huge pages at the same 32 MiB, so the owner takes one
+ * moves the heap to huge pages from 8 MiB, so the owner takes one
  * fault per 2 MiB and faulting ahead saves it little, while the helper's
  * populates cost more: ranges it reaches before the owner advises them (and
  * the partial huge pages at the ends of each extension) stay on small pages,
@@ -297,6 +304,9 @@ static void scr_sa_pf_populate(char *lo, char *hi) {
 #include <unistd.h>
 #define SCR_SA_PF_HEAP 1
 #define SCR_SA_PF_HEAP_MIN ((size_t)32 << 20)
+/* SCR_SA_PREFAULT_HEAP, decided by scr_sa_pf_on before the helper's lock:
+ * 0 unknown, 1 off, 2 on. */
+static _Atomic(int) scr_sa_pf_heap_off;
 #define SCR_SA_PF_TOP_PAD ((size_t)16 << 20)
 #define SCR_SA_PF_POLL_NS 1000000L
 #define SCR_SA_PF_POLLS 64u
@@ -388,7 +398,13 @@ static void scr_sa_pf_forget(char *lo, char *hi) {
 static bool scr_sa_pf_on(void) {
   int s = atomic_load_explicit(&scr_sa_pf_state, memory_order_relaxed);
   if (s == 0) {
-    const char *v = getenv("SCR_SA_PREFAULT");
+    const char *v = scr_getenv("SCR_SA_PREFAULT");
+#ifdef SCR_SA_PF_HEAP
+    /* Both reads happen before the helper's lock. A locked environment read
+     * can allocate, and no allocator lock may be held across one. */
+    const char *heap = scr_getenv("SCR_SA_PREFAULT_HEAP");
+    atomic_store_explicit(&scr_sa_pf_heap_off, heap && heap[0] == '0' ? 1 : 2, memory_order_relaxed);
+#endif
     s = v && v[0] == '0' ? -1 : 1;
     atomic_store_explicit(&scr_sa_pf_state, s, memory_order_relaxed);
   }
@@ -440,12 +456,13 @@ static void scr_sa_prefault(char *lo, char *hi) {
     scr_sa_pf_atfork = true;
 #ifdef SCR_SA_PF_HEAP
     /* Nobody waits on the condition yet: give it the monotonic clock for
-     * the helper's polls (no polls without it). */
-    const char *v = getenv("SCR_SA_PREFAULT_HEAP");
+     * the helper's polls (no polls without it). scr_sa_pf_on read the
+     * variable before this lock: no environment read happens here. */
+    bool heap_off = atomic_load_explicit(&scr_sa_pf_heap_off, memory_order_relaxed) == 1;
     long page = sysconf(_SC_PAGESIZE);
     char thp = scr_sa_thp_mode();
     pthread_condattr_t ca;
-    if (!(v && v[0] == '0') && thp != 'm' && page > 0 && pthread_condattr_init(&ca) == 0) {
+    if (!heap_off && thp != 'm' && page > 0 && pthread_condattr_init(&ca) == 0) {
       if (pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) == 0) {
         pthread_cond_destroy(&scr_sa_pf_cond);
         pthread_cond_init(&scr_sa_pf_cond, &ca);
@@ -547,8 +564,10 @@ static void scr_sa_prefault_ahead(unsigned c, char *lo, char *hi) {
  * memory when the glibc.malloc.hugetlb tunable is set in the environment,
  * which a program cannot do for itself. So once the brk heap has grown
  * past SCR_SA_HEAP_HUGE_AFTER (small programs keep small pages and their
- * RSS), every large allocation advises the heap grown since the previous
- * one, and the aligned interior of a block mapped outside the heap.
+ * RSS; 8 MiB covers the 20-30 MiB heaps a compiler settles at, which a
+ * 32 MiB trigger left entirely on 4 KiB pages), every large allocation
+ * advises the heap grown since the previous one, and the aligned interior
+ * of a block mapped outside the heap.
  * glibc grows the heap by its top pad beyond each request; the default
  * (128 KiB) is smaller than a huge page, so every 2 MiB range would be
  * first touched while it still straddles the heap end, where it can only
@@ -559,7 +578,7 @@ static void scr_sa_prefault_ahead(unsigned c, char *lo, char *hi) {
 #include <malloc.h>
 #include <stdatomic.h>
 #include <unistd.h>
-#define SCR_SA_HEAP_HUGE_AFTER ((uintptr_t)32 << 20)
+#define SCR_SA_HEAP_HUGE_AFTER ((uintptr_t)8 << 20)
 #define SCR_SA_HEAP_TOP_PAD (32 << 20)
 #define SCR_SA_HEAP_MMAP_THRESHOLD (32 << 20) /* glibc's adaptive maximum */
 #define SCR_SA_HEAP_TRIM_THRESHOLD (64 << 20) /* twice that, as glibc keeps it */
@@ -682,7 +701,7 @@ static void scr_sa_thread_heap_note(void *p, size_t n) {
   if (mode == 2) return;
   if (mode == 0) {
     int undecided = 0;
-    const char *tunables = getenv("GLIBC_TUNABLES");
+    const char *tunables = scr_getenv("GLIBC_TUNABLES");
     FILE *f = fopen("/proc/sys/vm/overcommit_memory", "r");
     int overcommit = f ? fgetc(f) : '0';
     if (f) fclose(f);
@@ -783,12 +802,21 @@ static void scr_sa_large_note(void *p, size_t n) {
  * handed out in chunks of SCR_SA_CHUNK bytes: each arena carves a size
  * class from a chunk of its own until the chunk is full, then takes another.
  * On Linux the window lies in [4 GiB, 32 GiB), clear of executables loaded
- * low and their heaps, and also holds the program-lifetime region (below);
- * elsewhere it lies anywhere. Chunks come from the window's top with one
+ * low and their heaps, and on macOS at SCR_WINDOW_BASE; there it also holds
+ * the program-lifetime region (below). Elsewhere it lies anywhere. Chunks come from the window's top with one
  * atomic add, or from the chunks that discarded workers returned whole
  * (scr_sa_spare). A host that refuses the whole window (valgrind limits the
  * address space) gets a smaller one, down to SCR_SA_WINDOW_MIN; an exhausted
- * or refused window leaves small blocks to the system allocator. */
+ * or refused window leaves small blocks to the system allocator.
+ *
+ * Where it starts differs from run to run (scr_sa_window_slide), by a whole
+ * number of chunks: a block's address then cannot be known before the
+ * process runs, while its offset in its chunk, and so its alignment and its
+ * place in a cache line and in a huge page, and the order of any two blocks
+ * stay what they were. The fast paths read the start from scr_sa.base either
+ * way. The window has the same size whatever the slide: the range keeps
+ * SCR_SA_SLIDE_CHUNKS chunks free for it, so a program's heap limit does not
+ * depend on the draw. */
 #ifdef SCR_WORKERS
 #define SCR_SA_ARENAS 32u
 #else
@@ -831,7 +859,55 @@ static void scr_sa_window_lock_take(void) { scr_sa_spin_take(&scr_sa_window_lock
 
 static void scr_sa_window_lock_drop(void) { __atomic_clear(&scr_sa_window_lock, __ATOMIC_RELEASE); }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(SCR_COMPACT_REFS)
+/* The starts the window can have: 1024 of them, 4 GiB of the range. */
+#define SCR_SA_SLIDE_CHUNKS 1024u
+#define SCR_SA_SLIDE_SPAN ((size_t)SCR_SA_SLIDE_CHUNKS << SCR_SA_CHUNK_SHIFT)
+_Static_assert((SCR_SA_SLIDE_CHUNKS & (SCR_SA_SLIDE_CHUNKS - 1)) == 0, "the slide is masked to a chunk count");
+
+/* How far past its lowest start this process's window begins: a multiple of
+ * SCR_SA_CHUNK below SCR_SA_SLIDE_SPAN, drawn once.
+ *
+ * A process whose address-space randomization is switched off keeps the
+ * lowest start, as its stack and mappings keep their addresses: on Linux
+ * the ADDR_NO_RANDOMIZE personality, which `setarch -R` sets and gdb sets
+ * for the programs it starts; on macOS an image loaded without a slide,
+ * which is how lldb starts programs. A watchpoint or a recorded address is
+ * then good for the next run too.
+ *
+ * Linux draws from the sixteen bytes the kernel hands every process
+ * (AT_RANDOM), which takes no system call and cannot fail. The C library
+ * takes its stack protector and pointer guard from the same bytes, so the
+ * slide is a mix of all of them and names none. macOS asks the system's
+ * generator. */
+#if defined(__linux__)
+/* splitmix64's finalizer. */
+static uint64_t scr_sa_slide_mix(uint64_t x) {
+  x ^= x >> 30;
+  x *= UINT64_C(0xbf58476d1ce4e5b9);
+  x ^= x >> 27;
+  x *= UINT64_C(0x94d049bb133111eb);
+  return x ^ x >> 31;
+}
+#endif
+
+static size_t scr_sa_window_slide(void) {
+  uint64_t r;
+#if defined(__linux__)
+  int persona = personality(0xffffffff);
+  if (persona != -1 && (persona & ADDR_NO_RANDOMIZE)) return 0;
+  const unsigned char *bytes = (const unsigned char *)getauxval(AT_RANDOM);
+  if (!bytes) return 0;
+  uint64_t half[2];
+  memcpy(half, bytes, sizeof half);
+  r = scr_sa_slide_mix(scr_sa_slide_mix(half[0]) ^ half[1]);
+#else
+  if (_dyld_get_image_vmaddr_slide(0) == 0) return 0;
+  arc4random_buf(&r, sizeof r);
+#endif
+  return (size_t)(r >> 32 & (SCR_SA_SLIDE_CHUNKS - 1)) << SCR_SA_CHUNK_SHIFT;
+}
+
 /* Maps `size` bytes at `at` exactly, as scr_sa_map does anywhere; NULL if
  * refused. */
 static char *scr_sa_map_at(void *at, size_t size) {
@@ -865,10 +941,27 @@ static bool scr_sa_window_reserve(void) {
     char *p = NULL;
     size_t size = 0;
 #ifdef __linux__
-    for (size_t start = (size_t)4 << 30; !p && start <= (size_t)16 << 30; start *= 2) {
-      size = ((size_t)32 << 30) - start;
+    size_t slide = scr_sa_window_slide();
+    for (size_t low = (size_t)4 << 30; !p && low <= (size_t)16 << 30; low *= 2) {
+      /* What the range holds above every start. */
+      size = ((size_t)32 << 30) - low - SCR_SA_SLIDE_SPAN;
       if (size > SCR_SA_WINDOW_WANT) size = SCR_SA_WINDOW_WANT;
-      while (size >= SCR_SA_WINDOW_MIN && !(p = scr_sa_map_at((void *)start, size))) size /= 2;
+      while (size >= SCR_SA_WINDOW_MIN && !(p = scr_sa_map_at((void *)(low + slide), size))) size /= 2;
+    }
+#elif defined(SCR_COMPACT_REFS)
+    /* The window starts one chunk past its mapping's start, which stays
+     * inaccessible: an object at offset 0 from the base would encode as 0,
+     * the NULL reference (Linux's window starts at 4 GiB or above, so its
+     * references are never 0). The 32 GiB that references reach hold that
+     * chunk, the slide and the whole window. */
+    _Static_assert(SCR_SA_SLIDE_SPAN + SCR_SA_WINDOW_WANT <= (size_t)32 << 30,
+                   "the slid window lies within reach of a 32-bit reference");
+    char *at = (char *)(uintptr_t)SCR_WINDOW_BASE + scr_sa_window_slide();
+    size = SCR_SA_WINDOW_WANT;
+    while (size >= SCR_SA_WINDOW_MIN && !(p = scr_sa_map_at(at, size + SCR_SA_CHUNK))) size /= 2;
+    if (p) {
+      (void)mprotect(p, SCR_SA_CHUNK, PROT_NONE);
+      p += SCR_SA_CHUNK;
     }
 #endif
     if (!p)
@@ -893,6 +986,12 @@ static bool scr_sa_window_reserve(void) {
   scr_sa_window_lock_drop();
   return __atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE) != NULL;
 }
+
+#ifdef SCR_SA_TEST
+/* The allocator checks start with the window reserved, the state a program
+ * reaches with its first allocation past the scratch budget. */
+void scr_sa_test_reserve_window(void) { (void)scr_sa_window_reserve(); }
+#endif
 
 /* Takes n contiguous chunks for `owner` (their chunk-table entry); NULL
  * when the window has no room left. */
@@ -1727,8 +1826,8 @@ static void scr_sa_trim(void) {
   for (unsigned c = 0; c < SCR_SA_NLARGE && free_bytes < SCR_SA_TRIM_MIN; c++)
     for (ScrSaBlock *b = scr_sa_large[scr_sa_arena].free[c]; b && free_bytes < SCR_SA_TRIM_MIN; b = b->next)
       free_bytes += scr_sa_large_size(c);
-  const char *stats = getenv("SCR_SA_STATS");
-  const char *off = getenv("SCR_SA_TRIM");
+  const char *stats = scr_getenv("SCR_SA_STATS");
+  const char *off = scr_getenv("SCR_SA_TRIM");
   bool trim = free_bytes >= SCR_SA_TRIM_MIN && !(off && off[0] == '0');
   memset(scr_sa_trim_stats, 0, sizeof scr_sa_trim_stats);
   if (!trim && stats && stats[0] == '1')
@@ -1842,7 +1941,7 @@ static ScrSaKeep *scr_sa_parked_keep[SCR_SA_ARENAS]; /* of discards that wait */
 
 /* SCR_SA_DISCARD: 0 off, 1 on (the default), 2 poison. */
 static int scr_sa_discard_mode(void) {
-  const char *mode = getenv("SCR_SA_DISCARD");
+  const char *mode = scr_getenv("SCR_SA_DISCARD");
   if (!mode) return 1;
   if (strcmp(mode, "0") == 0) return 0;
   return strcmp(mode, "poison") == 0 ? 2 : 1;
@@ -1969,6 +2068,35 @@ static bool scr_sa_keep_remove(ScrSaKeep *k, const void *p) {
   return false;
 }
 
+/* Whether the keep registry holds a record of p. */
+static bool scr_sa_keep_has(const ScrSaKeep *k, const void *p) {
+  if (!k->live) return false;
+  for (size_t j = scr_sa_sys_slot(p, k->cap); k->sys[j]; j = (j + 1) & (k->cap - 1)) {
+    if (k->sys[j] == p) return true;
+  }
+  return false;
+}
+
+#ifdef SCR_SA_TEST
+/* The allocator checks: whether the calling thread's keep registry records a
+ * block. A grow that leaves a run at a new address must have moved its
+ * record. Always false where the registry is not compiled (non-worker
+ * builds). */
+bool scr_sa_test_keep_has(const void *p) { return scr_sa_keep != NULL && scr_sa_keep_has(scr_sa_keep, p); }
+
+/* How many records of p the calling thread's keep registry holds: a block
+ * registered twice is freed twice when the worker's memory goes back. */
+size_t scr_sa_test_keep_count(const void *p) {
+  ScrSaKeep *k = scr_sa_keep;
+  if (!k || !k->live) return 0;
+  size_t n = 0;
+  for (size_t j = scr_sa_sys_slot(p, k->cap); k->sys[j]; j = (j + 1) & (k->cap - 1)) {
+    if (k->sys[j] == p) n++;
+  }
+  return n;
+}
+#endif
+
 /* The calling thread's arena keeps the worker's memory (it shared): the
  * free lists set aside go back, followed by the worker's own free blocks,
  * and so do the returned regions, past which the worker carved. */
@@ -2012,6 +2140,46 @@ static void scr_sa_discard(ScrSaKeep *k) {
   uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
   if (page == 0 || page == (uintptr_t)-1) page = 4096;
   size_t returned = 0, sys_bytes = 0, sys_blocks = 0;
+  /* The registry first: every block it names must be released while its
+   * chunk is still the worker's. Releasing chunks first would let another
+   * thread reuse a recorded range before the registry was consumed. */
+  if (!k->poison)
+    for (size_t s = 0; s < k->cap; s++) {
+      void *p = k->sys[s];
+      if (!p || p == SCR_SA_SYS_GONE) continue;
+      uintptr_t off = (uintptr_t)p - (uintptr_t)scr_sa_window;
+      if (off < (uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT) {
+        /* A window block: a run goes back to the window; a block of a large
+         * class becomes a trimmed free block of the arena. */
+        unsigned e = scr_sa_chunks[off >> SCR_SA_CHUNK_SHIFT];
+        if (e == SCR_SA_RUN_HEAD) {
+          returned += scr_sa_large_bytes(p, e);
+          scr_sa_run_free(p);
+        } else if ((e & SCR_SA_LARGE_TAG) && e < SCR_SA_RUN_HEAD) {
+          unsigned c = e & 0xff;
+          size_t sz = scr_sa_large_size(c);
+          char *lo = (char *)(((uintptr_t)p + page) & ~(page - 1)), *hi = (char *)(((uintptr_t)p + sz) & ~(page - 1));
+          ScrSaLarge *l = &scr_sa_large[scr_sa_arena];
+          ScrSaBlock *b = p;
+          if (hi > lo) {
+            scr_sa_pages_return(lo, hi);
+            returned += (size_t)(hi - lo);
+            b->next = l->trimmed[c];
+            l->trimmed[c] = b;
+          } else {
+            b->next = l->free[c];
+            l->free[c] = b;
+          }
+          __atomic_fetch_sub(&scr_sa_large_live, sz, __ATOMIC_RELAXED);
+        }
+        continue;
+      }
+#if defined(__GLIBC__)
+      sys_bytes += malloc_usable_size(p);
+#endif
+      sys_blocks++;
+      free(p);
+    }
   for (unsigned c = 0; c < SCR_SA_NCLASS; c++) {
     char *lo = k->start[c], *top = scr_sa.bump[c], *lim = scr_sa.lim[c];
     char *bump = k->front_bump[c], *limit = k->front_lim[c];
@@ -2085,47 +2253,10 @@ static void scr_sa_discard(ScrSaKeep *k) {
       b->next = scr_sa.free[c];
       scr_sa.free[c] = b;
     }
-  if (!k->poison)
-    for (size_t s = 0; s < k->cap; s++) {
-      void *p = k->sys[s];
-      if (!p || p == SCR_SA_SYS_GONE) continue;
-      uintptr_t off = (uintptr_t)p - (uintptr_t)scr_sa_window;
-      if (off < (uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT) {
-        /* A window block: a run goes back to the window; a block of a large
-         * class becomes a trimmed free block of the arena. */
-        unsigned e = scr_sa_chunks[off >> SCR_SA_CHUNK_SHIFT];
-        if (e == SCR_SA_RUN_HEAD) {
-          returned += scr_sa_large_bytes(p, e);
-          scr_sa_run_free(p);
-        } else if ((e & SCR_SA_LARGE_TAG) && e < SCR_SA_RUN_HEAD) {
-          unsigned c = e & 0xff;
-          size_t sz = scr_sa_large_size(c);
-          char *lo = (char *)(((uintptr_t)p + page) & ~(page - 1)), *hi = (char *)(((uintptr_t)p + sz) & ~(page - 1));
-          ScrSaLarge *l = &scr_sa_large[scr_sa_arena];
-          ScrSaBlock *b = p;
-          if (hi > lo) {
-            scr_sa_pages_return(lo, hi);
-            returned += (size_t)(hi - lo);
-            b->next = l->trimmed[c];
-            l->trimmed[c] = b;
-          } else {
-            b->next = l->free[c];
-            l->free[c] = b;
-          }
-          __atomic_fetch_sub(&scr_sa_large_live, sz, __ATOMIC_RELAXED);
-        }
-        continue;
-      }
-#if defined(__GLIBC__)
-      sys_bytes += malloc_usable_size(p);
-#endif
-      sys_blocks++;
-      free(p);
-    }
 #if defined(__GLIBC__)
   if (sys_blocks) (void)malloc_trim(0);
 #endif
-  const char *stats = getenv("SCR_SA_STATS");
+  const char *stats = scr_getenv("SCR_SA_STATS");
   if (stats && stats[0] == '1')
     fprintf(stderr, "scr_sa: discard arena %d returned %zu MB, %zu system blocks (%zu MB)\n", scr_sa_arena,
             returned >> 20, sys_blocks, sys_bytes >> 20);
@@ -2137,6 +2268,24 @@ static void scr_sa_discard(ScrSaKeep *k) {
 /* Hooks of the allocator's system paths and of sharing (scr_rc.h). */
 static void scr_sa_keep_note_system(void *p) {
   if (p && scr_sa_keep) scr_sa_keep_add(scr_sa_keep, p);
+}
+
+/* A block that leaves p for q keeps the worker's record with it: a record
+ * left at the old address names a range the block no longer occupies, so it
+ * goes, and the destination is recorded exactly once. A grow's allocation
+ * path may already have recorded the destination, and a promoted small-class
+ * block had no record at all; both end with one record at q. Every path of a
+ * grow that returns a block at a new address moves the record. */
+static void scr_sa_keep_move(void *from, void *to) {
+  ScrSaKeep *k = scr_sa_keep;
+  if (!k || from == to) return;
+  (void)scr_sa_keep_remove(k, from);
+  /* Only a block the keep records is recorded: a run or a large-class block
+   * (and a system block, which its allocation already recorded). A small
+   * class block is never recorded, because its free is the inline fast path,
+   * which does not consult the registry: a record would outlive the block
+   * and the discard would release a stale pointer after chunks went back. */
+  if (!scr_sa_keep_has(k, to) && scr_mem_block_size(to) > SCR_SA_MAX) scr_sa_keep_add(k, to);
 }
 
 void scr_sa_thread_shares(void) {
@@ -2260,7 +2409,7 @@ static _Atomic(long) scr_sa_delay_grown_ms; /* 0 until a discard proved too earl
 static _Atomic(long) scr_sa_discarded_ms;   /* when the helper last discarded; 0: not since */
 
 static long scr_sa_env_ms(const char *name, long fallback) {
-  const char *value = getenv(name);
+  const char *value = scr_getenv(name);
   if (!value) return fallback;
   long ms = strtol(value, NULL, 10);
   return ms < 0 ? 0 : ms;
@@ -2580,6 +2729,26 @@ static inline bool scr_sa_window_required(void) {
  * (group arenas): they take it from the window when the program requires it. */
 bool scr_sa_refs_required(void) { return scr_sa_window_required(); }
 
+#if SCR_SMALL_ALLOC
+/* Small blocks a program may take from the system allocator before the
+ * window is reserved (scr_sa_slow). A program whose allocations are only
+ * its startup objects (process.argv and the strings and arrays around it)
+ * then starts without the window's mapping, its chunk metadata and the
+ * core-pattern read. The blocks it made are system blocks: they free and
+ * realloc through the system allocator, as every block outside the window
+ * already does, and a program that stores references in 32-bit fields is
+ * served from the window from its first allocation. The first small
+ * allocation past the budget reserves the window as it always did. */
+#ifndef SCR_SA_SCRATCH_BYTES
+#define SCR_SA_SCRATCH_BYTES ((size_t)64 << 10)
+#endif
+static bool scr_sa_scratch_take(size_t n) {
+  static size_t used;
+  size_t before = __atomic_fetch_add(&used, n, __ATOMIC_RELAXED);
+  return before + n <= SCR_SA_SCRATCH_BYTES;
+}
+#endif
+
 /* The window has no room left (for a reference block, or for the region of
  * program-lifetime objects): ended as Node ends at its heap limit, with this
  * message and an abort. */
@@ -2592,7 +2761,16 @@ static _Noreturn void scr_sa_window_limit(void) {
 /* Runs once per class (to reserve the window and open a chunk) and then only for
  * blocks the fast path does not serve. */
 __attribute__((cold, noinline)) void *scr_sa_slow(size_t n, bool zero) {
-  if (n - 1 < SCR_SA_MAX && (scr_sa.span || (!scr_sa_refused && scr_sa_reserve()))) {
+  bool scratch = false;
+#if SCR_SMALL_ALLOC
+  /* See scr_sa_scratch_take. The window is process-wide and its reservation
+   * is what a program's startup set avoids: once it exists, every thread
+   * takes its arena as before. */
+  scratch = n - 1 < SCR_SA_MAX && !scr_sa.span && !scr_sa_refused &&
+            __atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE) == NULL &&
+            !scr_sa_window_required() && scr_sa_scratch_take(n);
+#endif
+  if (!scratch && n - 1 < SCR_SA_MAX && (scr_sa.span || (!scr_sa_refused && scr_sa_reserve()))) {
     unsigned c = scr_sa_class(n);
 #ifdef SCR_WORKERS
     /* A claimed arena may be a parked one with free blocks and bump room,
@@ -2745,7 +2923,49 @@ __attribute__((noinline)) void *scr_sa_slow_ref(size_t n, bool zero) {
   return p;
 }
 
+#ifdef SCR_SA_TEST
+/* Set by the allocator checks: the next run move fails the way a kernel
+ * before 6.17 fails a fixed move that spans mappings (the destination is
+ * unmapped). Consumed once. */
+bool scr_sa_test_fail_move;
+/* The next destination map of a run move, the next re-map of the run it
+ * left, and the next move back into that run fail the way an exhausted
+ * address space fails them. Consumed once. */
+bool scr_sa_test_fail_map_dest;
+bool scr_sa_test_fail_map_src;
+bool scr_sa_test_fail_move_back;
+#endif
+
 #if defined(__linux__) && defined(MREMAP_FIXED)
+/* Reports a grow whose new range could not be mapped, with the numbers a
+ * failure report needs: both runs' addresses and sizes, the errno and the
+ * window's bounds. A grow never traps for this: the caller copies the block
+ * into a fresh run instead, and the range that could not be mapped is burned
+ * so no free list hands it out again. */
+static void scr_sa_move_refused(const char *what, int err, const void *p, size_t have, const void *q,
+                                size_t n) {
+  char *w = __atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE);
+  char line[320];
+  int len = snprintf(line, sizeof line,
+                     "scriptc: grow could not map %s (errno %d): run %p of %zu bytes, new run %p of "
+                     "%zu bytes, window %p of %zu chunks\n",
+                     what, err, p, have, q, n, (void *)w, scr_sa_window_chunks);
+  if (len > 0) (void)!write(2, line, (size_t)(len < (int)sizeof line ? len : (int)sizeof line - 1));
+}
+
+/* Takes the window range q of n bytes out of circulation: it could not be
+ * mapped, so handing it out again would hand out unmapped memory. Marked as a
+ * run, which no free list names. */
+static void scr_sa_run_burn(char *q, size_t n) {
+  size_t i = (size_t)(q - scr_sa_window) >> SCR_SA_CHUNK_SHIFT;
+  size_t chunks = (n + SCR_SA_CHUNK - 1) >> SCR_SA_CHUNK_SHIFT;
+  if (i >= scr_sa_window_chunks || chunks == 0) return;
+  if (i + chunks > scr_sa_window_chunks) chunks = scr_sa_window_chunks - i;
+  scr_sa_chunk_set(i, (uint16_t)SCR_SA_RUN_HEAD);
+  scr_sa_run_chunks[i] = (uint16_t)chunks;
+  for (size_t k = 1; k < chunks; k++) scr_sa_chunk_set(i + k, (uint16_t)SCR_SA_RUN_NEXT);
+}
+
 /* Grows the run p of `have` bytes to a run of n bytes (n > SCR_SA_LARGE_MAX)
  * by moving its pages to a new run, as the system allocator grows a mapped
  * block, instead of copying them; NULL when p is no run or the window has no
@@ -2759,13 +2979,74 @@ static void *scr_sa_run_move(void *p, size_t have, size_t n) {
     return NULL;
   char *q = scr_sa_run_take((n + SCR_SA_CHUNK - 1) >> SCR_SA_CHUNK_SHIFT, n, false);
   if (!q) return NULL;
-  if (mremap(p, have, have, MREMAP_MAYMOVE | MREMAP_FIXED, q) != q) {
+#ifdef SCR_SA_TEST
+  bool move_failed = scr_sa_test_fail_move;
+  scr_sa_test_fail_move = false;
+  if (move_failed) {
+    /* The test hook stands in for a kernel before 6.17, whose failed fixed
+     * move has already unmapped the destination range. */
+    (void)munmap(q, have);
+  }
+#endif
+  if (
+#ifdef SCR_SA_TEST
+      move_failed ||
+#endif
+      mremap(p, have, have, MREMAP_MAYMOVE | MREMAP_FIXED, q) != q) {
+    /* A failed fixed move has unmapped the destination already (the kernel
+     * unmaps it before doing the move; before 6.17 a move that spans
+     * mappings fails there), so map the new run again before copying into
+     * it. A new run that cannot be mapped costs this grow its move, not the
+     * program: the block stays where it is, the caller copies it, and the
+     * range that could not be mapped is burned. */
+#ifdef SCR_SA_TEST
+    bool dest_failed = scr_sa_test_fail_map_dest;
+    scr_sa_test_fail_map_dest = false;
+#else
+    bool dest_failed = false;
+#endif
+    if (dest_failed ||
+        mmap(q, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) != q) {
+      scr_sa_move_refused("the new run", dest_failed ? ENOMEM : errno, p, have, q, n);
+      scr_sa_run_burn(q, n);
+      return NULL;
+    }
     memcpy(q, p, have);
     scr_sa_run_free(p);
+#ifdef SCR_SA_TRIM
+    scr_sa_keep_move(p, q);
+#endif
     return q;
   }
-  if (mmap(p, have, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) != p)
-    scr_trap("scriptc: out of memory\n");
+#ifdef SCR_SA_TEST
+  bool src_failed = scr_sa_test_fail_map_src;
+  scr_sa_test_fail_map_src = false;
+#else
+  bool src_failed = false;
+#endif
+  if (src_failed ||
+      mmap(p, have, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED | MAP_NORESERVE, -1, 0) != p) {
+    /* The page move worked but the old range cannot be mapped back as a
+     * zeroed run. The contents are at the new run: give them back to the old
+     * one when the kernel allows it, and keep them at the new run when it
+     * does not, burning the range that cannot be mapped. */
+    scr_sa_move_refused("the old run back", src_failed ? ENOMEM : errno, p, have, q, n);
+#ifdef SCR_SA_TEST
+    bool back_failed = scr_sa_test_fail_move_back;
+    scr_sa_test_fail_move_back = false;
+#else
+    bool back_failed = false;
+#endif
+    if (!back_failed && mremap(q, have, have, MREMAP_MAYMOVE | MREMAP_FIXED, p) == p) {
+      scr_sa_run_burn(q, n);
+      return NULL;
+    }
+    scr_sa_run_burn(p, have);
+#ifdef SCR_SA_TRIM
+    scr_sa_keep_move(p, q);
+#endif
+    return q;
+  }
 #ifdef SCR_SA_THP
   (void)madvise(p, have, MADV_NOHUGEPAGE);
 #endif
@@ -2774,7 +3055,7 @@ static void *scr_sa_run_move(void *p, size_t have, size_t n) {
 #endif
   scr_sa_run_release(p, true);
 #ifdef SCR_SA_TRIM
-  if (scr_sa_keep && scr_sa_keep_remove(scr_sa_keep, p)) scr_sa_keep_add(scr_sa_keep, q);
+  scr_sa_keep_move(p, q);
 #endif
   return q;
 }
@@ -2802,7 +3083,7 @@ void *scr_mem_realloc_ref(void *p, size_t n) {
     char *q = w ? scr_sa_run_take(1, n, false) : NULL;
     if (q) {
 #ifdef SCR_SA_TRIM
-      if (scr_sa_keep) scr_sa_keep_add(scr_sa_keep, q);
+      scr_sa_keep_move(p, q);
 #endif
       memcpy(q, p, have);
       scr_mem_free(p);
@@ -2827,6 +3108,9 @@ void *scr_mem_realloc_ref(void *p, size_t n) {
   }
   void *q = scr_mem_alloc_ref(n ? n : 1);
   if (!q) return NULL;
+#ifdef SCR_SA_TRIM
+  scr_sa_keep_move(p, q);
+#endif
   memcpy(q, p, have < n ? have : n);
   scr_mem_free(p);
   return q;
@@ -2849,8 +3133,12 @@ size_t scr_mem_block_size(const void *p) {
 
 void *scr_mem_realloc(void *p, size_t n) {
   if (!p) return scr_mem_alloc(n);
-  /* A large window block stays in the window. */
-  uintptr_t w = (uintptr_t)scr_sa_window, woff = (uintptr_t)p - w;
+  /* A large window block stays in the window. The window's start is published
+   * by an atomic store, so it is read atomically here too: a plain read of it
+   * races with the thread that reserves the window (ThreadSanitizer reports it
+   * in the region test's worker threads), and the acquire also orders the
+   * chunk count and the class tables the reservation writes first. */
+  uintptr_t w = (uintptr_t)__atomic_load_n(&scr_sa_window, __ATOMIC_ACQUIRE), woff = (uintptr_t)p - w;
   if (w && woff < (uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT &&
       (scr_sa_chunks[woff >> SCR_SA_CHUNK_SHIFT] & SCR_SA_LARGE_TAG))
     return scr_mem_realloc_ref(p, n);
@@ -2862,8 +3150,7 @@ void *scr_mem_realloc(void *p, size_t n) {
 #ifdef SCR_WORKERS
   else if ((have = scr_sa_foreign_size(p)) != 0) {
     /* Another arena's block: move it into this thread's allocator. */
-  } else if (scr_sa_window && (uintptr_t)p - (uintptr_t)scr_sa_window <
-                                  (uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT) {
+  } else if (w && (uintptr_t)p - w < (uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT) {
     /* A block that went back with a discarded worker's memory. */
     have = 0;
   }
@@ -3135,7 +3422,7 @@ void scr_mem_order_for_free(void **ptrs, size_t n, size_t offset) {
  * reports them (glibc's mallinfo2, the Darwin malloc zones, the Windows CRT
  * heap, or the sanitizer's allocator in sanitized builds). Walks the free
  * lists, so the cost grows with the number of free blocks. */
-#if defined(__linux__) && SCR_SMALL_ALLOC
+#ifdef SCR_COMPACT_REFS
 static void scr_plr_heap_stats(size_t *held, size_t *used);
 #endif
 
@@ -3189,7 +3476,7 @@ void scr_heap_stats(double *total, double *used) {
     sys_used = s.allocated;
   }
 #endif
-#if defined(__linux__) && SCR_SMALL_ALLOC
+#ifdef SCR_COMPACT_REFS
   /* Compact class instances (the program-lifetime region below). */
   size_t region_held, region_used;
   scr_plr_heap_stats(&region_held, &region_used);
@@ -3267,18 +3554,19 @@ void scr_heap_trim(void) {
  * Pages are committed by first touch and start zeroed. Its strings are
  * arrays rather than literals: programs without compact classes then link
  * none of this, where literals would stay in the unit's merged strings. */
-#if defined(__linux__) && SCR_SMALL_ALLOC
+#ifdef SCR_COMPACT_REFS
 #include <sys/mman.h>
 
 #define SCR_PLR_CHUNK ((size_t)1 << 20)
-/* References are 32-bit addresses of 8-byte units, so the region's chunks
- * must end by SCR_PLR_END: they come from the window (scr_sa_window_reserve,
- * which on Linux places it in [4 GiB, 32 GiB)), together with the small
+/* References are 32-bit offsets from SCR_WINDOW_BASE in 8-byte units, so
+ * the region's chunks must lie in [SCR_WINDOW_BASE, SCR_PLR_END): they come
+ * from the window (scr_sa_window_reserve, which places it in [4 GiB, 32 GiB)
+ * on Linux and at SCR_WINDOW_BASE on macOS), together with the small
  * blocks. Past the region's first SCR_SA_HUGE_AFTER bytes its window chunks
  * use transparent huge pages, as size classes do: a large heap of instances
  * takes 512 times fewer page faults and TLB entries, and a small program
  * stays on small pages. */
-#define SCR_PLR_END ((uintptr_t)32 << 30)
+#define SCR_PLR_END ((uintptr_t)SCR_WINDOW_BASE + ((uintptr_t)32 << 30))
 
 static size_t scr_plr_window_chunks; /* window chunks taken; under scr_plr_lock */
 static char *scr_plr_cur, *scr_plr_end; /* the rest of the last of them */
@@ -3298,10 +3586,10 @@ static _Noreturn void scr_plr_out_of_memory(void) { scr_sa_window_limit(); }
 static __attribute__((noinline)) void scr_plr_reserve(void) {
   /* scr_trap is the runtime's failure path (scr_exception.c); the
    * allocator's standalone test defines its own (scr_alloc.test.c). */
-  if (!scr_sa_window_reserve() ||
+  if (!scr_sa_window_reserve() || (uintptr_t)scr_sa_window < (uintptr_t)SCR_WINDOW_BASE ||
       (uintptr_t)scr_sa_window + ((uintptr_t)scr_sa_window_chunks << SCR_SA_CHUNK_SHIFT) > SCR_PLR_END) {
     static const char message[] =
-        "scriptc: cannot reserve address space below 32 GiB for program-lifetime objects\n";
+        "scriptc: cannot reserve the address space for program-lifetime objects\n";
     scr_trap(message);
   }
 }
@@ -3320,7 +3608,9 @@ static char *scr_plr_take(size_t size) {
       __atomic_clear(&scr_plr_lock, __ATOMIC_RELEASE);
       return NULL;
     }
+#ifdef SCR_SA_THP
     huge = scr_plr_window_chunks >= SCR_SA_HUGE_AFTER / SCR_SA_CHUNK;
+#endif
     scr_plr_window_chunks += n;
     scr_plr_cur = fresh;
     scr_plr_end = fresh + (n << SCR_SA_CHUNK_SHIFT);
@@ -3394,7 +3684,7 @@ static void scr_plr_thread_end(void *unused) {
   __atomic_fetch_sub(&scr_plr_held, returned, __ATOMIC_RELAXED);
   __atomic_fetch_sub(&scr_plr_waste, scr_plr_mine_waste, __ATOMIC_RELAXED);
   scr_plr_mine_waste = 0;
-  const char *stats = getenv("SCR_SA_STATS");
+  const char *stats = scr_getenv("SCR_SA_STATS");
   if (stats && stats[0] == '1') fprintf(stderr, stats_line, returned >> 20);
 }
 

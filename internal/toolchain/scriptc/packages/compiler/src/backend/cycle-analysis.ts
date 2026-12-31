@@ -11,14 +11,18 @@ import {
   STRING,
   VOID,
 } from "../ir/ir.js";
+import { everyModuleNode } from "../ir/traverse.js";
 import { type CycleMutability, computeCycleMutability, fieldKey } from "./cycle-mutability.js";
+import { weakKeyUnits } from "./weak-keys.js";
 
 /** Cycle capability for native code generation.
  * Nodes are shape units and unions; edges are the references their fields
  * and arms can hold (collections flattened into their element, key and
  * value types). Closures, checked values, class values, caught values and
  * promises are INTRINSIC: they can reach anything, so a unit holding one is
- * on a potential cycle. Strings never are.
+ * on a potential cycle. So is a unit whose values are keys of a WeakMap or
+ * WeakSet: the entry's value can reference anything (weak-keys.ts). Strings
+ * never are.
  *
  * An edge is IMMUTABLE when it can only be stored while its owner is still
  * under construction (cycle-mutability.ts derives this from the IR): such an
@@ -35,18 +39,125 @@ import { type CycleMutability, computeCycleMutability, fieldKey } from "./cycle-
  * subclass and retain touches the cycle header, so header presence must be
  * uniform across an extends tree): a unit is cycle-capable iff ANY member
  * is — every backend uses the same grouping. */
+/** The record shapes the program gives a prototype with
+ * Object.setPrototypeOf (reflection.ts lowers the receiver through a live
+ * `dynFrom`). A receiver owns the reference in a hidden slot, so its shape
+ * must be traced for the collector to walk the edge and reclaim a prototype
+ * whose closure captures the receiver; the emitter adds these shapes to the
+ * traced set and emits the slot (llvm/shapes.ts recordPrototypeIndex). */
+export function prototypeOverrides(mod: IrModule): {
+  shapes: Set<string>;
+  arrays: boolean;
+  /** Some call's receiver is held as a checked-dynamic (or union) value: any
+   * record shape can arrive, so every shape needs the hidden slot. */
+  allRecords: boolean;
+} {
+  const shapes = new Set<string>();
+  let arrays = false;
+  let allRecords = false;
+  // One walk of the module's executable nodes (ir/traverse.ts), not a
+  // reflection over every object the module reaches. The compiler's own
+  // module holds more objects than a Set can — V8 refuses the 16,777,216th
+  // entry, which is where the compiler's self-compile failed — and most of
+  // them (source text, locations, the node index, the type tables) can hold
+  // no call at all. This walk visits each expression once and keeps nothing.
+  everyModuleNode(mod, {
+    expr: (node) => {
+      if (node.kind === "libCall" && node.fn === "dyn.setPrototype") {
+        const receiver = node.args[0] as
+          | { kind?: unknown; type?: IrType; value?: { type?: IrType } }
+          | undefined;
+        const type = receiver?.kind === "dynFrom" ? receiver.value?.type : receiver?.type;
+        if (type?.kind === "record") shapes.add(type.shapeId);
+        else if (type?.kind === "array") arrays = true;
+        else if (type === undefined || type.kind === "dyn" || type.kind === "union")
+          allRecords = true;
+      }
+      return true;
+    },
+    stmt: () => true,
+    type: () => true,
+  });
+  return { shapes, arrays, allRecords };
+}
+
+/** The record shapes that carry the hidden prototype slot: the ones a call
+ * names, plus every shape when a checked-dynamic receiver can hold any of
+ * them at run time. */
+export function prototypeShapeIds(mod: IrModule): Set<string> {
+  const override = prototypeOverrides(mod);
+  return override.allRecords
+    ? new Set([...override.shapes, ...(mod.records ?? []).map((shape) => shape.id)])
+    : override.shapes;
+}
+
 export function computeTraced(
   mod: IrModule,
   stores?: DynamicFieldStores,
   /** computeCycleMutability's answer for this module, when the caller has it. */
   precomputed?: CycleMutability,
+  prototypeShapes?: ReadonlySet<string>,
+  forcedArrayKinds?: ReadonlySet<number>,
 ): { shapes: Set<string>; unions: Set<string> } {
-  const { shapes, unions } = analyzeCycles(mod, false, stores, precomputed);
+  const { shapes, unions } = analyzeCycles(
+    mod,
+    false,
+    stores,
+    precomputed,
+    true,
+    prototypeShapes,
+    forcedArrayKinds,
+  );
   return { shapes, unions };
 }
 
+/** The shapes that can be on a cycle of counted references in a program
+ * that makes weak-collection entries: the ones the analysis traces without
+ * the weak-key marks. Each shape answers for itself here: an object holds
+ * what its own class declares, whatever its hierarchy shares a header for.
+ * null for a program without a weak collection, where nothing is asked
+ * twice.
+ *
+ * A shape with the collector header that is not among them has it ONLY
+ * because values are keys of WeakMap or WeakSet entries (or because its
+ * hierarchy or union shares a layout). It reaches no closure, checked
+ * value, promise or mutable type cycle, so none of its objects is on a
+ * cycle of counted references and nothing below one is: the collector can
+ * free nothing by nominating one or by walking into it. The only cycle it
+ * can be on runs through a weak entry (key, entry, value, key), which the
+ * collector does not see by its own rule (the collection traces the value
+ * as its own child); the weak analysis ends it (scr_json.c,
+ * scr_weak_judge) and is the one reader of these types' traces. The
+ * backend therefore gives such a shape a trace function, and everything
+ * else of a type without cycle-capable children (llvm/shapes.ts
+ * ShapeHost.weakOnly). */
+export function computeCyclic(
+  mod: IrModule,
+  stores?: DynamicFieldStores,
+  precomputed?: CycleMutability,
+  prototypeShapes?: ReadonlySet<string>,
+  forcedArrayKinds?: ReadonlySet<number>,
+): ReadonlySet<string> | null {
+  if (mod.weakKeys === undefined) return null;
+  return analyzeCycles(mod, false, stores, precomputed, false, prototypeShapes, forcedArrayKinds)
+    .cyclic;
+}
+
 /** Values that can reference any object. */
-export type IntrinsicKind = "func" | "dyn" | "jsval" | "classval" | "promise" | "caught";
+export type IntrinsicKind =
+  | "func"
+  | "dyn"
+  | "jsval"
+  | "classval"
+  | "promise"
+  | "caught"
+  /** The http message types are collector nodes (scr_http.c): a value they
+   * hold can point back at them, so a shape holding one can lie on a cycle
+   * through it. */
+  | "httpReq"
+  | "httpRes"
+  /** The unit's values are keys of weak-collection entries (`field` is empty). */
+  | "weakKey";
 
 /** Why an edge of the cycle graph exists (explanations only). */
 export type CycleEdgeLabel =
@@ -91,13 +202,48 @@ export function explainCycle(mod: IrModule, key: string): CycleExplanation | nul
   return analyzeCycles(mod, true).explain(key);
 }
 
+/** The SCR_ELEM_* kind an array of `elem` allocates as: llvm/shapes.ts's
+ * arrayAllocKind and the runtime's scr_arr_new argument. */
+function arrayAllocKindOf(elem: IrType): number {
+  switch (elem.kind) {
+    case "f64":
+      return 0;
+    case "bool":
+      return 1;
+    case "string":
+      return 2;
+    case "array":
+      return 3;
+    case "bytes":
+      return 4;
+    default:
+      return 5;
+  }
+}
+
 function analyzeCycles(
   mod: IrModule,
   labels: boolean,
   stores?: DynamicFieldStores,
   precomputed?: CycleMutability,
+  /** Whether weak-collection keys are intrinsic (computeCyclic asks for the
+   * answer without them). */
+  weakMarks = true,
+  /** Record shapes that can receive a prototype (prototypeOverrides): their
+   * hidden slot holds a checked-dynamic value, which can reference any
+   * object, so the shape is intrinsic from the start — and every shape that
+   * holds it is traced with it. */
+  prototypeShapes?: ReadonlySet<string>,
+  /** Array element kinds the program gives a prototype
+   * (prototypeOverrideArrayKinds): such an array is born with the collector
+   * header and keeps a protected prototype, so a shape that holds one can
+   * reach anything through it. */
+  forcedArrayKinds?: ReadonlySet<number>,
 ): {
   shapes: Set<string>;
+  /** The shapes that are traced themselves, before a hierarchy shares the
+   * answer of one member. */
+  cyclic: Set<string>;
   unions: Set<string>;
   explain: (key: string) => CycleExplanation | null;
 } {
@@ -129,28 +275,61 @@ function analyzeCycles(
   const programLifetime = (className: string): boolean =>
     lifetimeRoots.size > 0 && lifetimeRoots.has(rootOf(className));
   const mutability = precomputed ?? computeCycleMutability(mod, unitOfClass, stores);
+  // What an instance holds beyond its declared fields. `fields` repeats the
+  // base chain's declared fields in every subclass; these references are not
+  // declared, so a class takes them from its whole base chain: an instance of
+  // a stream class or of a program subclass of the emitter owns listeners
+  // exactly as an emitter does, and a slot typed as that subclass must lead
+  // to them — otherwise the slot's owner goes untraced and a listener that
+  // captures it closes a cycle the collector never sees.
+  type ClassDef = (typeof classes)[number];
+  type Field = { name: string; type: IrType };
+  const classesByName = new Map(classes.map((c) => [c.name, c] as const));
+  const undeclared = new Map<string, Field[]>();
+  const undeclaredFields = (start: ClassDef): Field[] => {
+    // Resolved from the nearest answered ancestor down, without recursion
+    // (hierarchies can be thousands deep).
+    const chain: ClassDef[] = [];
+    const onChain = new Set<string>();
+    let inherited: Field[] = [];
+    let c: ClassDef | undefined = start;
+    while (c !== undefined && !onChain.has(c.name)) {
+      const known = undeclared.get(c.name);
+      if (known !== undefined) {
+        inherited = known;
+        break;
+      }
+      chain.push(c);
+      onChain.add(c.name);
+      c = c.base === undefined ? undefined : classesByName.get(c.base);
+    }
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const c = chain[i]!;
+      const own: Field[] = [];
+      if (c.name === RUNTIME_EMITTER_CLASS)
+        own.push({ name: "<listeners>", type: funcOf([], VOID) });
+      // The EventTarget state owns listener values and the target's own
+      // capsule; an Event owns its target and detail.
+      if (c.name === RUNTIME_EVENT_TARGET_CLASS || c.name === RUNTIME_EVENT_CLASS)
+        own.push({ name: "<engine>", type: DYN });
+      if (c.localCaptures !== undefined)
+        own.push({ name: "<class>", type: { kind: "classval", className: c.name } });
+      // An instance of a class that extends Array holds its elements.
+      if (c.arrayElem !== undefined)
+        own.push({ name: "<elements>", type: { kind: "array", elem: c.arrayElem } });
+      inherited =
+        own.length === 0
+          ? inherited
+          : [...own, ...inherited.filter((field) => !own.some((o) => o.name === field.name))];
+      undeclared.set(c.name, inherited);
+    }
+    return inherited;
+  };
   const shapeDefs = [
     ...classes.map((c) => ({
       key: `object:${c.name}`,
       unit: unitOfClass(c.name),
-      fields: [
-        ...c.fields,
-        ...(c.name === RUNTIME_EMITTER_CLASS
-          ? [{ name: "<listeners>", type: funcOf([], VOID) }]
-          : []),
-        // The EventTarget state owns listener values and the target's own
-        // capsule; an Event owns its target and detail.
-        ...(c.name === RUNTIME_EVENT_TARGET_CLASS || c.name === RUNTIME_EVENT_CLASS
-          ? [{ name: "<engine>", type: DYN }]
-          : []),
-        ...(c.localCaptures !== undefined
-          ? [{ name: "<class>", type: { kind: "classval" as const, className: c.name } }]
-          : []),
-        // An instance of a class that extends Array holds its elements.
-        ...(c.arrayElem !== undefined
-          ? [{ name: "<elements>", type: { kind: "array" as const, elem: c.arrayElem } }]
-          : []),
-      ],
+      fields: [...c.fields, ...undeclaredFields(c)],
     })),
     ...(mod.records ?? []).map((r) => ({
       key: `record:${r.id}`,
@@ -219,6 +398,29 @@ function analyzeCycles(
       sub.labels?.set(subtreeOf(kid)!, { kind: "subclass", className: kid });
     }
   }
+  // A weak-collection key holds its entry's value. A key of class type can
+  // be an instance of any class in the subtree.
+  const weakKeys = weakMarks ? weakKeyUnits(mod) : null;
+  if (weakKeys !== null) {
+    const mark = (n: Node | undefined): void => {
+      if (n === undefined || n.intrinsic) return;
+      n.intrinsic = true;
+      if (n.labels !== null) n.intrinsicField = { field: "", holds: "weakKey" };
+    };
+    for (const unit of weakKeys) {
+      if (!unit.startsWith("object:")) {
+        mark(shapes.get(unit));
+        continue;
+      }
+      const subtree = [unit.slice("object:".length)];
+      while (subtree.length > 0) {
+        const name = subtree.pop()!;
+        if (!programLifetime(name)) mark(shapes.get(`object:${name}`));
+        const kids = children.get(name);
+        if (kids) subtree.push(...kids);
+      }
+    }
+  }
   // Each field/arm is an OR of intrinsic capability and referenced nodes.
   const addType = (
     from: Node,
@@ -234,6 +436,8 @@ function analyzeCycles(
       case "classval":
       case "promise":
       case "caught":
+      case "httpReq":
+      case "httpRes":
         from.intrinsic = true;
         from.edges.clear();
         if (from.labels !== null) {
@@ -274,9 +478,25 @@ function analyzeCycles(
         addType(from, t.value, true, label?.kind === "field" ? { ...label, via: "map" } : label);
         break;
       case "set":
-      case "array":
+      case "array": {
+        // A forced-cyclic array keeps its prototype on its own metadata, and
+        // that prototype's closure can capture whatever holds the array: the
+        // holder reaches any object through it.
+        if (t.kind === "array" && forcedArrayKinds?.has(arrayAllocKindOf(t.elem))) {
+          from.intrinsic = true;
+          from.edges.clear();
+          if (from.labels !== null) {
+            from.labels.clear();
+            from.intrinsicField = {
+              field: label?.kind === "field" ? label.field : "",
+              holds: "dyn",
+            };
+          }
+          break;
+        }
         addType(from, t.elem, true, label?.kind === "field" ? { ...label, via: t.kind } : label);
         break;
+      }
     }
   };
   for (const s of shapeDefs) {
@@ -296,6 +516,22 @@ function analyzeCycles(
   for (const u of mod.unions ?? [])
     for (const arm of u.arms)
       addType(unions.get(u.id)!, arm, mutability.all, labels ? { kind: "arm" } : null);
+  // A record that can receive a prototype holds it in a hidden slot that is
+  // not a declared field: the prototype is a checked-dynamic value, so the
+  // record can reference any object and is intrinsic. Seeding it before the
+  // analysis (not after) lets everything that holds the record inherit that
+  // answer, so a cycle through a class that owns such a record is walked.
+  if (prototypeShapes !== undefined)
+    for (const shapeId of prototypeShapes) {
+      const n = shapes.get(`record:${shapeId}`);
+      if (n !== undefined)
+        addType(
+          n,
+          { kind: "dyn" },
+          true,
+          labels ? { kind: "field", field: "<prototype>", mutable: true } : null,
+        );
+    }
 
   // Tarjan's strongly connected components, iteratively (shape chains can
   // be thousands deep).
@@ -366,7 +602,12 @@ function analyzeCycles(
   // Header presence is uniform across a hierarchy: a unit is traced iff any
   // member class is.
   const tracedUnits = new Set<string>();
-  for (const s of shapeDefs) if (shapes.get(s.key)!.traced) tracedUnits.add(s.unit);
+  const cyclic = new Set<string>();
+  for (const s of shapeDefs)
+    if (shapes.get(s.key)!.traced) {
+      tracedUnits.add(s.unit);
+      cyclic.add(s.key);
+    }
   const tracedShapes = new Set(shapeDefs.filter((s) => tracedUnits.has(s.unit)).map((s) => s.key));
   const tracedUnions = new Set([...unions].filter(([, n]) => n.traced).map(([id]) => id));
 
@@ -498,5 +739,5 @@ function analyzeCycles(
     }
     return null;
   };
-  return { shapes: tracedShapes, unions: tracedUnions, explain };
+  return { shapes: tracedShapes, cyclic, unions: tracedUnions, explain };
 }
