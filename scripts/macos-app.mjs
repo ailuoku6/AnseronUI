@@ -43,7 +43,7 @@ export function buildMacOS({ framework, app, config, core, standalone = false, r
   const entry = join(app, standalone ? 'platforms/macos/App.swift' : 'examples/native/macos/App.swift');
   if (!existsSync(entry)) throw new Error(`macOS host missing: ${entry}. Copy platforms/macos from a newly created app before building an older app.`);
   const hostSources = readdirSync(dirname(entry)).filter(name => name.endsWith('.swift')).sort().map(name => join(dirname(entry),name));
-  const registry = standalone ? [join(pluginDirectory,'GeneratedMacOSPlugins.swift')] : [];
+  const registry = standalone ? [join(framework,'scripts/hosts/macos/AnseronUIAppDelegate.swift'), join(pluginDirectory,'GeneratedMacOSPlugins.swift')] : [];
   const frameworks = [...new Set(['AppKit','AVFoundation','AVKit','QuartzCore',...plugins.frameworks])];
   try {
     const icon = generateAppIcons(app, config, 'macos');

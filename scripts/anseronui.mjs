@@ -5,7 +5,7 @@ import { dirname, relative, resolve, join, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { createStandalone, buildStandalone, runStandalone, setupStandalone, typecheckStandalone, devStandalone } from "./standalone-app.mjs";
+import { createStandalone, upgradeStandalone, buildStandalone, runStandalone, setupStandalone, typecheckStandalone, devStandalone } from "./standalone-app.mjs";
 
 import { discoverNativePlugins } from "./native-plugins.mjs";
 import { validateIconConfig } from "./app-icons.mjs";
@@ -91,7 +91,7 @@ function checkApp(quiet = false) {
   let plugins = [];
   if (config.app && existsSync(join(dirname(configPath), "node_modules"))) {
     plugins = discoverNativePlugins(dirname(configPath));
-    if (!quiet) console.log(`Native plugins: ${plugins.map(plugin => plugin.name).join(", ") || "(none)"}`);
+    if (!quiet) console.log(`AnseronUI packages: ${plugins.map(plugin => plugin.name).join(", ") || "(none)"}`);
   }
   if (quiet) return {config, configPath, plugins: plugins.map(p=>p.name)};
   console.log(`AnseronUI config OK: ${configPath}`);
@@ -161,6 +161,19 @@ try {
     for (const signal of ['SIGINT','SIGTERM']) process.once(signal, () => { void service.close().then(() => process.exit()); });
   }
   else if (command === "create") createApp();
+  else if (command === 'upgrade') {
+    if (parsed.positionals.length || Object.keys(parsed.values).some(key => !['config', 'dry-run', 'json'].includes(key)))
+      throw new Error('Usage: anseronui upgrade [--dry-run] [--json] [--config path]');
+    const report = upgradeStandalone(resolve(parsed.values.config ?? 'anseronui.config.json'), has('--dry-run'));
+    if (has('--json')) console.log(JSON.stringify(report, null, 2));
+    else {
+      console.log(report.dryRun ? 'Preview only. No files changed.' : 'Host upgrade for the installed SDK.');
+      for (const { action, path } of report.files) console.log(action.padEnd(8), path);
+      if (report.directory) console.log('Originals and suggestions:', report.directory);
+      if (report.files.some(file => file.action === 'review')) console.log('Review files were left untouched. Merge any needed changes manually.');
+      if (!report.dryRun) console.log('Next: npm run setup, then rebuild the app.');
+    }
+  }
   else if (command === "integrate") integrateApp();
   else if (['check','describe','simulate','verify','prove'].includes(command)) {
     const options = parsed.values;
@@ -185,7 +198,7 @@ try {
       if (!result.ok) process.exitCode = result.diagnostics?.some(d=>d.code==='LEAN_UNAVAILABLE') ? 2 : 1;
       if (options.json || command !== 'check') console.log(JSON.stringify(result, null, 2));
       else {
-        if (result.plugins) console.log('Native plugins: ' + (result.plugins.join(', ') || '(none)'));
+        if (result.plugins) console.log('AnseronUI packages: ' + (result.plugins.join(', ') || '(none)'));
         for (const d of result.diagnostics) console.error(`${d.file}:${d.line}:${d.column} ${d.code} ${d.message}  ${d.suggestion}`);
         console.log('AnseronUI', result.stages.join(', '), result.ok ? 'OK' : 'failed');
       }
@@ -201,6 +214,7 @@ try {
     console.log(`AnseronUI CLI
 
   create <directory> [--name AppName] [--application-id com.example.app] [--package specifier] [--local-framework] [--force]
+  upgrade [--dry-run] [--json] [--config path]  Migrate hosts to the installed SDK
   setup | typecheck [--config path]\n  check [--config-only | --page name | --file path] [--target platform] [--config path] [--json]\n  prove [--framework] [--memory [--strict]] [--page name | --file path] [--config path] [--json]\n  prove --certify --file path [--proofs trusted.json] [--compose] [--induct step=init] [--resource acquire=release] [--config path] [--json]\n  prove --memory --file path [--target-object parameter] [--max-live N] [--strict] [--json]\n  prove --ci [--baseline file] [--framework] [--config path] [--json]\n  prove --draft | --write-contracts [--config path] [--json]\n  describe [name] [--target platform] [--json]\n  simulate <flow.yaml|flow.json> | simulate --page name [--json]\n  verify [--page name | --affected] [--json]
   build <ios|ios-device|android|web|macos|harmony> [--release|--signed] [--config path]
   run ios [--device UUID-or-name] [--no-build] [--dry-run] [--config path]

@@ -27,7 +27,7 @@ test("CLI creates and checks a new app, and scaffolds existing app integration",
   assert.match(readFileSync(join(created, "README.md"), "utf8"), /AI 开发入口.*AGENTS\.md/s);
   const config = JSON.parse(readFileSync(join(created, "anseronui.config.json"), "utf8"));
   assert.deepEqual(config.pages.map(page => page.name), ["home", "details"]);
-  assert.match(readFileSync(join(created, "web/main.ts"), "utf8"), /handleBackPress/);
+  assert.match(readFileSync(join(created, "web/main.ts"), "utf8"), /mountBrowserApp/);
   const generatedPackage = JSON.parse(readFileSync(join(created, "package.json"), "utf8"));
   assert.equal(typeof generatedPackage.scripts["build:ios"], "string");
   assert.equal(typeof generatedPackage.scripts["build:android"], "string");
@@ -40,7 +40,7 @@ test("CLI creates and checks a new app, and scaffolds existing app integration",
 });
 
 // Exercise the public CLI with fake device tools: no simulator or SDK is needed.
-import { mkdtempSync, writeFileSync, chmodSync, realpathSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, chmodSync, realpathSync, symlinkSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { selectIOS, selectAndroid } from './standalone-app.mjs';
 import { validateIconConfig, generateAppIcons } from './app-icons.mjs';
@@ -278,4 +278,83 @@ test('macOS scaffolds an AppKit host and runs locally with explicit artifact val
       assert.notEqual(absent.status,0); assert.match(absent.stderr,/app missing/);
     }
   } finally { f.cleanup(); }
+});
+
+test('upgrade previews exact legacy hosts, backs them up and leaves custom or missing files alone', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'anseronui upgrade '));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const app = join(directory, 'Mobile');
+  assert.equal(run('create', app).status, 0);
+  const upgrade = (...args) => {
+    const result = appCLI({app}, ['upgrade', '--json', ...args]);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  assert(upgrade().files.every(file => file.action === 'current'));
+  const web = 'web/main.ts';
+  const current = readFileSync(join(app, web), 'utf8');
+  const original = `import { BrowserReferenceHost, BrowserPageStack } from "anseronui/render-web";
+import { pages } from "virtual:anseronui-pages";
+import "./style.css";
+import { createPluginExtensions } from "../.anseronui/plugins/web";
+
+const container = document.querySelector<HTMLElement>("#app")!;
+const stack = new BrowserPageStack(container, async (root, page, router) => {
+  const pageEntry = pages.find(entry => entry.name === page);
+  if (!pageEntry) throw new Error(\`Unknown page: \${page}\`);
+  const host = new BrowserReferenceHost(root, pageEntry, undefined, { ...createPluginExtensions(), router });
+  await host.mount(page, root.clientWidth, root.clientHeight);
+  return host;
+});
+const router = stack.router;
+window.addEventListener("resize", () => { void stack.resize(); });
+window.addEventListener("keydown", async event => { if (event.key !== "Escape" && event.key !== "BrowserBack") return; if (await stack.handleBackPress()) event.preventDefault(); });
+router.load("home");
+`;
+  writeFileSync(join(app, web), original);
+  const swift = 'platforms/ios/App.swift';
+  const custom = readFileSync(join(app, swift), 'utf8') + '// push integration\n';
+  writeFileSync(join(app, swift), custom);
+  const missing = 'platforms/macos/App.swift';
+  rmSync(join(app, missing));
+  const before = readdirSync(join(app, '.anseronui'));
+  const preview = upgrade('--dry-run');
+  assert.equal(preview.files.find(file => file.path === web).action, 'update');
+  assert.deepEqual(readdirSync(join(app, '.anseronui')), before);
+  assert.equal(readFileSync(join(app, web), 'utf8'), original);
+  assert.notEqual(appCLI({app}, ['upgrade', '--force']).status, 0);
+  const report = upgrade();
+  assert.deepEqual(report.files, preview.files);
+  assert.equal(readFileSync(join(report.directory, 'original', web), 'utf8'), original);
+  assert.equal(readFileSync(join(app, web), 'utf8'), current);
+  assert.equal(readFileSync(join(app, swift), 'utf8'), custom);
+  assert.equal(existsSync(join(app, missing)), false);
+  for (const path of [swift, missing]) assert(existsSync(join(report.directory, 'suggested', path)));
+  assert(!upgrade('--dry-run').files.some(file => file.action === 'update'));
+  // A symlinked parent must fail preflight, even for otherwise exact templates.
+  renameSync(join(app, 'web'), join(directory, 'outside'));
+  symlinkSync(join(directory, 'outside'), join(app, 'web'), 'dir');
+  writeFileSync(join(directory, 'outside/main.ts'), original);
+  assert.match(appCLI({app}, ['upgrade']).stderr, /symlink/);
+  assert.equal(readFileSync(join(directory, 'outside/main.ts'), 'utf8'), original);
+});
+
+test('SDK refresh preserves untracked and edited native sources, excluding compiled libraries', async t => {
+  const { backupNativeSources, recordNativeSources } = await import('./host-upgrade.mjs');
+  const app = mkdtempSync(join(tmpdir(), 'anseronui SDK backup '));
+  t.after(() => rmSync(app, {recursive:true, force:true}));
+  const sdk = join(app, 'sdk');
+  const native = 'packages/render-android/src/main';
+  const file = native + '/java/Host.kt';
+  mkdirSync(join(sdk, native, 'java'), { recursive: true });
+  writeFileSync(join(sdk, file), 'legacy');
+  assert.equal(readFileSync(join(backupNativeSources(sdk), file), 'utf8'), 'legacy');
+  recordNativeSources(sdk);
+  mkdirSync(join(sdk, native, 'jniLibs'));
+  writeFileSync(join(sdk, native, 'jniLibs/lib.so'), 'binary');
+  assert.equal(backupNativeSources(sdk), undefined);
+  writeFileSync(join(sdk, file), 'patched');
+  const backup = backupNativeSources(sdk);
+  assert.equal(readFileSync(join(backup, file), 'utf8'), 'patched');
+  assert(!existsSync(join(backup, native, 'jniLibs')));
 });

@@ -949,8 +949,10 @@ class AndroidRenderer(val root: FrameLayout, private val extensions: AndroidPlat
                     "search" -> "android.widget.EditText"
                     else -> info.className
                 }
-                info.isCheckable = role == "checkbox"
-                info.isChecked = p.optBoolean("accessibilityChecked")
+                // A label alone must not erase a native Switch's live state.
+                val nativeRole = record.kind == "Native" && role.isEmpty()
+                if (!nativeRole) info.isCheckable = role == "checkbox"
+                if (!nativeRole || p.has("accessibilityChecked")) info.isChecked = p.optBoolean("accessibilityChecked")
                 info.isSelected = p.optBoolean("accessibilitySelected")
                 if (p.has("accessibilityHint")) info.hintText = p.optString("accessibilityHint")
                 if (android.os.Build.VERSION.SDK_INT >= 30) info.stateDescription = p.optString("accessibilityValue").takeIf { it.isNotEmpty() }

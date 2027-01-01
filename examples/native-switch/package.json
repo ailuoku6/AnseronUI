@@ -1,0 +1,17 @@
+{
+  "name": "@anseronui/example-switch",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "files": ["src", "android", "ios", "macos", "harmony", "web"],
+  "peerDependencies": { "anseronui": "^0.3.1" },
+  "anseronui": {
+    "schemaVersion": 3,
+    "typescript": "src/index.ts",
+    "android": { "sources": ["android"], "factory": "org.anseronui.exampleswitch.SwitchPlugin" },
+    "ios": { "sources": ["ios"], "factory": "ExampleSwitchPlugin", "frameworks": ["UIKit"] },
+    "macos": { "sources": ["macos"], "factory": "ExampleSwitchPlugin", "frameworks": ["AppKit"] },
+    "harmony": { "sources": ["harmony"] },
+    "web": { "entry": "web/index.ts" }
+  }
+}

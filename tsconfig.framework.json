@@ -4,6 +4,7 @@
     "lib": ["ES2022", "ESNext.Disposable", "DOM", "DOM.Iterable"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "paths": { "anseronui/ui": ["./packages/ui/src/index.ts"] },
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,

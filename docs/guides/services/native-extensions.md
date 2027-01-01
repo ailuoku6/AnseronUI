@@ -153,9 +153,56 @@ function Editor(props: { ref?: RefTarget<EditorHandle> }) {
 
 ## 通过 npm 分发与自动注册
 
-通过 `anseronui create` 生成的独立 App 支持 npm 原生插件：在包的 `package.json` 声明 `anseronui.schemaVersion: 1`、共享 TS 入口及各平台工厂。setup/build 扫描生产依赖并生成 `.anseronui/plugins/`，将工厂返回的模块和组件注入宿主。注册表仍遵守本文的异步调用、取消、JSON 载荷和组件生命周期约束。
+通过 `anseronui create` 生成的独立 App 支持 npm 原生插件。在包的 `package.json` 中声明 `anseronui.schemaVersion`、共享 TS 入口和目标平台实现。新包建议使用版本 3，兼容旧包的版本 1 和 2。应用将包安装到 `dependencies` 后，运行 `npm run setup` 并重新构建目标端。CLI 扫描生产依赖，生成 `.anseronui/plugins/` 下的注册表和构建配置。自定义宿主需保留注册表接入。
 
-插件清单、权限配置、发布命令和当前自动接入范围见[通过 npm 分发与自动注册](#通过-npm-分发与自动注册)，平台示例见 [`examples/native-plugin`](../../../examples/native-plugin)。已有原生工程仍可直接手动注入本文所示的扩展注册表。
+| 开发目标 | 可打包安装的示例 |
+| --- | --- |
+| 用 TSX 封装原生控件，传递属性、监听事件、通过 ref 读取状态 | [原生开关](../../../examples/native-switch/README.md) |
+| 调用原生模块，并导出使用它的组件和页面 | [设备信息](../../../examples/native-plugin/README.md) |
+| 只发布共享 TSX 组件和页面 | [计数器](../../../examples/ui-package/README.md) |
+
+例如，开关包在 TSX 中调用 `createNativeComponent('Example.Switch')`，各端使用同名工厂创建控件。应用只需导入 `NativeSwitch`，传入 `value` 和 `onValueChange`。包内负责将 `change` 事件转换为布尔值、通过 `ref` 公开 `getValue()`，并在卸载时释放监听器。每个原生插件都必须提供当前构建目标的实现。
+
+## 发布 TSX 组件和页面
+
+一个 npm 包可以同时提供原生模块、原生控件、Hook、TSX 组件和页面。含原生能力的包沿用上面的插件清单，在共享的 `.ts` 入口导出组件即可。独立 App 的构建器会把入口目录及其子目录的 TS 和 TSX 源码加入编译。平台工厂只注册自定义能力，内置组件（如 `AnseronUI.Canvas`）由宿主提供，多个插件不能注册同名自定义组件。
+
+如果包只使用 AnseronUI 的跨端 API，可以声明 `kind: "ui"`。这种包无需原生工厂，不能同时声明平台字段。以下为包的 `package.json` 示例。
+
+```json
+{
+  "name": "@acme/account-ui",
+  "version": "1.0.0",
+  "type": "module",
+  "files": ["src"],
+  "exports": { ".": "./src/index.ts" },
+  "peerDependencies": { "anseronui": "^0.3.1" },
+  "anseronui": {
+    "schemaVersion": 3,
+    "kind": "ui",
+    "typescript": "src/index.ts"
+  }
+}
+```
+
+使用包含 `kind: "ui"` 支持的 SDK。本地候选包与旧版 0.3.1 同号，发布时应将 peer 依赖下限设为实际支持该协议的首个正式版本。
+
+在 `src/index.ts` 中导出 `src/account.tsx` 里的组件。包内相对引用使用 `.js` 后缀，应用从包名导入。随包发布源码，遵循 [TypeScript 编译限制](../../reference/typescript.md)。
+
+```ts
+export { AccountCard, AccountScreen } from './account.js';
+```
+
+应用在生产依赖安装包后，运行 `npm run setup`。已有页面可直接使用 `<AccountCard />`。复用整页时，在应用的 `src/pages/account.tsx` 中注册页面。
+
+```tsx
+import { definePage } from 'anseronui/ui';
+import { AccountScreen } from '@acme/account-ui';
+
+export const accountPage = definePage('account', AccountScreen);
+```
+
+在应用的 `anseronui.config.json` 的 `pages` 中增加 `{"name":"account","source":"src/pages/account.tsx","export":"accountPage"}`。路由由 App 选择，安装包不会自动添加页面。运行 `npm run check`、`npm run typecheck` 并重新构建目标端。原生端要验证 AOT 产物和真实平台行为。
 
 ## macOS AppKit 插件
 

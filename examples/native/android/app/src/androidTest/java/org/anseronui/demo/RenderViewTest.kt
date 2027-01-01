@@ -288,6 +288,39 @@ class RenderViewTest {
         } } finally { ui { activity.finish() } }
     }
 
+    @Test fun nativeSwitchLabelPreservesLiveCheckedState() {
+        val activity = instrumentation.startActivitySync(android.content.Intent(instrumentation.targetContext, MainActivity::class.java).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+        try { ui {
+            val root = FrameLayout(activity)
+            activity.addContentView(root, android.view.ViewGroup.LayoutParams(400, 400))
+            val factory: org.anseronui.render.NativeComponentFactory = { context, _ ->
+                object : org.anseronui.render.AndroidNativeComponent {
+                    override val view = android.widget.Switch(context)
+                    override fun setProps(props: JSONObject) { view.isChecked = props.optBoolean("value") }
+                }
+            }
+            val renderer = AndroidRenderer(root,
+                org.anseronui.render.AndroidPlatformExtensions(components = mapOf("Test.Switch" to factory)))
+            try {
+                renderer.applyJson("""{"type":"Commit","revision":1,"commands":[
+                    {"type":"CreateNode","nodeId":1,"kind":"Native","nativeName":"Test.Switch"},
+                    {"type":"InsertChild","nodeId":1,"parentId":0,"index":0},
+                    {"type":"SetProps","nodeId":1,"props":{"accessibilityLabel":"通知","nativeProps":"{\"value\":true}"}}
+                ]}""")
+                val control = renderer.viewFor(1) as android.widget.Switch
+                val info = control.createAccessibilityNodeInfo()
+                assertEquals("通知", info.contentDescription)
+                assertTrue(info.isCheckable && info.isChecked)
+                control.toggle()
+                assertFalse(control.createAccessibilityNodeInfo().isChecked)
+                renderer.applyJson("""{"type":"Commit","revision":2,"commands":[
+                    {"type":"PatchProps","nodeId":1,"set":{"accessibilityChecked":true},"unset":[]}
+                ]}""")
+                assertTrue(control.createAccessibilityNodeInfo().isChecked)
+            } finally { renderer.clear() }
+        } } finally { ui { activity.finish() } }
+    }
+
     @Test fun pageCleanupCancelsAnInFlightImageRequest() {
         val server = java.net.ServerSocket(0)
         val accepted = CountDownLatch(1); val disconnected = CountDownLatch(1)

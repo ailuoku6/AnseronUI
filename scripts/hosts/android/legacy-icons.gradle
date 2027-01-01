@@ -1,0 +1,8 @@
+// Register before the Android plugin finalizes its source sets.
+gradle.beforeProject { project ->
+    if (project.path == ':app') project.afterEvaluate {
+        if (project.plugins.hasPlugin('com.android.application')) {
+            project.apply from: project.rootProject.file('../../.anseronui/icons/android.gradle')
+        }
+    }
+}

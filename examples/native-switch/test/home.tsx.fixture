@@ -1,0 +1,29 @@
+import { Button, Text, View, definePage, useRef, useState } from 'anseronui/ui';
+import type { UIElement } from 'anseronui/ui';
+import { NativeSwitch } from '@anseronui/example-switch';
+import type { SwitchHandle } from '@anseronui/example-switch';
+
+function Home(): UIElement {
+  const control = useRef<SwitchHandle | null>(null);
+  const [value, setValue] = useState(false);
+  const [mounted, setMounted] = useState(true);
+  const [events, setEvents] = useState(0);
+  const [result, setResult] = useState('未读取');
+  return <View style={{ flexDirection: 'column', gap: 16, flexGrow: 1, padding: 24 }}>
+    <Text style={{ fontSize: 22, fontWeight: 'bold' }}>原生开关</Text>
+    {mounted ? <NativeSwitch ref={control} value={value} testID="main-switch" accessibilityLabel="通知"
+      onValueChange={(next: boolean) => { setValue(next); setEvents(n => n + 1); }} /> : null}
+    <Text testID="state">{value ? '已打开' : '已关闭'}{' · 事件 '}{events}</Text>
+    <Button title="切换属性" onClick={() => setValue(old => !old)} />
+    <Button title="读取原生值" onClick={async () => {
+      const current = control.current;
+      if (!current) { setResult('已卸载'); return; }
+      try { setResult(await current.getValue() ? '原生值开' : '原生值关'); }
+      catch { setResult('读取失败'); }
+    }} />
+    <Text testID="result">{result}</Text>
+    <Button title={mounted ? '卸载' : '挂载'} onClick={() => setMounted(old => !old)} />
+  </View>;
+}
+
+export const homePage = definePage('home', Home);

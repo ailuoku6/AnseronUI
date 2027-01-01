@@ -1,0 +1,13 @@
+android {
+    namespace 'org.anseronui.render'
+    compileSdk 35
+    defaultConfig { minSdk 26 }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    kotlinOptions { jvmTarget = '17' }
+    sourceSets.main {
+        java.srcDirs = [new File(anseronuiSDK, 'packages/render-android/src/main/java')]
+        manifest.srcFile new File(anseronuiSDK, 'packages/render-android/src/main/AndroidManifest.xml')
+        jniLibs.srcDirs = [rootProject.file('../../.verification/android-jni')]
+    }
+}
+apply from: new File(anseronuiSDK, 'packages/devtools/native/android.gradle')

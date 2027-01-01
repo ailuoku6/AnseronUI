@@ -1,0 +1,13 @@
+{
+  "name": "@anseronui/example-ui",
+  "version": "0.1.0",
+  "type": "module",
+  "files": ["src"],
+  "exports": { ".": "./src/index.ts" },
+  "peerDependencies": { "anseronui": "^0.3.1" },
+  "anseronui": {
+    "schemaVersion": 3,
+    "kind": "ui",
+    "typescript": "src/index.ts"
+  }
+}

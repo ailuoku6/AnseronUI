@@ -7,11 +7,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { copySDK, sdkFingerprint, toolchainHost, sdkAliases } from './sdk-files.mjs';
+import { renderAppTemplate, upgradeHosts, backupNativeSources, recordNativeSources } from './host-upgrade.mjs';
 import { androidABI } from './android-abi.mjs';
 import { buildHarmony, runHarmony } from './harmony-app.mjs';
 import { buildMacOS, requireMacOS, validateMacOSBuild } from './macos-app.mjs';
 import { discoverNativePlugins, generateNativePlugins, pluginBuildConfig } from './native-plugins.mjs';
-import { validateIconConfig, generateAppIcons, integrateAndroidIcons, integrateIOSIcons } from './app-icons.mjs';
+import { validateIconConfig, generateAppIcons, integrateIOSIcons } from './app-icons.mjs';
 
 const framework = fileURLToPath(new URL('../', import.meta.url));
 const templates = fileURLToPath(new URL('./templates/app/', import.meta.url));
@@ -79,22 +80,20 @@ export function createStandalone(targetPath, { name, applicationId, force = fals
     config.pages.forEach(page => { page.source = `src/pages/${page.name}.tsx`; });
     config.web = { viteConfig: 'web/vite.config.ts', publicDir: 'web/public' };
   }
-  const values = { __APP_NAME__: displayName, __APPLICATION_ID__: identifier, __BUILD_ID__: config.buildId };
   for (const source of tree(templates)) {
     const path = join(target, relative(templates, source).replace(/(^|[/\\])gitignore$/, '$1.gitignore'));
     if (localFramework && source.endsWith(join('.github', 'workflows', 'business.yml'))) continue;
     mkdirSync(dirname(path), { recursive: true });
     if (/\.(jar|png)$/.test(source)) copyFileSync(source, path);
-    else {
-      let contents = readFileSync(source, 'utf8').replace(/__APP_NAME__|__APPLICATION_ID__|__BUILD_ID__/g, token => values[token]);
-      if (!localFramework) contents = contents.replaceAll('@anseronui/', 'anseronui/');
-      writeFileSync(path, contents);
-    }
+    else writeFileSync(path, renderAppTemplate(readFileSync(source, 'utf8'), config));
   }
   if (localFramework) {
     // npm plugins use the public package name even while developing against a checkout.
-    const aliases = { anseronui: resolve(framework, 'packages/ui/src/index.ts'),
-      ...Object.fromEntries(Object.entries(sdkAliases).map(([name, path]) => [name.replace('@anseronui/', 'anseronui/'), resolve(framework, path)])) };
+    const aliases = { anseronui: resolve(framework, 'packages/ui/src/index.ts') };
+    for (const [name, path] of Object.entries(sdkAliases)) {
+      // Shared TSX can live outside the app's node_modules resolution scope.
+      aliases[name] = aliases[name.replace('@anseronui/', 'anseronui/')] = resolve(framework, path);
+    }
     const tsconfigPath = join(target, 'tsconfig.json');
     const tsconfig = json(tsconfigPath);
     tsconfig.compilerOptions.paths = Object.fromEntries(Object.entries(aliases).map(([name, path]) => [name, [path]]));
@@ -135,14 +134,12 @@ export function createStandalone(targetPath, { name, applicationId, force = fals
   };
   write(join(target, 'package.json'), JSON.stringify({ name: packageName, version: '0.1.0', private: true, type: 'module', engines: { node: '>=24.0.0' }, scripts, ...(!localFramework ? { dependencies: { anseronui: packageSpec ?? json(join(framework, 'package.json')).version } } : {}) }, null, 2) + '\n');
   write(join(target, 'assets/.gitkeep'), '');
-  write(join(target, 'platforms/macos/App.swift'), readFileSync(join(templates, 'platforms/macos/App.swift'), 'utf8').replaceAll('__APP_NAME__', displayName));
   // Gradle resolves these through its root project; paths work outside the framework too.
   write(join(target, 'platforms/android/settings.gradle'), `pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }\nrootProject.name = '${displayName}'\ninclude ':app', ':render'\n`);
-  const renderer = posix(relative(join(target, 'platforms/android'), resolve(target, config.app.framework, 'packages/render-android')));
-  write(join(target, 'platforms/android/render/build.gradle'), `plugins { id 'com.android.library'; id 'org.jetbrains.kotlin.android' }\nandroid {\n namespace 'org.anseronui.render'\n compileSdk 35\n defaultConfig { minSdk 26 }\n compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }\n kotlinOptions { jvmTarget = '17' }\n sourceSets.main {\n  java.srcDirs = [rootProject.file(${JSON.stringify(renderer + '/src/main/java')})]\n  manifest.srcFile rootProject.file(${JSON.stringify(renderer + '/src/main/AndroidManifest.xml')})\n  jniLibs.srcDirs = [rootProject.file('../../.verification/android-jni')]\n }\n}\napply from: rootProject.file(${JSON.stringify(renderer + '/../devtools/native/android.gradle')})\n`);
   write(join(target, 'README.md'), `# ${displayName}\n\nAnseronUI 跨平台应用，应用标识 \`${identifier}\`。\n\n\`npm install\` → \`npm run setup\` → \`npm run ios\` / \`npm run android\` / \`npm run macos\`。\n\nsetup 使用 npm 包内的固定版本编译器源码构建工具链，无需 Git。iOS 需要 macOS、Xcode、模拟器 runtime 和 Python 3。macOS AppKit 需要 Apple Silicon、macOS 15+ 构建主机与 Xcode。Android 需要 SDK 35、NDK、JDK 17–22 及 arm64-v8a 或 x86_64 设备/模拟器。运行时自动选择设备 ABI；只构建时默认 ARM64，ANSERONUI_ANDROID_ABI=x86_64 可指定 x86_64。x86_64 构建还需要 LLVM 22+，可通过 ANSERONUI_ANDROID_LLVM_CLANG 指定路径。\n\n指定设备：\`npm run ios -- --device <UUID或名称>\`、\`npm run android -- --device <serial>\`，或 \`npm run android -- --avd <AVD名称>\`。\`--no-build\` 复用已有产物，\`--dry-run\` 预览操作。\n\n\`npm run check\` 检查配置、页面类型与 TSX，旧行为可加 --config-only。npm run prove 用 Lean 4.33.1 检查 TSX 降级和 @prove 业务属性，无需设备。加 -- --framework 同时核验 SDK。npm run simulate 执行计数器示例，npm run verify 验证 flows 目录。\`npm run typecheck\` 检查 TSX。\`npm run build:ios\` / \`npm run build:android\` / \`npm run build:macos\` 只构建；\`build:ios-device\` 生成未签名真机产物，需自行配置 Xcode 签名。\n\nWeb：\`npm run build:web\`，然后 \`npm run dev:web\`。Web 使用 JavaScript 运行时；开发服务器会更新 TSX 页面，无需编译 Wasm。\n\n页面位于 \`src/pages\`；页面清单位于 \`anseronui.config.json\`。${localFramework ? '本地源码模式：页面路径相对于框架目录。' : '配置中的页面、源码及 Web 路径相对于本工程，可整体移动工程。npm 依赖固定版本，提交 package-lock.json 以锁定依赖。SDK 与编译器缓存位于 .anseronui/，构建产物位于 .verification/、platforms/android/app/build/ 和 dist/web/。无需框架源码仓库。'}\n\n应用图标：已附带默认图标及浅色／深色／着色、自适应和单色资源，位于 \`assets/icons/\`。替换图片，或在 \`anseronui.config.json\` 的 \`app.icon\` 配置 1024 × 1024 不透明 PNG，或按平台指定 iOS 浅色／深色／着色及 Icon Composer、Android 自适应／单色／night 资源。运行 \`npm run check\` 后重新构建。完整说明见[应用图标文档](node_modules/anseronui/dist/sdk/docs/guides/project/app-icons.md)，本地源码模式可查看框架 \`docs/guides/project/app-icons.md\`。\n\n五端使用共享 TSX 页面；iOS、Android 与 Web 支持范围见框架文档，macOS 使用原生 AppKit Renderer；鸿蒙使用 Stage/ArkUI Native Node。鸿蒙运行：\`npm run harmony\`，构建：\`npm run build:harmony\`。需要 DevEco HarmonyOS 6.0.1/API 21 SDK 和主机 LLVM 23（HARMONY_LLVM_CLANG）。构建与签名要求见框架 docs/platforms/harmonyos.md。\n\n调试工具：另开终端运行 \`npm run devtools\`，打开 http://127.0.0.1:8091/__anseronui_devtools，再启动 Debug App。业务代码无需导入或注册 DevTools。命令行用 \`npx anseronui inspect sessions\` 获取页面 ID，再用 \`npx anseronui inspect nodes --pager <pagerId>\`、\`logs\`、\`network\`、\`native\` 检索页面信息；支持过滤、分页及单条详情。正式 Release 构建排除调试插桩。完整说明见[DevTools 文档](node_modules/anseronui/dist/sdk/docs/diagnostics/devtools.md)。\n\n原生插件：使用 \`npm install <插件包>\` 安装到生产依赖，\`npm run check\` 查看已发现插件，再重新构建目标平台。构建自动接入包内的原生源码和注册表；生成文件位于 \`.anseronui/plugins/\`，请勿手动修改。插件发布协议见 AnseronUI 框架 README。\n`);
   writeFileSync(join(target, 'README.md'), '\nAI 开发入口见 [AGENTS.md](AGENTS.md)，其中包含 [TSX 开发 skill](.agents/skills/anseronui-development/SKILL.md) 和 [页面调试 skill](.agents/skills/anseronui-debugging/SKILL.md)。\n', { flag: 'a' });
   writeFileSync(join(target, 'README.md'), [
+    ...(localFramework ? [] : ['', '升级时安装目标版本并运行 `npm run setup`。宿主入口可用 `npx anseronui upgrade --dry-run` 预览。见[升级与原生定制](node_modules/anseronui/dist/sdk/docs/guides/project/upgrade.md)。']),
     '', '## 业务契约', '',
     '安装 Lean 4.33.1 后运行 `npm run prove:ci`。默认要求纳入检查的业务函数全部通过。用 `npm run verify` 测试页面交互。',
     '',
@@ -154,6 +151,11 @@ export function createStandalone(targetPath, { name, applicationId, force = fals
   ].join('\n'), {flag:'a'});
   generateNativePlugins(target, []);
   console.log(`Created independent AnseronUI app: ${target}\nApplication ID: ${identifier}\nNext: cd ${JSON.stringify(target)}${localFramework ? '' : ' && npm install'} && npm run setup && npm run ios\nAndroid: npm run android\nmacOS: npm run macos`);
+}
+
+export function upgradeStandalone(configPath, dryRun) {
+  const { app, config } = appContext(configPath);
+  return upgradeHosts(app, config, dryRun);
 }
 
 export function setupStandalone(configPath, { prepareCompiler = false } = {}) {
@@ -199,9 +201,12 @@ export function setupStandalone(configPath, { prepareCompiler = false } = {}) {
       catch (error) { if (name.startsWith('@scriptc/runtime-') && name !== '@scriptc/runtime-wasm32-wasi') return []; throw error; }
     });
   if (!existsSync(stamp) || readFileSync(stamp, 'utf8') !== fingerprint) {
-    // Replace sources on upgrades, including old SDKs that downloaded a Git checkout.
+    const backup = backupNativeSources(sdk);
+    if (backup) console.warn('Native SDK sources were changed or untracked. Saved a copy before refresh:', backup);
+    rmSync(stamp, { force: true });
     for (const directory of ['packages', 'scripts', 'internal']) rmSync(join(sdk, directory), { recursive: true, force: true });
     copySDK(framework, sdk);
+    recordNativeSources(sdk);
     write(stamp, fingerprint);
   }
   const modules = join(sdk, 'node_modules');
@@ -280,7 +285,6 @@ export function buildStandalone(configPath, target, { release = false, signed = 
   writeFileSync(fd, JSON.stringify({ pid: process.pid, config: file }));
   try {
     const icons = ['web','macos','harmony'].includes(target) ? undefined : generateAppIcons(app, config, target);
-    if (target === 'android' && config.app.icon !== undefined) integrateAndroidIcons(app);
     const coreTarget = { ios: release ? 'ios-device' : 'ios-simulator', 'ios-device': 'ios-device', android: 'android', macos: 'macos-arm64', harmony:'harmony' }[target];
     let core;
     let localCore;
@@ -317,19 +321,26 @@ export function buildStandalone(configPath, target, { release = false, signed = 
         run(objcopy, ['--strip-debug', library], { env });
         run(objcopy, ['--add-gnu-debuglink=' + join(symbols, 'libanseronui.so.dbg'), library], { env });
       }
-      run(join(native, 'gradlew'), ['-p', native, `-PanseronuiAbi=${abi}`, ...(release ? [':app:assembleRelease', ':app:bundleRelease'] : [':app:assembleDebug']), '--console=plain'], { env });
+      const gradle = readFileSync(join(native, 'app/build.gradle'), 'utf8');
+      const legacyIcons = config.app.icon !== undefined && !gradle.includes('scripts/hosts/android/app.gradle') && !gradle.includes('// AnseronUI app icon integration');
+      const init = legacyIcons ? ['--init-script', join(framework, 'scripts/hosts/android/legacy-icons.gradle')] : [];
+      run(join(native, 'gradlew'), ['-p', native, ...init, `-PanseronuiAbi=${abi}`, ...(release ? [':app:assembleRelease', ':app:bundleRelease'] : [':app:assembleDebug']), '--console=plain'], { env });
     } else {
-      const ios = join(app, 'platforms/ios');
-      write(join(ios, 'core.manifest.json'), readFileSync(join(core, 'manifest.json')));
+      write(join(app, 'platforms/ios/core.manifest.json'), readFileSync(join(core, 'manifest.json')));
+      // App-owned legacy generators still emit platforms/ios/App.xcodeproj.
+      const generated = join(app, '.anseronui/ios/App.xcodeproj/project.pbxproj');
+      rmSync(generated, { force: true });
       run('python3', [join(app, 'scripts/generate-ios-project.py')]);
-      integrateIOSIcons(app, icons);
+      const projectFile = existsSync(generated) ? generated : join(app, 'platforms/ios/App.xcodeproj/project.pbxproj');
+      const project = dirname(projectFile);
+      integrateIOSIcons(app, icons, { projectFile });
       if (release) {
         const archive = join(app, '.verification/ios-release/App.xcarchive');
         const team = process.env.ANSERONUI_IOS_TEAM_ID;
         if (signed && !team) throw new Error('Set ANSERONUI_IOS_TEAM_ID to create a signed iOS distribution IPA.');
         const exportMethod = process.env.ANSERONUI_IOS_EXPORT_METHOD ?? 'app-store-connect';
         if (!['app-store-connect', 'ad-hoc', 'development', 'enterprise'].includes(exportMethod)) throw new Error('ANSERONUI_IOS_EXPORT_METHOD must be app-store-connect, ad-hoc, development, or enterprise.');
-        const args = ['-project', join(ios, 'App.xcodeproj'), '-scheme', 'App', '-configuration', 'Release', '-sdk', 'iphoneos', '-derivedDataPath', join(app, '.verification/ios-release/DerivedData'), '-archivePath', archive, 'ARCHS=arm64'];
+        const args = ['-project', project, '-scheme', 'App', '-configuration', 'Release', '-sdk', 'iphoneos', '-derivedDataPath', join(app, '.verification/ios-release/DerivedData'), '-archivePath', archive, 'ARCHS=arm64'];
         if (team) args.push(`DEVELOPMENT_TEAM=${team}`, 'CODE_SIGN_STYLE=Automatic', 'CODE_SIGNING_ALLOWED=YES', '-allowProvisioningUpdates');
         else args.push('CODE_SIGNING_ALLOWED=NO');
         args.push('archive');
@@ -342,7 +353,7 @@ export function buildStandalone(configPath, target, { release = false, signed = 
           run('xcodebuild', ['-exportArchive', '-archivePath', archive, '-exportPath', exportPath, '-exportOptionsPlist', exportOptions, '-allowProvisioningUpdates']);
         }
       } else {
-        run('xcodebuild', ['-project', join(ios, 'App.xcodeproj'), '-scheme', 'App', '-configuration', 'Debug', '-sdk', target === 'ios' ? 'iphonesimulator' : 'iphoneos', '-derivedDataPath', join(app, '.verification/' + target), ...(target === 'ios' ? ['CODE_SIGNING_ALLOWED=YES', 'CODE_SIGN_IDENTITY=-'] : ['CODE_SIGNING_ALLOWED=NO']), 'ARCHS=arm64', 'build']);
+        run('xcodebuild', ['-project', project, '-scheme', 'App', '-configuration', 'Debug', '-sdk', target === 'ios' ? 'iphonesimulator' : 'iphoneos', '-derivedDataPath', join(app, '.verification/' + target), ...(target === 'ios' ? ['CODE_SIGNING_ALLOWED=YES', 'CODE_SIGN_IDENTITY=-'] : ['CODE_SIGNING_ALLOWED=NO']), 'ARCHS=arm64', 'build']);
       }
     }
   } finally { closeSync(fd); rmSync(lock); }

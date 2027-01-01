@@ -35,27 +35,7 @@ android {
 }
 dependencies { implementation project(':render') }
 
-// Generated from installed npm plugins by AnseronUI setup/build.
-def pluginDir = rootProject.file('../../.anseronui/plugins')
-def nativePlugins = new groovy.json.JsonSlurper().parse(new File(pluginDir, 'android.json'))
-android.sourceSets.main.java.srcDirs += nativePlugins.sources
-android.sourceSets.main.java.srcDirs += pluginDir
-nativePlugins.dependencies.each { coordinate -> dependencies.add('implementation', coordinate) }
-// An overlay manifest adds permissions without modifying the app's own manifest.
-def permissionsManifest = new File(pluginDir, 'AndroidManifest.xml')
-permissionsManifest.text = '<manifest xmlns:android="http://schemas.android.com/apk/res/android">' +
-    nativePlugins.permissions.collect { '<uses-permission android:name="' + it + '" />' }.join('') + '</manifest>'
-android.sourceSets.debug.manifest.srcFile permissionsManifest
-android.sourceSets.release.manifest.srcFile permissionsManifest
-
-// A direct Gradle Release build must not package a previously staged Debug Core.
-tasks.configureEach { task ->
-    if (task.name == 'preReleaseBuild') {
-        task.doFirst {
-            def manifestFile = file('src/main/assets/core.manifest.json')
-            if (manifestFile.exists() && new groovy.json.JsonSlurper().parse(manifestFile).devtools?.enabled) {
-                throw new GradleException('Release cannot package a Debug-instrumented Core. Rebuild with anseronui build android --release.')
-            }
-        }
-    }
-}
+def appRoot = rootProject.file('../..')
+def config = new groovy.json.JsonSlurper().parse(new File(appRoot, 'anseronui.config.json'))
+def sdkRoot = new File(appRoot, config.app.framework)
+apply from: new File(sdkRoot, 'scripts/hosts/android/app.gradle')

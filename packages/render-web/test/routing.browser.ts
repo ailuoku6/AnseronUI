@@ -1,4 +1,4 @@
-import { BrowserReferenceHost, BrowserPageStack } from '../src/index.js';
+import { BrowserReferenceHost, BrowserPageStack, mountBrowserApp } from '../src/index.js';
 import { counterPage } from '../../../examples/counter/page.js';
 import { asyncFormPage } from '../../../examples/async-form/page.js';
 
@@ -26,6 +26,20 @@ export async function verifyRouting(): Promise<void> {
   const click = (title: string) => { stage = title; const button = Array.from(root.querySelectorAll<HTMLElement>('[role="button"]')).find(item => item.textContent === title); if (!button) throw new Error('Missing route button: ' + title); button.click(); };
   const assert = (value: unknown, message: string) => { if (!value) throw new Error(message); };
   try {
+    let registrations = 0;
+    const app = mountBrowserApp(root, [counterPage, asyncFormPage], () => { registrations++; return {}; }, 'counter');
+    try {
+      await app.stack.whenIdle();
+      const first = app.stack.host;
+      assert(first && root.textContent?.includes('Count: 0'), 'Standalone entry did not mount');
+      app.stack.router.push(asyncFormPage.name);
+      await app.stack.whenIdle();
+      assert(registrations === 2 && node('form-draft'), 'Standalone page plugins were not created per page');
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      for (let i = 0; i < 50 && app.stack.host !== first; i++) await app.stack.whenIdle();
+      assert(app.stack.host === first, 'Standalone back did not restore the first page');
+    } finally { await app.destroy(); }
+    assert(!root.childElementCount, 'Standalone unmount left a page attached');
     router.load('counter', { original: '根参数', nested: { valid: true } });
     await wait(() => !!node('counter-route-params')?.textContent?.includes('根参数')); const original = stack.host;
     click('+1'); await wait(() => !!root.textContent?.includes('Count: 1'));

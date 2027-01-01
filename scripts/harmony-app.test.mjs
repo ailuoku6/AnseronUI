@@ -33,3 +33,33 @@ test('Harmony device selection rejects missing and ambiguous targets', () => {
   assert.throws(() => selectHarmony('device-a\ndevice-b'), /Connect one/);
   assert.throws(() => selectHarmony('device-a', 'missing'), /not connected/);
 });
+
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { generatedHarmonyIndex, stageHarmonyProject } from './harmony-app.mjs';
+
+test('Harmony stages app sources separately and refreshes only generated host inputs', t => {
+  const app = mkdtempSync(join(tmpdir(), 'harmony-app-'));
+  t.after(() => rmSync(app, { recursive: true, force: true }));
+  const source = join(app, 'platforms/harmony');
+  const files = ['entry/src/main/ets/pages/Index.ets', 'entry/src/main/cpp/CMakeLists.txt',
+    'entry/src/main/cpp/types/libanseronui/Index.d.ts', 'entry/src/main/ets/ServiceSetup.ets', 'entry/src/main/module.json5'];
+  const stale = 'entry/src/main/ets/anseronui/Removed.ets';
+  for (const file of [...files, stale]) {
+    mkdirSync(dirname(join(source, file)), {recursive: true});
+    writeFileSync(join(source, file), '// custom ' + file);
+  }
+  const staged = stageHarmonyProject(resolve('.'), app);
+  assert(!existsSync(join(staged, stale)));
+  for (const file of files) {
+    assert.equal(readFileSync(join(staged, file), 'utf8'), '// custom ' + file);
+    writeFileSync(join(staged, file), 'generated');
+    assert.equal(readFileSync(join(source, file), 'utf8'), '// custom ' + file);
+  }
+  const generated = harmonyIndexSource({ harmony: { initialPage: 'details' } }, manifest);
+  assert(generatedHarmonyIndex(generated));
+  assert(generatedHarmonyIndex(harmonyIndexSource({}, manifest)));
+  assert(!generatedHarmonyIndex(generated + '// custom code'));
+  assert(!generatedHarmonyIndex(generated.replace('this.controller.back()', 'customBack()')));
+});

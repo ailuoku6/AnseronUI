@@ -1,0 +1,7 @@
+plugins { id 'com.android.library'; id 'org.jetbrains.kotlin.android' }
+
+def appRoot = rootProject.file('../..')
+def config = new groovy.json.JsonSlurper().parse(new File(appRoot, 'anseronui.config.json'))
+def sdkRoot = new File(appRoot, config.app.framework)
+ext.anseronuiSDK = sdkRoot
+apply from: new File(sdkRoot, 'scripts/hosts/android/render.gradle')

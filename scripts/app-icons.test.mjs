@@ -196,8 +196,9 @@ test('native iOS compiler accepts all appearances and generated projects include
   const config = { app: { icon: { ios: { light: '../assets/light.png', dark: '../assets/tinted.png', tinted: '../assets/tinted.png' } } } };
   const icon = generateAppIcons(host, config, 'ios');
   run('python3', [join(host, 'scripts/generate-ios-project.py')]);
-  integrateIOSIcons(host, icon); integrateIOSIcons(host, icon);
-  const project = JSON.parse(run('plutil', ['-convert', 'json', '-o', '-', join(host, 'platforms/ios/App.xcodeproj/project.pbxproj')]));
+  const projectFile = join(host, '.anseronui/ios/App.xcodeproj/project.pbxproj');
+  integrateIOSIcons(host, icon, { projectFile }); integrateIOSIcons(host, icon, { projectFile });
+  const project = JSON.parse(run('plutil', ['-convert', 'json', '-o', '-', projectFile]));
   const refs = Object.values(project.objects).filter(value => value.lastKnownFileType === 'folder.assetcatalog');
   assert.equal(refs.length, 1);
   const configurations = Object.values(project.objects).filter(value => value.buildSettings?.PRODUCT_NAME === 'App');

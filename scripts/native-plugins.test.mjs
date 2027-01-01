@@ -126,20 +126,53 @@ test('iOS descriptions conflict explicitly; app descriptions override defaults w
     const script = join(f.app, 'scripts/generate-ios-project.py');
     write(script, readFileSync('scripts/templates/app/scripts/generate-ios-project.py', 'utf8'));
     f.config.app.applicationId = 'com.test.app'; write(join(f.app, 'anseronui.config.json'), f.config);
+    const customProject = join(f.app, 'platforms/ios/App.xcodeproj/project.pbxproj');
+    write(customProject, 'custom target');
+    write(join(f.app, 'platforms/ios/Custom.swift'), 'import UIKit');
     const result = spawnSync('python3', [script], {encoding:'utf8'});
     assert.equal(result.status, 0, result.stderr);
-    assert.match(readFileSync(join(f.app, 'platforms/ios/App.xcodeproj/project.pbxproj'), 'utf8'), /DevicePlugin.swift/);
+    const project = readFileSync(join(f.app, '.anseronui/ios/App.xcodeproj/project.pbxproj'), 'utf8');
+    assert.match(project, /DevicePlugin.swift/);
+    assert.match(project, /AnseronUIAppDelegate.swift/);
+    assert.match(project, /Custom.swift/);
+    assert.equal(readFileSync(customProject, 'utf8'), 'custom target');
     assert.match(readFileSync(join(f.app, '.anseronui/plugins/Info.plist'), 'utf8'), /App camera/);
     assert.doesNotMatch(readFileSync(join(f.app, 'platforms/ios/Info.plist'), 'utf8'), /Scan a code/);
   } finally { f.cleanup(); }
 });
 
-test('local standalone setup stages npm TS imports and plugin changes invalidate Core fingerprints', () => {
+test('UI-only npm packages compile TSX without requiring a native adapter on any target', () => {
+  const f = fixture();
+  try {
+    const pkg = { ...f.manifest, anseronui: { schemaVersion: 3, kind: 'ui', typescript: 'src/index.ts' } };
+    write(join(f.plugin, 'package.json'), pkg);
+    const plugins = discoverNativePlugins(f.app);
+    assert.equal(plugins[0].kind, 'ui');
+    assert.equal(pluginBuildConfig(f.config, root, plugins).npmPlugins[0].name, pkg.name);
+    for (const target of ['ios', 'ios-device', 'android', 'macos', 'web', 'harmony']) {
+      const dir = generateNativePlugins(f.app, plugins, target);
+      for (const file of ['ios', 'macos', 'android', 'harmony'])
+        assert.deepEqual(JSON.parse(readFileSync(join(dir, file + '.json'))).sources, []);
+      assert.doesNotMatch(readFileSync(join(dir, 'web.ts'), 'utf8'), /plugin0/);
+    }
+    pkg.anseronui.android = f.manifest.anseronui.android;
+    write(join(f.plugin, 'package.json'), pkg);
+    assert.throws(() => discoverNativePlugins(f.app), /unknown field android/);
+  } finally { f.cleanup(); }
+});
+
+test('local standalone setup stages npm TS and UI imports and changes invalidate Core fingerprints', () => {
   const f = fixture();
   try {
     const app = join(f.app, 'App');
     createStandalone(app, {name:'PluginApp', localFramework:true});
-    write(join(app, 'package.json'), {dependencies:{'@test/device':'1'}});
+    write(join(app, 'package.json'), {dependencies:{'@test/device':'1', '@test/screens':'1'}});
+    const screens = join(f.app, 'node_modules/@test/screens');
+    write(join(screens, 'package.json'), { name:'@test/screens', exports:'./src/index.ts',
+      anseronui:{schemaVersion:3, kind:'ui', typescript:'src/index.ts'} });
+    write(join(screens,'src/index.ts'), "export { Screen } from './Screen.js';");
+    write(join(screens,'src/Screen.tsx'), "import { Text } from 'anseronui/ui'; export function Screen() {return <Text>From npm</Text>}");
+    write(join(app,'src/pages/details.tsx'), "import { definePage } from '@anseronui/ui'; import { Screen } from '@test/screens'; export const detailsPage = definePage('details', Screen);");
     const ctx = setupStandalone(join(app, 'anseronui.config.json'));
     const config = JSON.parse(readFileSync(ctx.file));
     assert.equal(config.npmPlugins[0].name, '@test/device');
@@ -154,6 +187,9 @@ test('local standalone setup stages npm TS imports and plugin changes invalidate
     assert.equal(result.status, 0, result.stderr);
     const stage = result.stdout.trim();
     const entry = readFileSync(join(stage, 'entry.ts'), 'utf8');
+    const details = join(stage, entry.match(/from '\.\/(.*details.js)'/)[1].replace(/\.js$/, '.ts'));
+    const screenPath = readFileSync(details,'utf8').match(/import \{ Screen \} from ['"]([^'"]+)/)[1];
+    assert.match(readFileSync(resolve(dirname(details), dirname(screenPath), 'Screen.ts'), 'utf8'), /__anseronuiJSX\(Text/);
     const homePath = entry.match(/from '\.\/(.*home.js)'/)[1].replace(/\.js$/, '.ts');
     const home = readFileSync(join(stage, homePath), 'utf8');
     assert.doesNotMatch(home, /from ['"]@test\/device/);
@@ -169,7 +205,7 @@ test('example plugin survives npm pack and offline tarball installation with all
     const pack = spawnSync('npm', ['pack', '--json', '--ignore-scripts', '--cache', cache, '--pack-destination', app], {cwd: join(root, 'examples/native-plugin'), encoding:'utf8'});
     assert.equal(pack.status, 0, pack.stderr);
     const [metadata] = JSON.parse(pack.stdout);
-    for (const file of ['macos/DevicePlugin.swift', 'src/index.ts', 'ios/DevicePlugin.swift', 'android/DevicePlugin.kt', 'web/index.ts']) assert.ok(metadata.files.some(entry => entry.path === file), file);
+    for (const file of ['macos/DevicePlugin.swift', 'src/index.ts', 'src/ui.tsx', 'src/device.ts', 'ios/DevicePlugin.swift', 'android/DevicePlugin.kt', 'web/index.ts']) assert.ok(metadata.files.some(entry => entry.path === file), file);
     write(join(app, 'package.json'), {name:'plugin-consumer', private:true});
     write(join(app, 'anseronui.config.json'), {schemaVersion:2});
     const install = spawnSync('npm', ['install', join(app, metadata.filename), '--offline', '--ignore-scripts', '--legacy-peer-deps', '--no-audit', '--no-fund', '--cache', cache], {cwd:app, encoding:'utf8'});
@@ -177,6 +213,46 @@ test('example plugin survives npm pack and offline tarball installation with all
     const plugins = discoverNativePlugins(app);
     assert.deepEqual(plugins.map(plugin => plugin.name), ['@anseronui/example-device']);
     for (const target of ['ios', 'android', 'web', 'macos']) generateNativePlugins(app, plugins, target);
+    const generated = file => readFileSync(join(app, '.anseronui/plugins', file), 'utf8');
+    for (const file of ['GeneratedMacOSPlugins.swift', 'GeneratedPlugins.swift']) {
+      assert.match(generated(file), /let builtIns = Set\(result.components.keys\)/);
+      assert.match(generated(file), /where !builtIns.contains\(name\).*?result.components\[name\] == nil/s);
+    }
+    assert.match(generated('GeneratedPlugins.kt'), /if \(name in builtIns\) continue\s+require\(name !in components\)/);
+    if (process.platform === 'darwin') {
+      // Execute both generated merges against factories with implicit built-ins,
+      // including a second plugin which contributes its own custom component.
+      for (const [platform, type, file] of [['ios','IOS','GeneratedPlugins.swift'], ['macos','MacOS','GeneratedMacOSPlugins.swift']]) {
+        const format = plugins[0][platform];
+        generateNativePlugins(app, [...plugins, { [platform]:{...format, factory:'ExtraPlugin'} }], platform);
+        const probe = join(app, 'probe.swift');
+        write(probe, generated(file) + `
+@MainActor final class ${type}PlatformExtensions {
+    var components = ["AnseronUI.Canvas": 1, "AnseronUI.DateTimePicker": 1]
+    var modules = [String:Int]()
+    var subscriptions = [String:Int]()
+}
+@MainActor enum ${format.factory} {
+    static func createExtensions() -> ${type}PlatformExtensions {
+        let value = ${type}PlatformExtensions()
+        value.modules["device"] = 1
+        return value
+    }
+}
+@MainActor enum ExtraPlugin {
+    static func createExtensions() -> ${type}PlatformExtensions {
+        let value = ${type}PlatformExtensions()
+        value.components["custom"] = 2
+        return value
+    }
+}
+let result = AnseronUIPlugins.makeExtensions()
+precondition(result.components.count == 3 && result.components["custom"] == 2 && result.modules["device"] == 1)
+`);
+        const run = spawnSync('xcrun',['swift','-swift-version','6','-module-cache-path',join(app,'modules'),probe],{encoding:'utf8'});
+        assert.equal(run.status, 0, run.stderr);
+      }
+    }
   } finally { rmSync(app, {recursive:true, force:true}); }
 });
 

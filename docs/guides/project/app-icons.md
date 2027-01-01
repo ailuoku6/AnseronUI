@@ -195,7 +195,7 @@ PNG 自适应图层代表 **108 × 108 dp 完整画布**，按密度生成 108�
 | macOS | `macos/AppIcon.icns`，复制入 Resources 并设置 `CFBundleIconFile`；图标输入参与已有构建校验 |
 | Web | `web/anseronui-icon.png`，输出到 Web 产物并向 HTML 注入 favicon |
 
-升级 SDK 后先 `npm run setup`，再配置并重新构建。旧的 `create` 工程无需重建：iOS 在原有工程生成器执行后补入图标引用；Android 首次带图标构建时向 `platforms/android/app/build.gradle` 追加一次条件加载代码，该小段应提交到业务仓库。原始 Manifest、Info.plist 和自定义资源不被覆盖。删除配置后，条件加载保留，生成脚本变为无操作。
+升级 SDK 后先 `npm run setup`，再配置并重新构建。旧的 `create` 工程无需重建：iOS 在原有工程生成器执行后补入图标引用；Android 由 SDK 的 Gradle 脚本加载图标。缺少图标接入代码的工程通过 CLI 构建时会加载临时初始化脚本。原始 Gradle 文件、Manifest、Info.plist 和自定义资源保持不变。
 
 若宿主已有其他 AppIcon 资源，应先移除冲突的手工主图标设置。自定义 Android Gradle 若在追加接入点之后重新设置 Manifest 或资源目录，需自行协调顺序。
 

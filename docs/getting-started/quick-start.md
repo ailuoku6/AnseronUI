@@ -18,7 +18,7 @@ npm run setup
 npm run ios
 ```
 
-`npm install` 只安装依赖。`setup` 在应用自己的 `.anseronui/sdk` 里构建编译器，创建后要运行一次。升级 `anseronui` 后再次运行 `npm install` 和 `npm run setup`。
+`npm install` 只安装依赖。`setup` 在应用自己的 `.anseronui/sdk` 里构建编译器，创建后要运行一次。版本更新和已有原生工程的处理见[升级 AnseronUI](../guides/project/upgrade.md)。
 
 其他平台：
 

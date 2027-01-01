@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve, sep } from 'node:path';
@@ -178,20 +178,50 @@ async function verify(mode) {
       assert.equal(json(join(app, 'package.json')).dependencies.anseronui, version);
       const home = join(app, 'src/pages/home.tsx');
       const original = readFileSync(home, 'utf8');
+      const nativeEntry = 'platforms/android/app/src/main/java/MainActivity.kt';
+      const activity = join(app, nativeEntry);
+      const customized = readFileSync(activity, 'utf8') + '\n// app-specific native integration\n';
+      const renderer = 'packages/render-ios/Sources/AnseronUIRenderIOS/Renderer.swift';
+      const localRenderer = join(app, '.anseronui/sdk', renderer);
+      const patch = '\n// local renderer patch\n';
       if (upgrade) {
+        writeFileSync(activity, customized);
         step('install and stage previous SDK');
         await npm(app, 'install');
         assert.equal(json(join(app, 'node_modules/anseronui/package.json')).version, version);
         await npm(app, 'run', 'build:web');
         assert(existsSync(join(app, '.anseronui/sdk/.sdk-fingerprint')));
+        writeFileSync(localRenderer, patch, { flag: 'a' });
         rmSync(join(app, 'dist/web'), { recursive: true, force: true });
       }
       step('install candidate');
       await install(app);
       scenario.typescript = checkInstallation(app, pack);
+      step('preview and migrate standalone hosts');
+      const migrate = (...flags) => JSON.parse(execFileSync(join(app, 'node_modules/.bin/anseronui'),
+        ['upgrade', '--json', ...flags], { cwd: app, env, encoding: 'utf8' }));
+      const preview = migrate('--dry-run');
+      const applied = migrate();
+      assert.deepEqual(applied.files, preview.files);
+      if (upgrade) {
+        assert.equal(applied.files.find(file => file.path === nativeEntry).action, 'review');
+        assert.match(readFileSync(join(applied.directory, 'suggested', nativeEntry), 'utf8'), /AnseronUIActivity/);
+        if (version === '0.3.1') {
+          assert.match(readFileSync(join(app, 'platforms/ios/App.swift'), 'utf8'), /AnseronUISceneDelegate/);
+          assert.match(readFileSync(join(app, 'web/main.ts'), 'utf8'), /mountBrowserApp/);
+        }
+      } else assert(applied.files.every(file => file.action === 'current'));
+      assert(!migrate('--dry-run').files.some(file => file.action === 'update'));
       for (const task of ['setup', 'typecheck', 'check']) {
         step(task);
         await npm(app, 'run', task);
+      }
+      if (upgrade) {
+        assert.equal(readFileSync(activity, 'utf8'), customized);
+        const backups = readdirSync(join(app, '.anseronui')).filter(name => name.startsWith('native-backup-'));
+        assert.equal(backups.length, 1);
+        assert(readFileSync(join(app, '.anseronui', backups[0], renderer), 'utf8').endsWith(patch));
+        assert(!readFileSync(localRenderer, 'utf8').includes(patch));
       }
       // 0.1.7 predates flow scripts and test IDs. Exercise its unchanged pages
       // through the installed CLI and use visible text for browser interactions.
@@ -286,6 +316,20 @@ async function verify(mode) {
       await npm(app, 'run', 'build:web');
       step('WebKit counter, navigation and state retention');
       await browserTest(app, label);
+      if (!upgrade) {
+        // Exercise the packed component through the installed CLI and generated
+        // host, with no checkout aliases or manual native factory registration.
+        step('npm native switch: props, events, ref and disposal');
+        const example = join(root, 'examples/native-switch');
+        const [component] = metadata(example, 'pack', '--ignore-scripts', '--pack-destination', work);
+        await npm(app, 'install', '--offline', '--ignore-scripts', join(work, component.filename));
+        writeFileSync(home, readFileSync(join(example, 'test/home.tsx.fixture')));
+        await npm(app, 'run', 'check');
+        await npm(app, 'run', 'typecheck');
+        await npm(app, 'run', 'build:web');
+        await command(process.execPath, [join(example, 'test/web.mjs'), app], { cwd: app, env });
+        scenario.nativeSwitch = 'passed';
+      }
       scenario.status = 'passed';
       save();
     }
