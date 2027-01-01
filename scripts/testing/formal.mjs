@@ -114,11 +114,13 @@ if (process.argv[2] !== 'replay') {
   assert.equal(scheduling.fullHostScheduler, false);
   assert.equal(scheduling.fullPromises, false);
   assert.equal(discovery.productionGraphComplete, false);
+  // Resolve Lean inside formal/ before running checks outside the elan project.
+  const lean = lake(['env', 'which', 'lean']).trim();
   const src = [['element:0', 0], ['element:1', 0], ['context:2', 2]];
   async function lowering(target) {
     const batch = provider.defineRules({mode:'model',apiVersion:1,id:'anseronui.application',
       rules:[{id:'checkArtifact',kind:'lowering',source:src,target}]});
-    const report = await provider.verifyModelRules(batch, {out:dir,lean:lake(['env','which','lean']).trim()});
+    const report = await provider.verifyModelRules(batch, { out: dir, lean });
     return report.status;
   }
   assert.equal(await lowering(src),'verified');
@@ -453,8 +455,12 @@ if (process.argv[2] !== 'replay') {
   const moduleDir = resolve(demo,entry.artifacts);
   const downstream = moduleDir + '/Consumer.lean';
   writeFileSync(downstream, 'import F0\n#check ' + root.claims[0].theorem + '\n');
-  const imported = spawnSync('lean', [downstream], {cwd:moduleDir,encoding:'utf8',env:{...env,LEAN_PATH:moduleDir}});
-  assert.equal(imported.status,0,imported.stdout+imported.stderr);
+  // A global lean on PATH must not mask a missing toolchain in the consumer.
+  const imported = spawnSync(lean, [downstream], {
+    cwd: moduleDir, encoding: 'utf8', env: { ...env, PATH: '', LEAN_PATH: moduleDir },
+  });
+  assert.equal(imported.status, 0, imported.error?.message ?? imported.stdout + imported.stderr);
+  assert(imported.stdout.includes(root.claims[0].theorem), imported.stdout);
   writeFileSync(amount,readFileSync(amount,'utf8').replace('return x + x','return x - x'));
   const mutation = certify(1).proofs[0].ts2lean;
   assert.equal(mutation.certificate.kernelChecked,false);
