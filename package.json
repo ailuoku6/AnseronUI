@@ -113,7 +113,7 @@
     "@scriptc/runtime-darwin-arm64": "0.6.0",
     "@scriptc/runtime-wasm32-wasi": "0.6.0"
   },
-  "version": "0.2.3",
+  "version": "0.3.0",
   "description": "Create and build AnseronUI apps for iOS, Android, macOS, HarmonyOS and Web from shared TSX pages",
   "license": "MIT",
   "repository": {
@@ -145,7 +145,7 @@
     "pngjs": "7.0.0",
     "pnpm": "11.21.0",
     "scriptc": "0.6.0",
-    "ts2lean": "0.2.5",
+    "ts2lean": "0.6.0",
     "tsx": "4.22.4",
     "typescript": "7.0.2",
     "vite": "8.3.6",

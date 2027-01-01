@@ -24,10 +24,13 @@ function nodes(n, test, descend = true) {
 }
 const tag = (d, name) => ts.getJSDocTags(d).find((t) => t.tagName.text === name);
 const annotation = (t) => ts.getTextOfJSDocComment(t.comment)?.trim();
-const fail = (meta, code, at, why, claim) => ({
+const fail = (meta, code, at, why) => ({
+  failure: code === 'LATE_REGISTRATION' ? {kind:'lateRegistration', guard:false}
+    : code === 'REF_OVERWRITE' ? {kind:'unsafeRun', initial:0, actions:['put','put']}
+    : code === 'MAP_OVERWRITE' ? {kind:'unsafeRun', initial:1, actions:['overwrite']}
+    : {kind:'unsafeRun', initial:1, actions:[]},
   ...meta,
   witness: { index: 0, code, line: line(at), detail: why },
-  statement: ': ' + claim + ' := by decide',
 });
 
 // A consumer with source must actually dispose its parameter. Never trust a
@@ -121,7 +124,7 @@ function recurring(ctx, setup, sites) {
   const close = stop && statements(stop.body).map(expr);
   if (!stop)
     return issues.push(
-      fail(meta, 'POLL_NOT_CANCELLED', start, 'pending tick on teardown', 'Ownership.execute 1 [] ≠ some 0'),
+      fail(meta, 'POLL_NOT_CANCELLED', start, 'pending tick on teardown'),
     );
   if (
     close.length !== 1 ||
@@ -134,7 +137,6 @@ function recurring(ctx, setup, sites) {
   issues.push({
     ...meta,
     cleanup: line(stop),
-    statement: ': Ownership.Clean [[.fire,.put]] [.drop] 1 := Ownership.recurring _ (by decide)',
   });
 }
 
@@ -383,7 +385,6 @@ function lifecycle(ctx, group) {
           'LATE_REGISTRATION',
           site,
           'registration may resume after teardown',
-          'Ownership.resumed false false = none',
         );
       meta.fenced = true;
     }
@@ -398,7 +399,6 @@ function lifecycle(ctx, group) {
           'REF_OVERWRITE',
           site,
           'repeated writes lose the prior handle',
-          'Ownership.execute 0 [.put,.put] = none',
         );
       if (
         before
@@ -407,7 +407,7 @@ function lifecycle(ctx, group) {
       )
         return unsupported('Interleaved ref mutation');
       mark(before[previous]);
-      ops.push('[.drop,.put]');
+      ops.push(['drop','put']);
     } else {
       if (kind === 'Map') {
         const b = store.parent.parent,
@@ -428,11 +428,10 @@ function lifecycle(ctx, group) {
             'MAP_OVERWRITE',
             site,
             'duplicate key can discard a disposer',
-            'Ownership.execute 1 [.overwrite] = none',
           );
         mark(prev);
       }
-      ops.push(delayed ? '[.guarded]' : '[.insert]');
+      ops.push([delayed ? 'guarded' : 'insert']);
     }
   }
   if (!disposed)
@@ -441,13 +440,12 @@ function lifecycle(ctx, group) {
       index < 0 ? 'MISSING_CLEANUP' : 'COLLECTION_RETAINED',
       d,
       'teardown must release and clear storage',
-      'Ownership.execute 1 [] ≠ some 0',
     );
   for (const n of nodes(component.body, match)) {
     if (observed.has(n) || n === d.name) continue;
     const guard = parent(n, ts.isIfStatement);
     if (kind === 'slot' && guard && close(guard) && enclosing(guard) !== stop) {
-      ops.push('[.drop]');
+      ops.push(['drop']);
       continue;
     }
     const st = parent(n, ts.isExpressionStatement);
@@ -458,7 +456,7 @@ function lifecycle(ctx, group) {
         if (after && clear(after)) {
           mark(loop);
           mark(after);
-          ops.push('[.drain]');
+          ops.push(['drain']);
           continue;
         }
       }
@@ -466,7 +464,7 @@ function lifecycle(ctx, group) {
     if (kind === 'slot' && st && enclosing(st) !== stop) {
       const b = st.parent;
       if (close(st) || (ts.isIfStatement(b) && close(b))) {
-        ops.push('[.drop]');
+        ops.push(['drop']);
         continue;
       }
       if (
@@ -478,25 +476,7 @@ function lifecycle(ctx, group) {
     }
     return unsupported('Untracked storage access at line ' + line(n));
   }
-  const rule = kind === 'slot' ? 'slot' : 'collection',
-    end = kind === 'slot' ? '[.drop]' : '[.drain]';
-  const args = '[' + ops.join(', ') + '] ' + end;
-  return {
-    ...meta,
-    ops,
-    cleanup: line(stop),
-    statement:
-      ': Ownership.Clean ' +
-      args +
-      ' 0' +
-      (meta.fenced ? ' ∧ Ownership.resumed false true = some 0' : '') +
-      ' := by ' +
-      (meta.fenced ? '\n  constructor\n  · ' : '') +
-      'apply Ownership.' +
-      rule +
-      ' <;> decide' +
-      (meta.fenced ? '\n  · decide' : ''),
-  };
+  return { ...meta, actions: ops, cleanup: line(stop) };
 }
 
 export function lifecycleProofs(ctx) {
@@ -590,9 +570,9 @@ function captureProof(checker, root, store, value, calls) {
   if (edges.length === 1) return;
   const meta = { name: root.name.text, line: line(store), model: 'capture', edges, labels };
   if (edges.length > 128) return { ...meta, reason: 'Capture graph exceeds 128 edges' };
-  const graph = '[' + edges.map(([a, b]) => '(' + a + ',' + b + ')').join(',') + ']';
   if (targets.length) {
     const target = targets[0];
+    meta.target = target;
     const setup = enclosing(store);
     if (
       assignment(store) &&
@@ -616,30 +596,13 @@ function captureProof(checker, root, store, value, calls) {
           clear.right.kind === ts.SyntaxKind.NullKeyword
         ) {
           const after = edges.filter(([a]) => a !== nodeId(root));
-          const remaining = '[' + after.map(([a, b]) => '(' + a + ',' + b + ')').join(',') + ']';
           return {
             ...meta,
             after,
             cleanup: line(clear),
-            statement:
-              ': ¬ Ownership.Reach ' +
-              remaining +
-              ' 0 ' +
-              target +
-              ' := by apply Ownership.separated _ [0,' +
-              nodeId(root) +
-              '] <;> decide',
           };
         }
       }
-    }
-    // Materialize each vertex to avoid leaving implicit source IDs unresolved.
-    let cur = target,
-      proof = [];
-    while (cur !== 0) {
-      const prev = edges.find((e) => e[1] === cur)[0];
-      proof.push('apply Ownership.Reach.hop (a := ' + prev + ')');
-      cur = prev;
     }
     return {
       ...meta,
@@ -649,14 +612,6 @@ function captureProof(checker, root, store, value, calls) {
         line: line(store),
         detail: 'module root reaches ' + labels[target],
       },
-      statement:
-        ': Ownership.Reach ' +
-        graph +
-        ' 0 ' +
-        target +
-        ' := by\n  ' +
-        proof.join('\n  ') +
-        '\n  exact Ownership.Reach.start\n  all_goals decide',
     };
   }
   // No local target was extracted. Avoid claiming separation from unobserved data.
@@ -738,19 +693,8 @@ function cacheProof(file, checker, d, capacity) {
         line: line(bad.site),
         detail: 'fresh insertions may exceed ' + cap,
       },
-      statement:
-        ': Ownership.sizeAfter ' +
-        cap +
-        ' false ' +
-        (cap + 1) +
-        ' > ' +
-        cap +
-        ' := by rw [Ownership.unbounded]; decide',
     };
-  return {
-    ...info,
-    statement: ': ∀ n, Ownership.sizeAfter ' + cap + ' true n ≤ ' + cap + ' := Ownership.bounded _ _ rfl',
-  };
+  return info;
 }
 
 export function rootProofs(file, checker, calls) {

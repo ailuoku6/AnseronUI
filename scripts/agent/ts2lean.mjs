@@ -1,8 +1,8 @@
 import * as ts from 'typescript/unstable/ast';
-import { verify, version } from 'ts2lean';
+import { defineRules, verify, version } from 'ts2lean';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { max, requireProof as need } from './terms.mjs';
 
 export const engine = 'ts2lean@' + version;
@@ -10,14 +10,12 @@ const edit = (node, text) => [node.getStart(), node.end, text];
 const proofTags = new Set(['domain', 'length', 'unroll', 'initial', 'invariant', 'requires', 'prove']);
 
 // Translate the application's shorthand, preserving the domain of every leaf.
-// An unsupported shape stays with Business.lean BEFORE any proof is attempted.
+// Keep the original source for functions, including large domains and arrays.
 export function adaptContract({ fn, opts, shapes, names, page, resolve, expression }) {
   const [lo, hi] = opts.domain;
   const bounded = lo !== -max || hi !== max;
-  const lengths = [],
-    bounds = [],
+  const bounds = [],
     events = [],
-    edits = [],
     extra = [];
   const invariant = opts.invariants.length > 0;
   const name = fn.name.text;
@@ -29,23 +27,6 @@ export function adaptContract({ fn, opts, shapes, names, page, resolve, expressi
     if (depth > 3) return false;
     if (v.kind === 'record')
       return [...v.fields].every(([k, x]) => collect(x, key + '.' + k, guards, depth + 1));
-    if (v.kind === 'array') {
-      if (invariant || v.items.length > 32 || (depth && v.list)) return false;
-      if (v.list) lengths.push(key + '.length === ' + v.items.length);
-      return v.items.every((x, i) => collect(x, key + '[' + i + ']', guards, depth + 1));
-    }
-    if (v.kind === 'promise') {
-      if (invariant || !['boolean', 'string', 'number'].includes(v.value.kind)) return false;
-      leaves += 2;
-      if (bounded && v.value.kind === 'number') {
-        // @requires cannot address a future fulfillment. A literal union
-        // restricts only the payload, retaining the independent rejection path.
-        if (hi - lo > 127) return false;
-        const payload = fn.parameters[names.indexOf(key)].type.typeArguments[0];
-        edits.push(edit(payload, Array.from({ length: hi - lo + 1 }, (_, i) => lo + i).join(' | ')));
-      }
-      return true;
-    }
     leaves++;
     if (bounded && v.kind === 'number') guards.push(key + ' >= ' + lo + ' && ' + key + ' <= ' + hi);
     return true;
@@ -58,7 +39,7 @@ export function adaptContract({ fn, opts, shapes, names, page, resolve, expressi
     leaves++;
     if (page.captured) collect(shapes[0], prefix + 'snapshot', events);
   }
-  if (leaves > 32 || (invariant && !/^[a-zA-Z_$][\w$]*$/.test(name))) return;
+  if (leaves > 64 || (invariant && !/^[a-zA-Z_$][\w$]*$/.test(name))) return;
   const calls = new Set(),
     seen = new Set();
   let product = false;
@@ -81,9 +62,11 @@ export function adaptContract({ fn, opts, shapes, names, page, resolve, expressi
     n.forEachChild(inspect);
   }
   inspect(fn.body);
-  // Preserve the old integer interval lemma for nonlinear goals. The generic
-  // emitter still owns the TS semantics and the full set of proof obligations.
-  if (product && invariant) return;
+  if (!invariant) {
+    const arrows = opts.claims.map(c => ts.isArrowFunction(expression(c)));
+    need(arrows.every(a => a === arrows[0]), 'use one @prove syntax per declaration');
+    return {fn, syntax:arrows[0]?'arrow':'expression', calls:[...calls], callees:seen, product, unroll:opts.unroll};
+  }
   if (invariant) need(!fn.getSourceFile().text.includes(prefix), 'reserved induction identifier');
   if (invariant) {
     function checkNested(node) {
@@ -103,7 +86,7 @@ export function adaptContract({ fn, opts, shapes, names, page, resolve, expressi
   }
   const valid = events.map((g) => '(' + g + ')').join(' && ');
   const guard = valid ? 'if (!(' + valid + ')) return ' + state + '; ' : '';
-  const requirements = [...lengths, ...bounds, ...opts.requires, ...opts.invariants];
+  const requirements = [...bounds, ...opts.requires, ...opts.invariants];
   const tags = requirements.map((s) => '@requires ' + s);
   for (const claim of opts.claims) {
     const arrow = ts.isArrowFunction(expression(claim));
@@ -182,20 +165,26 @@ export function adaptContract({ fn, opts, shapes, names, page, resolve, expressi
   }
   return {
     fn,
+    syntax: 'arrow',
     calls: [...calls],
     unroll: opts.unroll,
-    edits,
     extra,
-    product,
+    product: false,
     contract: guard ? undefined : contract,
     target: guard ? prefix + 'step' : name,
-    init: invariant ? init : undefined,
+    init,
   };
 }
 
-// ts2lean selects entire files and has one unfolding budget per invocation.
-// Make isolated, auditable input copies only when the source needs adapting.
-function projectSource(file, group, contracts) {
+// History annotations apply to a reducer as an induction target, not to
+// arbitrary calls to its implementation. The symbolic selector skips
+// annotated siblings, so expose just those local bodies needed by callers.
+function reducerDependencies(group, contracts) {
+  return new Set(contracts.flatMap(({plan}) =>
+    plan?.init && group.some(x => x.plan.callees?.has(plan.fn)) ? [plan.fn] : []));
+}
+
+function projectSource(file, group, contracts, reducers) {
   const edits = [],
     extra = [];
   for (const st of file.statements) {
@@ -212,6 +201,13 @@ function projectSource(file, group, contracts) {
     const fn = item.plan?.fn ?? file.statements.find((s) => s.name?.text === item.name);
     if (!fn) continue;
     const tags = ts.getJSDocTags(fn);
+    if (reducers.size) {
+      if (reducers.has(fn)) {
+        for (const t of tags) if (proofTags.has(t.tagName.text))
+          edits.push(edit(t.tagName, 'anseronui_' + t.tagName.text));
+      }
+      continue;
+    }
     if (active?.plan.native) {
       for (const t of tags) if (t.tagName.text === 'unroll') edits.push(edit(t.tagName, 'anseronuiUnroll'));
       continue;
@@ -233,7 +229,6 @@ function projectSource(file, group, contracts) {
     }
     hide(fn);
     if (active) {
-      edits.push(...active.plan.edits);
       extra.push(...active.plan.extra);
     }
   }
@@ -241,48 +236,6 @@ function projectSource(file, group, contracts) {
   for (const [start, end, replacement] of edits.sort((a, b) => b[0] - a[0]))
     source = source.slice(0, start) + replacement + source.slice(end);
   return source + '\n' + extra.join('\n') + '\n';
-}
-
-// Only add tactics, never assumptions. Recheck the complete emitted file,
-// including feasibility and every intermediate overflow/index obligation.
-async function intervalProof(proof, domain, formal, run) {
-  const names = proof.theorems ?? [];
-  if (
-    proof.status !== 'emitted' ||
-    !/^ts2lean\.F\d+_feasible$/.test(names[0]) ||
-    names.length < 2 ||
-    !names.slice(1).every((n, i) => n === names[0].replace(/feasible$/, 'goal' + i))
-  )
-    return false;
-  const [a, b] = domain;
-  const original = readFileSync(proof.leanFile, 'utf8');
-  const lines = original.split('\n');
-  for (const [i, statement] of lines.entries()) {
-    if (!statement.startsWith('theorem ts2lean.') || !statement.includes('_goal')) continue;
-    const products = new Set([...statement.matchAll(/(_v\d+) \* (_v\d+)/g)].map((m) => m[1] + ' ' + m[2]));
-    if (!products.size || !lines[i + 1].startsWith('  first | ')) continue;
-    const interval = '(' + a + ') (' + b + ')';
-    const hints = [...products].map(
-      (vars) => `    try have := Business.product ${vars} ${interval} ${interval} (by omega) (by omega)`,
-    );
-    lines[i + 1] = ['  first', '  | intros', ...hints, '    omega', '  | ' + lines[i + 1].trim()].join('\n');
-  }
-  const file = proof.leanFile.replace(/\.lean$/, '-interval.lean');
-  const lemma = readFileSync(join(formal, 'Business.lean'), 'utf8');
-  const extension = {
-    apiVersion: 1,
-    id: 'anseronui.interval',
-    generate() {
-      return {
-        source: (lemma + '\n' + lines.join('\n')).replace(/^import Std\n|^#print axioms .*$/gm, ''),
-        obligations: names.map(theorem => ({ theorem })),
-        model: ['ts2lean integer obligations with kernel-checked product interval bounds'],
-      };
-    },
-  };
-  const report = await run(extension, null, file, file + '.log');
-  return report.status === 'verified' && report.obligations.length === names.length &&
-    report.obligations.every((o, i) => o.theorem === names[i]);
 }
 
 export function leanBinary(sdk, formal) {
@@ -293,44 +246,49 @@ export function leanBinary(sdk, formal) {
     : spawnSync('elan', ['which', 'lean'], { cwd: formal, encoding: 'utf8' }).stdout?.trim() || 'lean';
 }
 
-export async function verifyContracts({ batches, options, app, bin, formal, dir, run, error }) {
+export function writeProject(project, files, options) {
   const { extends: parent, baseUrl, ...settings } = options;
+  writeFileSync(project, JSON.stringify({
+    extends: parent, files, include: [],
+    compilerOptions: { target: 'es2022', skipLibCheck: true, types: [], ...settings },
+  }, null, 2));
+}
+
+export async function verifyContracts({ batches, options, app, bin, dir, error, result }) {
   for (const [i, { file, group, contracts, safety }] of batches.entries()) {
     const out = join(dir, 'ts2lean', String(i));
     mkdirSync(out, { recursive: true });
-    const { unroll, product } = group[0].plan;
+    const { unroll, product, native, init } = group[0].plan;
     const project = join(out, 'tsconfig.json');
+    const reducers = safety ? new Set() : reducerDependencies(group, contracts);
     const direct =
-      safety ||
+      (!native && !init && !reducers.size) || safety ||
       (unroll === undefined && group.length === contracts.length && group.every((x) => x.plan.native));
     const input = direct ? file.fileName : join(out, basename(file.fileName));
     try {
-      if (!direct) writeFileSync(input, projectSource(file, group, contracts));
-      writeFileSync(
-        project,
-        JSON.stringify(
-          {
-            extends: parent,
-            files: [input],
-            include: [],
-            compilerOptions: { target: 'es2022', skipLibCheck: true, types: [], ...settings },
-          },
-          null,
-          2,
-        ),
-      );
-      const induct = Object.fromEntries(
-        group.filter((x) => x.plan.init).map((x) => [x.plan.target, x.plan.init]),
-      );
+      if (!direct) writeFileSync(input, projectSource(file, group, contracts, reducers));
+      writeProject(project, [input], options);
       const report = await verify({
-        command: safety ? 'safety' : product ? 'emit' : 'check',
+        command: safety ? 'safety' : 'check',
         lean: bin,
         project,
         files: [input],
         out,
-        unroll,
-        ...(safety ? { checks: ['resourceLifecycle'] } : { induct }),
+        ...(!native && !safety ? {symbolic: defineRules({
+          mode:'symbolic', apiVersion:1, id:product?'anseronui.interval':'anseronui.application',
+          rules:group.map(({meta,plan},j)=>({
+            id:'property'+j, file:input, name:plan.target ?? meta.name,
+            syntax:plan.syntax, initial:plan.init, unroll:plan.unroll,
+          })),
+        })} : {unroll, ...(safety ? { checks: ['resourceLifecycle'] } : {})}),
       });
+      if (product) {
+        (result.extensions ??= []).push({
+          id:'anseronui.interval', apiVersion:1, provider:'ts2lean', providerVersion:version,
+          status:report.ok?'verified':'unknown', backend:'defineRules', artifacts:relative(app,report.artifacts),
+          theorems:report.proofs.reduce((n,p)=>n+(p.theorems?.length??0),0),
+        });
+      }
       const pending = new Set(report.proofs);
       for (const { plan, meta } of group) {
         const id = '#' + (plan.target ?? meta.name) + (safety ? ':resourceLifecycle' : ':business');
@@ -342,6 +300,7 @@ export async function verifyContracts({ batches, options, app, bin, formal, dir,
         meta.ts2lean = {
           version,
           status: p.status,
+          symbolic:p.symbolic, input:direct?'source':'adapted',
           id: p.id,
           artifacts: relative(app, report.artifacts),
           model: p.model,
@@ -374,9 +333,7 @@ export async function verifyContracts({ batches, options, app, bin, formal, dir,
           }
           continue;
         }
-        const augmented = product && await intervalProof(p, meta.domain, formal, run);
         const verified =
-          augmented ||
           (p.status === 'verified' &&
             p.theorems?.length &&
             (!plan.init || (p.induction && p.theorems.some((n) => n.endsWith('_invariant')))));
@@ -387,10 +344,8 @@ export async function verifyContracts({ batches, options, app, bin, formal, dir,
             : p.status === 'unavailable'
               ? 'unavailable'
               : 'failed';
-        if (product) {
-          meta.ts2lean.additionalProof = 'Business.product';
-          if (augmented) meta.ts2lean.leanFile = meta.ts2lean.leanFile.replace(/\.lean$/, '-interval.lean');
-        }
+        if (product && p.theorems?.includes('RuleCert.product_range'))
+          meta.ts2lean.additionalProof = 'RuleCert.product_range';
         if (!verified) {
           const reason = diagnostic?.message ?? 'See ' + meta.ts2lean.artifacts;
           error(

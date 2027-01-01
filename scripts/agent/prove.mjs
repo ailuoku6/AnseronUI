@@ -5,33 +5,16 @@ import { readFileSync, writeFileSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { lowerTSX } from '../../packages/ui-compiler/src/index.ts';
 import { memoryOwners } from './memory.mjs';
-import { applicationExtension, extensionRunner, verifyFramework } from './extensions.mjs';
+import { extensionRunner, verifyFramework } from './extensions.mjs';
 import { adaptContract, leanBinary, engine, verifyContracts } from './ts2lean.mjs';
+import { certificateFeatures, sourcePlan, verifySource } from './source-proofs.mjs';
+import * as provider from 'ts2lean';
 import { finishBusiness } from './business.mjs';
 import { properties } from './properties.mjs';
 import { translation } from './translation.mjs';
 
-export function certificate({ src, out }) {
-  // Reconstruct a source forest from the source descriptor arities only.
-  // Output is a flat stack program decoded independently by translation().
-  const stack = [];
-  const forest = (nodes) => nodes.reduceRight((rest, node) => '(.cons ' + node + ' ' + rest + ')', '.nil');
-  for (const [op, id, n] of src) {
-    if (n > stack.length) throw Error('Malformed source forest');
-    const args = stack.splice(stack.length - n, n);
-    stack.push('(.' + (op === 'element' ? 'jsx' : 'context') + ' ' + id + ') ' + forest(args));
-  }
-  if (stack.length !== 1) throw Error('Missing source root');
-  const code = out.map(([op, id, n]) => '.' + (op === 'element' ? 'call' : 'context') + ' ' + id + ' ' + n);
-  return (
-    '(s : Semantics σ) :\n    run s [' +
-    code.join(',') +
-    '] [] =\n    some (interpret s ' +
-    forest(stack) +
-    ').reverse := by\n  apply certified\n  rfl'
-  );
-}
-export async function prove(base, program, files, sdk, app, framework = false, memory = false, strict = false, options = {}) {
+export async function prove(base, program, files, sdk, app, opts, options) {
+  const { framework = false, memory = false, strict = false } = opts;
   const formal = join(sdk, 'formal');
   const toolchain = readFileSync(join(formal, 'lean-toolchain'), 'utf8').trim();
   const result = {
@@ -104,22 +87,32 @@ export async function prove(base, program, files, sdk, app, framework = false, m
     result.ok = false;
     result.diagnostics.push({ stage: 'lean', severity: 'error', file, line, column: 1, message, code });
   };
+  if (opts.certify) {
+    delete result.coverage.compiler;
+    result.coverage.business.model = certificateFeatures.length
+      ? 'See each checked certificate for its input domain, execution model and assumptions'
+      : 'Synchronous bigint and boolean functions with acyclic calls';
+    result.coverage.business.trusted = 'TypeScript parsing, binding, typed expression extraction and stable module initialization';
+    result.scope = 'Translation certificates for annotated functions in the entry file and their call graphs. No TSX certificate or general JS equivalence.';
+  }
+  const plan = sourcePlan(files, app, opts, result, error);
+  const lowerings = [];
   const batches = [];
   const tables = {},
     locations = [];
-  function add(meta, statement) {
+  function add(meta, pair) {
     const id = 'proof' + result.proofs.length;
     meta.theorem = id;
-    locations.push({ id, meta, statement });
+    locations.push({ id, meta, pair });
     result.proofs.push(meta);
   }
-  for (const f of files) {
+  for (const f of opts.certify ? [] : files) {
     const file = relative(app, f.fileName);
     if (memory) {
       const timers = [];
-      for (const { statement, domTimer, ...info } of memoryOwners(f, program.getTypeChecker(), sdk)) {
+      for (const { domTimer, ...info } of memoryOwners(f, program.getTypeChecker(), sdk)) {
         const meta = { kind: 'resource', file, ...info };
-        if (!statement) {
+        if (info.reason) {
           result.coverage.resources.unsupported++;
           result.proofs.push({ ...meta, status: 'unsupported' });
           result.diagnostics.push({
@@ -134,7 +127,7 @@ export async function prove(base, program, files, sdk, app, framework = false, m
           if (strict) result.ok = false;
         } else {
           meta.status = 'pending';
-          add(meta, statement);
+          add(meta);
           if (domTimer) timers.push({meta, plan: {native:true}});
         }
       }
@@ -160,15 +153,15 @@ export async function prove(base, program, files, sdk, app, framework = false, m
         });
     }
     const groups = new Map();
-    for (const { statement, plan, error: problem, ...info } of contracts) {
+    for (const { plan, error: problem, ...info } of contracts) {
       if (problem) unsupported('property', info.line, problem, undefined, info.name);
       else if (plan) {
         const meta = {kind: 'property', file, ...info, engine, status: 'pending'};
         result.proofs.push(meta);
-        const key = [plan.unroll, !!plan.product].join(':');
+        const key = [plan.unroll, !!plan.product, !!plan.native, !!plan.init].join(':');
         if (!groups.has(key)) groups.set(key, []);
         groups.get(key).push({ plan, meta });
-      } else add({ kind: 'property', file, ...info, engine: 'Business.lean', status: 'pending' }, statement);
+      } else unsupported('property', info.line, 'Missing rule plan', undefined, info.name);
     }
     for (const group of groups.values()) batches.push({ file: f, contracts, group });
     if (!f.fileName.endsWith('.tsx')) continue;
@@ -197,15 +190,19 @@ export async function prove(base, program, files, sdk, app, framework = false, m
             'TSX_TRANSLATION_MISMATCH',
           );
         (tables[file] ??= {})[mode] = pair.table;
+        const encode = ops => ops.map(([kind, id, arity]) => [kind + ':' + id, arity]);
+        if (certificateFeatures.includes('lowering')) {
+          lowerings.push({source: encode(pair.src), target: encode(pair.out), origin:{file,line:1,column:1}});
+        }
         add(
           { kind: 'tsx', file, mode, line: 1, elements: pair.count, templates, status: 'pending' },
-          certificate(pair),
+          {source:encode(pair.src), target:encode(pair.out)},
         );
       } catch (e) {
         unsupported('tsx', 1, mode + ' ' + e.message, mode);
       }
   }
-  if (!locations.length && !batches.length) {
+  if (!locations.length && !batches.length && !plan) {
     if (result.ok)
       error(
         '',
@@ -259,7 +256,7 @@ export async function prove(base, program, files, sdk, app, framework = false, m
     }
     if (locations.length) {
       try {
-        const report = await run(applicationExtension(memory), { formal, locations },
+        const report = await run(memory ? 'anseronui.ownership' : 'anseronui.application', { locations },
           join(dir, 'App.lean'), join(dir, 'lean.log'));
         checkLocal(report);
       } catch (e) {
@@ -267,7 +264,27 @@ export async function prove(base, program, files, sdk, app, framework = false, m
         error('App.lean', 1, e.message, 'LEAN_FAILED');
       }
     }
-    await verifyContracts({ batches, options, app, bin, formal, dir, run, error });
+    await verifyContracts({ batches, options, app, bin, dir, error, result });
+    if (lowerings.length) {
+      const summary = result.coverage.compiler.lowering = {selected:lowerings.length, status:'failed'};
+      const entries = result.proofs.filter(p => p.kind === 'tsx');
+      try {
+        const checked = await provider.verifyLowering(lowerings, {out:join(dir,'lowering'), lean:bin});
+        summary.artifacts = relative(app,checked.artifacts);
+        summary.model = checked.model;
+        if (checked.status !== 'verified' || checked.extension !== 'ts2lean.lowering' ||
+            checked.toolchain !== toolchain || checked.obligations.length !== lowerings.length + 3 ||
+            !entries.every((p,i) => checked.obligations[i+3]?.theorem === 'Lowering.artifact'+i &&
+              checked.obligations[i+3].origin?.file === p.file))
+          throw Error(checked.diagnostic?.message ?? 'Incomplete lowering manifest');
+        summary.status = 'verified';
+        entries.forEach((p,i) => { p.lowering = checked.obligations[i+3].theorem; });
+      } catch (e) {
+        for (const p of entries) if (p.status === 'verified') p.status = 'failed';
+        error('Lowering.lean',1,e.message,'LOWERING_FAILED');
+      }
+    }
+    if (plan) await verifySource(plan, {app, bin, dir, options, files, error});
   }
   function checkLocal(report) {
     if (report.obligations.length !== locations.length ||
@@ -312,8 +329,18 @@ export async function prove(base, program, files, sdk, app, framework = false, m
         if (meta.status === 'verified' && !messages.length) meta.status = 'unavailable';
     }
   }
+  if (plan?.command === 'certify') {
+    result.coverage.business.certificates = {
+      providerFeatures: certificateFeatures,
+      composition: plan.composition,
+      selected: plan.tasks.length, verified: plan.tasks.filter(t => t.meta.status === 'verified').length,
+      trusted: 'TypeScript parsing, binding and extraction to the typed core',
+      fullTypeScript: false,
+    };
+  }
   if (memory) {
     const coverage = result.coverage.resources;
+    coverage.unsupported += plan?.tasks.filter(t => t.meta.status === 'unsupported').length ?? 0;
     coverage.counterexamples = result.proofs.filter((p) => p.status === 'counterexample').length;
     coverage.verified = result.proofs.filter((p) => p.status === 'verified').length;
     coverage.checked = coverage.verified + coverage.counterexamples;

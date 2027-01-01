@@ -75,7 +75,8 @@ function validate(data) {
   const ids = new Set(), targets = new Set();
   for (const r of data.rules) {
     if (!r || ![r.id, r.requirement, r.file, r.name, r.signature].every(text) ||
-        Object.keys(r).some(k => !['id','requirement','file','name','signature','requires','ensures','tags'].includes(k)))
+        (r.certify !== undefined && typeof r.certify !== 'boolean') ||
+        Object.keys(r).some(k => !['id','requirement','file','name','signature','requires','ensures','tags','certify'].includes(k)))
       throw Error('Each rule needs an id, requirement, file, name and signature. Check for unknown fields.');
     if (ids.has(r.id) || targets.has(key(r))) throw Error('Duplicate id or target: ' + r.id);
     ids.add(r.id);
@@ -112,9 +113,9 @@ export function compareBaseline(previous, current) {
   for (const rule of previous.rules) {
     const next = current.rules.find(r => r.id === rule.id);
     // Extra postconditions are safe. Never permit extra input restrictions.
-    const {ensures = [], ...fixed} = rule;
-    const {ensures: guarantees = [], ...candidate} = next ?? {};
-    if (!isDeepStrictEqual(candidate, fixed) || !ensures.every(s => guarantees.includes(s)))
+    const {ensures = [], certify, ...fixed} = rule;
+    const {ensures: guarantees = [], certify: required, ...candidate} = next ?? {};
+    if ((certify && !required) || !isDeepStrictEqual(candidate, fixed) || !ensures.every(s => guarantees.includes(s)))
       changes.push(rule.id);
   }
   return changes;
@@ -189,6 +190,7 @@ export function reviewBusiness(files, app, opts, result) {
       const {file, name, line, node, clauses} = e;
       const rule = rules.get(key(e));
       const target = {file, name, line, id: rule?.id, requirement: rule?.requirement, status: 'uncovered'};
+      if (rule?.certify) target.certify = true;
       review.targets.push(target);
       if (!rule) {
         if (clauses.length || data.minimumCoverage === 100)
@@ -229,6 +231,12 @@ export function finishBusiness(result) {
       p.name === target.name && p.line === target.line);
     const proof = proofs.length === 1 ? proofs[0] : undefined;
     target.status = proof?.status ?? 'missing';
+    if (target.certify) {
+      const certificates = result.proofs.filter(p => p.kind === 'certificate' && posix(p.file) === target.file &&
+        p.name === target.name && p.line === target.line);
+      target.certificate = certificates.length === 1 ? certificates[0].status : 'missing';
+      if (target.status === 'verified' && target.certificate !== 'verified') target.status = 'uncertified';
+    }
     if (target.status === 'verified') continue;
     result.ok = false;
     result.diagnostics.push({stage:'contracts', severity:'error', code:'CONTRACT_UNVERIFIED',

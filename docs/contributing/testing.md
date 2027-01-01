@@ -23,6 +23,10 @@
 | `npm run test:ci -- openharmony` | ARM64 HAP 构建、安装、ArkUI 交互与截图像素验证 | Linux x86_64、OpenHarmony API 23 SDK、QEMU、Oniro ARM64 模拟器 |
 | `npm run test:ci -- harmony` | smoke 和主示例的构建、安装、UI 验收 | 已配置 DevEco 工具的主机、API 21 SDK、LLVM、已连接模拟器/已签名设备 |
 
+在仓库根目录运行 `npm ci` 安装锁定的 npm 依赖。当前验证器为 `ts2lean@0.6.0`。运行 `npm run test:ci -- consumer` 检查新建和升级场景。正式发布验收时请清除 `TS2LEAN_TARBALL`，确保使用注册表版本。
+
+联调本地构建时可运行 `TS2LEAN_TARBALL=/absolute/path/to/ts2lean.tgz npm run test:ci -- consumer`。测试会核对本地归档的完整性和 SDK 实际加载路径，结果单独保存在 `.verification/tests/consumer/local-release/`，不能用于正式发布。
+
 Web 测试首次运行前执行 `npx playwright install --with-deps webkit`，安装锁定版本的浏览器和 Linux 系统库。测试使用无头 WebKit 和本地 HTTP 资源服务，无需 Xcode 或桌面会话。
 
 Web 套件使用 JS 运行时，覆盖计时器、无障碍示例、虚拟列表和文本测量，无需 AOT 编译器或 Zig。其他平台套件自动准备编译器。Core 的输出目录共享，因此同一 checkout 内串行运行套件。`native` 和 `wasm` 最后构建专用性能 fixture；后续平台测试会重新构建主配置。
@@ -135,7 +139,7 @@ Actions 上传 `test-*` artifacts。另有 `idroid-ios` 和 `embercore-macos`，
 3. 新增定理放进对应 Lean 模块，并在[审计清单](../../scripts/agent/framework-proof.mjs)登记关键性质。CI 检查重新生成的一致性、编译警告和公理依赖，另用反转 ACK 条件、交换操作数、修改指令参数个数、错误后置条件、安全整数溢出和未支持调用验证失败路径。生成式定理与独立安全性质各自计数。
 4. 业务应用执行 `npm run prove -- --framework` 时在独立目录重验安装包，不修改 SDK 或执行应用逻辑。
 
-[框架扩展](../../scripts/agent/extensions.mjs) 通过 `ts2lean@0.2.5` 的 `verifyExtension` 接口提交模型假设、Lean 声明和必验定理。修改扩展时，检查 `extensions[].artifacts` 下的 `report.json`、`Extension.lean` 和 `lean.log`。CI 将框架的定理清单与 Lake 独立审计的清单逐项对照。还要用错误实现验证对应的证明会失败。
+[框架扩展](../../scripts/agent/extensions.mjs) 通过 `defineRules` 提交固定摘要的领域库、定理清单及结构化模型。修改扩展时，检查 `extensions[].artifacts` 下的 `report.json`、`Extension.lean` 和 `lean.log`。CI 将框架的定理清单与 Lake 独立审计的清单逐项对照。还要用错误实现验证对应的证明会失败。
 
 - `anseronui.framework` 验证 SDK 模型、源码回放和原生资源契约。`anseronui.application` 验证 TSX 转换与旧业务契约。`anseronui.ownership` 验证资源路径。`anseronui.interval` 为通用证明增加乘积区间引理。
 - 扩展生成器和生成的 Lean 都属于受信任代码。只显式注册 SDK 内的扩展。AST 提取、输入投影和性质清单仍需审查。Lean 核验当前模块中的定理和公理依赖，无法判断清单是否遗漏了业务要求。
@@ -151,5 +155,6 @@ Actions 上传 `test-*` artifacts。另有 `idroid-ios` 和 `embercore-macos`，
 | [所有权](../../formal/Ownership.lean) | [业务示例](../../scripts/testing/fixtures/business/ownership.ts) 和[反例](../../scripts/testing/fixtures/business/ownership-leaks.ts) 覆盖 ref、集合、轮询、异步恢复、转移、根引用图和容量。CI 改写声明槽位与取消策略并要求 Lean 拒绝 | 词法资源片段证明投影语义保持。其他模型依赖结构提取。[原生契约](../../scripts/agent/native-ownership.mjs) 检查选定的源码片段和顺序，另验抽象模型。更新时核对各端实际操作及变异测试 |
 | [Promise 与任务](../../formal/Jobs.lean) | 首次结算、链式转发、读取 then 抛错、重复回调、微任务优先、取消、任意有限交错下结算不可逆、原子锁互斥 | Job 原子执行。嵌套 thenable 逐次排入微任务。未覆盖回调内部重入、宿主公平性、真实时间和完整事件循环。共享内存限顺序一致的 32 位读写、加法和比较交换 |
 | [脏节点与增量渲染](../../formal/Discovery.lean) | 最近 Provider、订阅表更新、任意有限依赖图的最小可达闭包、拓扑变化和增量与全量结果相等 | 渲染纯且深度有限。输入变更和依赖边已登记，队列通知所有后继并排空。未证明生产 TS 收集所有依赖、原生布局或像素结果 |
-| [业务函数与状态机](../../scripts/agent/ts2lean.mjs) | ts2lean 0.2.5 验证计算、异步路径和任意有限事件序列的归纳性质。[本地引理](../../formal/Business.lean) 补充乘积边界和旧契约。对[业务示例](../../scripts/testing/fixtures/business/orders.tsx)逐项生成证明，并验证错误版本会失败 | 信任 AST 提取、声明的输入域和不可变数据约定。循环和递归需要在展开预算内证明退出，异步输入按已结算的两种结果建模。未证明任意 TS、网络服务和宿主交互 |
+| [业务函数与状态机](../../scripts/agent/ts2lean.mjs) | ts2lean 验证计算、乘积区间、异步路径和任意有限事件序列的归纳性质。对[业务示例](../../scripts/testing/fixtures/business/orders.tsx)逐项生成证明，并验证错误版本会失败 | 信任 AST 提取、声明的输入域和不可变数据约定。循环和递归需要在展开预算内证明退出，异步输入按已结算的两种结果建模。未证明任意 TS、网络服务和宿主交互 |
+| [源码翻译证书与资源检查](../../scripts/agent/source-proofs.mjs) | 在生成的应用中核对跨模块调用、导入 Lean 定理、修改依赖后的失败、对象滞留和峰值句柄数。结果见 `.verification/tests/formal/source-proofs.json` | 翻译证书从类型化表达式开始。按[当前构建的能力](../diagnostics/agent-tools.md#带扩展证书能力的-tslean-构建)选择用例。资源检查依赖建模的根和句柄操作 |
 | [TSX 编译](../../formal/Compiler.lean) | 结构归纳证明所有有限描述符树的栈编译正确，模板字段模型保持动态表达式顺序、状态和异常。逐文件核对四种编译产物 | 信任 TS 解析、符号解析、归一化、模板解码和 JSX ABI。模板静态值已构造。未证明整个 lowerTSX 对所有合法 TSX 输入正确，也未证明 scriptc 后端 |

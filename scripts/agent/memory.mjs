@@ -110,8 +110,6 @@ export function memoryOwners(file, checker, sdk) {
     };
     try {
       const paths = traceOwner(fn, sites, effects.has(fn), checker, calls);
-      const traces = paths.map((p) => '[' + p.events.map((e) => '.' + e.op + ' ' + e.id).join(', ') + ']');
-      const source = paths.map((p) => '[' + p.events.map((e) => e.source).join(', ') + ']');
       const witness = memoryFailure(paths);
       // ts2lean models successful DOM acquisitions. With a single timer
       // there is no previous handle to leak on an acquisition exception.
@@ -122,43 +120,12 @@ export function memoryOwners(file, checker, sdk) {
         callback(sites[0].arguments[0]) && !sites[0].arguments[0].parameters.length &&
         ts.isNumericLiteral(sites[0].arguments[1]);
       const moves = paths.flatMap((p) => p.events.filter((e) => e.transfer));
-      const moveProofs = moves.map((e) => {
-        if (e.factory)
-          return (
-            'Ownership.ownerAfter (some 0) [.move 0 ' + e.transfer + '] = some (some ' + e.transfer + ')'
-          );
-        const prefix = e.service ? '.move 0 ' + e.service + ', .move ' + e.service : '.move 0';
-        return (
-          'Ownership.handoff (some 0) [' + prefix + ' ' + e.transfer + ', .close ' + e.transfer + '] = true'
-        );
-      });
-      const obligations = [
-        'Ownership.Matches [' + source.join(', ') + '] [' + traces.join(', ') + ']',
-        ...moveProofs,
-      ];
-      const proof = ['(Ownership.translation _ _ (by rfl))', ...moves.map(() => '(by decide)')];
-      const property = witness ? 'Resources.Violates' : 'Resources.Safe';
-      const rule = witness ? 'reject' : 'certify';
       issues.push({
         ...meta,
         domTimer: !!domTimer,
         paths,
         witness,
         model: moves.length ? 'transfer' : 'lexical',
-        statement:
-          ': ' +
-          obligations.join(' ∧ ') +
-          ' ∧ ' +
-          property +
-          ' [' +
-          traces.join(', ') +
-          '] ' +
-          (witness ? witness.index + ' ' : '') +
-          ':= ⟨' +
-          proof.join(', ') +
-          ', by apply Resources.' +
-          rule +
-          ' <;> decide⟩',
       });
     } catch (e) {
       if (!(e instanceof Unsupported)) throw e;
@@ -251,16 +218,15 @@ function traceOwner(fn, sites, effect, checker, calls) {
     let x = n;
     while (ts.isParenthesizedExpression(x.parent)) x = x.parent;
     const decl = ts.isVariableDeclaration(x.parent) ? x.parent : undefined;
-    let source;
-    if (op === 'acquire') source = '.bind ' + (decl ? decl.pos + 1 : slot(n)) + ' ' + id;
-    else if (op === 'use' && decl) source = '.alias ' + (decl.pos + 1) + ' ' + slot(operand);
-    else source = '.' + { use: 'read', release: 'dispose', escape: 'exportRef' }[op] + ' ' + slot(operand);
+    const instruction = op === 'acquire' ? ['bind', decl ? decl.pos + 1 : slot(n), id]
+      : op === 'use' && decl ? ['alias', decl.pos + 1, slot(operand)]
+      : [{ use: 'read', release: 'dispose', escape: 'exportRef' }[op], slot(operand)];
     const service = ts.isPropertyAccessExpression(operand) && ref(p, operand) ? slot(operand) : undefined;
     return {
       ...p,
       events: [
         ...p.events,
-        { op, id, line: line(n), source, transfer, service, factory: factory || undefined },
+        { op, id, line: line(n), instruction, transfer, service, factory: factory || undefined },
       ],
     };
   };
@@ -522,7 +488,7 @@ function traceOwner(fn, sites, effect, checker, calls) {
                       ...r,
                       events: [
                         ...r.events.slice(0, -1),
-                        { ...last, source: '.bind ' + (binding + 1) + ' ' + value },
+                        { ...last, instruction: ['bind', binding + 1, value] },
                       ],
                       services: new Map(r.services).set(binding, { field: prop.name.text, id: value }),
                     };

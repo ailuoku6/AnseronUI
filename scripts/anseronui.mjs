@@ -113,6 +113,8 @@ try {
   parsed = parseArgs({ args, allowPositionals: true, options: {
     name: { type: 'string' }, 'application-id': { type: 'string' }, config: { type: 'string' },
     pager: { type: 'string' }, query: { type: 'string' }, q: { type: 'string' }, id: { type: 'string' }, server: { type: 'string' }, port: { type: 'string' }, host: { type: 'string' }, limit: { type: 'string' }, offset: { type: 'string' }, status: { type: 'string' }, level: { type: 'string' }, tag: { type: 'string' }, target: { type: 'string' }, key: { type: 'string' }, value: { type: 'string' },
+    certify:{type:'boolean'}, proofs:{type:'string'}, 'target-object':{type:'string'}, 'max-live':{type:'string'},
+    compose:{type:'boolean'}, induct:{type:'string',multiple:true}, resource:{type:'string',multiple:true},
     ci:{type:'boolean'}, draft:{type:'boolean'}, 'write-contracts':{type:'boolean'}, baseline:{type:'string'},
     memory: {type:'boolean'}, strict: {type:'boolean'}, framework: {type:'boolean'}, json: {type:'boolean'}, page:{type:'string'}, file:{type:'string'}, 'config-only':{type:'boolean'},
     issues:{type:'boolean'}, before:{type:'string'}, after:{type:'string'}, affected:{type:'boolean'},
@@ -120,6 +122,27 @@ try {
     package: { type: 'string' }, 'local-framework': { type: 'boolean' }, force: { type: 'boolean' }, 'no-build': { type: 'boolean' }, 'dry-run': { type: 'boolean' }, release: { type: 'boolean' }, signed: { type: 'boolean' },
   } });
   const modes = ['ci','draft','write-contracts'].filter(k => parsed.values[k]);
+  const {certify, proofs, 'target-object':targetObject, 'max-live':maxLive} = parsed.values;
+  if (!certify && (parsed.values.compose || parsed.values.induct || parsed.values.resource))
+    throw Object.assign(Error('--compose, --induct and --resource require prove --certify'), {usage:true});
+  for (const key of ['induct','resource']) {
+    if (!parsed.values[key]) continue;
+    const pairs = parsed.values[key].map(pair => pair.split('='));
+    if (pairs.some(pair => pair.length !== 2 || pair.some(name => !/^[a-zA-Z_$][\w$]*$/.test(name))) ||
+        new Set(pairs.map(([name]) => name)).size !== pairs.length)
+      throw Object.assign(Error('Expected unique --' + key + ' name=name pairs'), {usage:true});
+    parsed.values[key] = Object.fromEntries(pairs);
+  }
+  if (certify && (command !== 'prove' || !parsed.values.file || parsed.values.memory || parsed.values.framework || modes.length))
+    throw Object.assign(Error('Use prove --certify --file path for translation certificates'), {usage:true});
+  if (proofs !== undefined && (!certify || !proofs.trim()))
+    throw Object.assign(Error('--proofs requires --certify and an explicit trusted file'), {usage:true});
+  if (targetObject !== undefined || maxLive !== undefined) {
+    if (!parsed.values.memory || !parsed.values.file ||
+        (targetObject !== undefined && !/^[a-zA-Z_$][\w$]*$/.test(targetObject)) ||
+        (maxLive !== undefined && (!/^\d+$/.test(maxLive) || !Number.isSafeInteger(Number(maxLive)))))
+      throw Object.assign(Error('Use prove --memory --file path with --target-object parameter or --max-live N (nonnegative safe integer)'), {usage:true});
+  }
   if (parsed.values.baseline !== undefined && (!parsed.values.ci || !parsed.values.baseline.trim()))
     throw Object.assign(Error('--baseline requires prove --ci and a file'), {usage:true});
   if (modes.length && (command !== 'prove' || modes.length > 1 || parsed.values.memory ||
@@ -178,7 +201,7 @@ try {
     console.log(`AnseronUI CLI
 
   create <directory> [--name AppName] [--application-id com.example.app] [--package specifier] [--local-framework] [--force]
-  setup | typecheck [--config path]\n  check [--config-only | --page name | --file path] [--target platform] [--config path] [--json]\n  prove [--framework] [--memory [--strict]] [--page name | --file path] [--config path] [--json]\n  prove --ci [--baseline file] [--framework] [--config path] [--json]\n  prove --draft | --write-contracts [--config path] [--json]\n  describe [name] [--target platform] [--json]\n  simulate <flow.yaml|flow.json> | simulate --page name [--json]\n  verify [--page name | --affected] [--json]
+  setup | typecheck [--config path]\n  check [--config-only | --page name | --file path] [--target platform] [--config path] [--json]\n  prove [--framework] [--memory [--strict]] [--page name | --file path] [--config path] [--json]\n  prove --certify --file path [--proofs trusted.json] [--compose] [--induct step=init] [--resource acquire=release] [--config path] [--json]\n  prove --memory --file path [--target-object parameter] [--max-live N] [--strict] [--json]\n  prove --ci [--baseline file] [--framework] [--config path] [--json]\n  prove --draft | --write-contracts [--config path] [--json]\n  describe [name] [--target platform] [--json]\n  simulate <flow.yaml|flow.json> | simulate --page name [--json]\n  verify [--page name | --affected] [--json]
   build <ios|ios-device|android|web|macos|harmony> [--release|--signed] [--config path]
   run ios [--device UUID-or-name] [--no-build] [--dry-run] [--config path]
   run android [--device serial | --avd name] [--no-build] [--dry-run] [--config path]

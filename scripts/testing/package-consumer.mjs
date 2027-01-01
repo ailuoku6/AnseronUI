@@ -89,7 +89,12 @@ async function browserTest(app, label) {
 }
 
 export function checkCandidate(dir) {
+  return checkPair(dir, undefined);
+}
+
+function checkPair(dir, expectedProvider) {
   const report = json(join(dir, 'verification.json'));
+  assert.equal(report.localProvider, expectedProvider, 'Unexpected local provider for this candidate');
   assert.equal(report.version, manifest.version);
   assert.equal(report.filename, 'anseronui-' + manifest.version + '.tgz');
   assert.equal(report.status, 'passed');
@@ -101,11 +106,24 @@ export function checkCandidate(dir) {
   return report.filename;
 }
 
+// npm omits the SDK lockfile when packing. Reuse its exact development
+// provider in both clean installs, and keep these out of the release gate.
+export function lockedProvider(entry, checkout = root) {
+  if (!entry?.resolved?.startsWith('file:')) return;
+  const file = resolve(checkout, entry.resolved.slice(5));
+  assert.equal(integrity(file), entry.integrity, 'Local ts2lean archive differs from package-lock.json');
+  return file;
+}
+
 async function verify(mode) {
   assert(['consumer', 'upgrade', 'release'].includes(mode));
-  const artifact = join(output, mode === 'release' ? 'candidate' : mode);
+  const localProvider = process.env.TS2LEAN_TARBALL
+    ? resolve(process.env.TS2LEAN_TARBALL)
+    : lockedProvider(json(join(root, 'package-lock.json')).packages['node_modules/ts2lean']);
+  const artifact = join(output, localProvider ? 'local-' + mode : mode === 'release' ? 'candidate' : mode);
   const work = realpathSync(mkdtempSync(join(tmpdir(), 'anseronui-consumer-')));
   const report = { version: manifest.version, status: 'running', scenarios: {} };
+  if (localProvider) report.localProvider = integrity(localProvider);
   const save = () => writeFileSync(join(artifact, 'verification.json'), JSON.stringify(report, null, 2) + '\n');
   const env = consumerEnv(process.env);
   env.npm_config_prefer_offline = 'true';
@@ -127,6 +145,16 @@ async function verify(mode) {
     const tarball = join(work, pack.filename);
     assert.equal(integrity(tarball), pack.integrity);
     Object.assign(report, { filename: pack.filename, integrity: pack.integrity });
+    const install = async dir => {
+      await npm(dir, 'install', '--save-exact', tarball, ...(localProvider ? [localProvider] : []));
+      if (localProvider) {
+        const pkg = join(dir, 'node_modules/anseronui/package.json');
+        assert.equal(realpathSync(createRequire(pkg).resolve('ts2lean/package.json')), join(dir,'node_modules/ts2lean/package.json'));
+        const entry = json(join(dir,'package-lock.json')).packages['node_modules/ts2lean'];
+        assert.equal(entry.integrity, report.localProvider);
+        assert.match(entry.resolved, /^file:/);
+      }
+    };
     save();
     for (const label of mode === 'release' ? ['consumer', 'upgrade'] : [mode]) {
       const upgrade = label === 'upgrade';
@@ -140,7 +168,8 @@ async function verify(mode) {
       const version = upgrade ? metadata(cli, 'view', 'anseronui@latest', 'version', '--prefer-online') : pack.version;
       assert.match(version, /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/);
       scenario.from = version;
-      await npm(cli, 'install', '--save-exact', upgrade ? 'anseronui@' + version : tarball);
+      if (upgrade) await npm(cli, 'install', '--save-exact', 'anseronui@' + version);
+      else await install(cli);
       if (!upgrade) checkInstallation(cli, pack);
       step('create app');
       const bin = join(cli, 'node_modules/.bin/anseronui');
@@ -158,7 +187,7 @@ async function verify(mode) {
         rmSync(join(app, 'dist/web'), { recursive: true, force: true });
       }
       step('install candidate');
-      await npm(app, 'install', '--save-exact', tarball);
+      await install(app);
       scenario.typescript = checkInstallation(app, pack);
       for (const task of ['setup', 'typecheck', 'check']) {
         step(task);
@@ -200,6 +229,19 @@ async function verify(mode) {
           scenario.businessCoverage = coverage;
           assert.deepEqual(invoke('contracts:write').contracts.written, []);
           assert.deepEqual(invoke('contracts:draft').contracts.draft, json(join(app,'business.contracts.json')));
+          step('translation certificate');
+          writeFileSync(join(app, 'amount.ts'), 'export function twice(x: bigint) { return x + x }');
+          writeFileSync(join(app, 'billing.ts'), [
+            "import {twice as double} from './amount.js';",
+            '/** @prove r => r === x + x */',
+            'export function charge(x: bigint) { return double(x) }',
+          ].join('\n'));
+          const certificate = invoke('prove:certify', '--file', 'billing.ts');
+          assert(certificate.ok && certificate.proofs.length === 1);
+          const evidence = certificate.proofs[0].ts2lean;
+          assert(evidence.certificate.kernelChecked && evidence.certificate.functions.length === 2);
+          assert(existsSync(join(app, evidence.leanModule)));
+          scenario.certificates = certificate.proofs.length;
         }
         assert(proof.ok && proof.proofs.every(p => p.status === 'verified'));
         assert.equal(proof.framework.status, 'verified');
@@ -231,6 +273,7 @@ async function verify(mode) {
         assert(resources.ok && resources.coverage.resources.complete);
         assert(resources.extensions.some(x => x.id === 'anseronui.ownership' && x.status === 'verified'));
         for (const extension of [...proof.extensions, ...resources.extensions]) {
+          assert.equal(extension.backend, 'defineRules');
           assert.equal(extension.provider, 'ts2lean');
           assert.equal(extension.providerVersion, manifest.dependencies.ts2lean);
         }
@@ -250,7 +293,7 @@ async function verify(mode) {
     writeFileSync(join(artifact, pack.filename), readFileSync(tarball));
     report.status = 'passed';
     save();
-    if (mode === 'release') checkCandidate(artifact);
+    if (mode === 'release') checkPair(artifact, localProvider ? integrity(localProvider) : undefined);
     console.log('Verified ' + pack.filename + ' ' + pack.integrity);
   } catch (error) {
     report.status = 'failed';

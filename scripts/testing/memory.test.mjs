@@ -26,12 +26,12 @@ test('Resource extraction uses lexical identity and preserves exceptional exits'
     function abrupt() { const stop = watch(); try { return; } finally { stop(); } }
     function caught() { const stop = watch(); try { throw 'error'; } catch { stop(); } }
   `);
-  assert.match(safe.statement, /Resources.Safe/);
+  assert.equal(safe.witness, undefined);
   assert.deepEqual(
     safe.paths[1].events.map((e) => e.op),
     ['acquire', 'use', 'release'],
   );
-  assert.match(shadow.statement, /Resources.Violates/);
+  assert.equal(shadow.witness.code, 'RESOURCE_LEAK');
   assert.equal(shadow.witness.id, 1);
   assert.deepEqual(
     shadow.paths.at(-1).events.map((e) => e.id),
@@ -39,15 +39,15 @@ test('Resource extraction uses lexical identity and preserves exceptional exits'
   );
   assert.equal(abrupt.witness, undefined);
   assert.equal(caught.witness, undefined);
-  assert.match(abrupt.statement, /release 1/);
-  assert.match(caught.statement, /release 1/);
+  assert(abrupt.paths.some(p => p.events.some(e => e.op === 'release' && e.id === 1)));
+  assert(caught.paths.some(p => p.events.some(e => e.op === 'release' && e.id === 1)));
   const [repeated] = owners(`function f(b:boolean) {
     const enabled = b;
     if (!enabled) return;
     const stop = watch();
     if (enabled) stop();
   }`);
-  assert.match(repeated.statement, /Resources.Safe/);
+  assert(repeated.paths.length && !repeated.witness);
 });
 
 test('Dynamic transfers, shadow APIs and excessive branching never certify', () => {
@@ -58,7 +58,7 @@ test('Dynamic transfers, shadow APIs and excessive branching never certify', () 
     function overflow(b: boolean) { const stop = watch(); ${'if (b) {} '.repeat(9)}stop(); }
   `);
   assert.equal(report.length, 4);
-  assert(report.every((p) => p.reason && !p.statement));
+  assert(report.every((p) => p.reason && !p.paths));
   assert.match(report[3].reason, /limit/);
 });
 
@@ -74,8 +74,9 @@ test('A consumer must release the correct binding before ownership can move', ()
     function lost() {const stop=watch();try {return stop;}finally{throw 'aborted';}}
   `);
   assert.equal(ok.model, 'transfer');
-  assert.match(ok.statement, /Ownership\.Matches/);
-  assert.match(ok.statement, /\.move 0 \d+, \.move \d+ \d+, \.close/);
+  const move = ok.paths.flatMap(p => p.events).find(e => e.transfer && e.service);
+  assert(move && move.transfer !== move.service);
+  assert.equal(move.instruction[0], 'dispose');
   assert.match(bad.reason, /@consumes/);
   assert.equal(lost.witness.code, 'RESOURCE_LEAK');
 });
@@ -92,7 +93,7 @@ test('Cache aliases and updates outside the checked branch cannot certify', () =
     const hidden:number[]=[];
     function bypass(n:number){const alias=hidden;alias.push(n);}
   `);
-  assert.match(safe.statement, /Ownership.bounded/);
+  assert(safe.cap === 2 && safe.writes.every(w => w.bounded));
   assert.equal(unsafe.witness.code, 'CACHE_LIMIT');
   assert.match(alias.reason, /alias/);
 });
