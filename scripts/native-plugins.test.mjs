@@ -198,20 +198,49 @@ test('local standalone setup stages npm TS and UI imports and changes invalidate
   } finally { f.cleanup(); }
 });
 
-test('example plugin survives npm pack and offline tarball installation with all platform implementations', () => {
+test('packed examples install together with the current SDK version and register their platform implementations', () => {
   const app = realpathSync(mkdtempSync(join(tmpdir(), 'anseronui packed plugin ')));
   try {
     const cache = join(app, 'cache');
-    const pack = spawnSync('npm', ['pack', '--json', '--ignore-scripts', '--cache', cache, '--pack-destination', app], {cwd: join(root, 'examples/native-plugin'), encoding:'utf8'});
-    assert.equal(pack.status, 0, pack.stderr);
-    const [metadata] = JSON.parse(pack.stdout);
+    // Only the SDK identity is needed for npm peer resolution. The consumer
+    // suite builds and runs the switch against the complete SDK archive.
+    const { name, version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+    const examples = ['native-plugin', 'native-switch', 'ui-package'].map(dir => join(root, 'examples', dir));
+    const archives = examples.map(cwd => {
+      const pack = spawnSync('npm', ['pack', '--json', '--ignore-scripts', '--cache', cache, '--pack-destination', app], {cwd, encoding:'utf8'});
+      assert.equal(pack.status, 0, pack.stderr);
+      return JSON.parse(pack.stdout)[0];
+    });
+    const metadata = archives.find(pkg => pkg.name === '@anseronui/example-device');
     for (const file of ['macos/DevicePlugin.swift', 'src/index.ts', 'src/ui.tsx', 'src/device.ts', 'ios/DevicePlugin.swift', 'android/DevicePlugin.kt', 'web/index.ts']) assert.ok(metadata.files.some(entry => entry.path === file), file);
-    write(join(app, 'package.json'), {name:'plugin-consumer', private:true});
+    // Reuse unchanged example archives across releases. Each npm install gets
+    // a fresh lockfile and an isolated SDK stub, including the negative case.
+    function installWith(sdkVersion, cwd) {
+      write(join(cwd, 'package.json'), { name: 'plugin-consumer', private: true });
+      write(join(cwd, 'sdk/package.json'), { name, version: sdkVersion });
+      return spawnSync('npm', [
+        'install', './sdk', ...archives.map(pkg => join(app, pkg.filename)), '--install-links',
+        '--offline', '--ignore-scripts', '--no-legacy-peer-deps', '--strict-peer-deps',
+        '--no-audit', '--no-fund', '--cache', cache,
+      ], {cwd, encoding:'utf8'});
+    }
+    const [major, minor] = version.split('.').map(Number);
+    for (const next of [`${major}.${minor + 1}.0`, `${major + 1}.0.0`]) {
+      const result = installWith(next, join(app, next));
+      assert.equal(result.status, 0, result.stderr);
+    }
+    const old = installWith('0.3.1', join(app, 'old'));
+    assert.notEqual(old.status, 0);
+    assert.match(old.stderr, /ERESOLVE/);
     write(join(app, 'anseronui.config.json'), {schemaVersion:2});
-    const install = spawnSync('npm', ['install', join(app, metadata.filename), '--offline', '--ignore-scripts', '--legacy-peer-deps', '--no-audit', '--no-fund', '--cache', cache], {cwd:app, encoding:'utf8'});
+    const install = installWith(version, app);
     assert.equal(install.status, 0, install.stderr);
     const plugins = discoverNativePlugins(app);
-    assert.deepEqual(plugins.map(plugin => plugin.name), ['@anseronui/example-device']);
+    assert.deepEqual(plugins.map(plugin => plugin.name), ['@anseronui/example-device', '@anseronui/example-switch', '@anseronui/example-ui']);
+    for (const plugin of plugins) {
+      const pkg = JSON.parse(readFileSync(join(plugin.root, 'package.json'), 'utf8'));
+      assert.ok(pkg.peerDependencies?.anseronui, `${plugin.name} must declare its supported SDK range`);
+    }
     for (const target of ['ios', 'android', 'web', 'macos']) generateNativePlugins(app, plugins, target);
     const generated = file => readFileSync(join(app, '.anseronui/plugins', file), 'utf8');
     for (const file of ['GeneratedMacOSPlugins.swift', 'GeneratedPlugins.swift']) {
@@ -223,8 +252,7 @@ test('example plugin survives npm pack and offline tarball installation with all
       // Execute both generated merges against factories with implicit built-ins,
       // including a second plugin which contributes its own custom component.
       for (const [platform, type, file] of [['ios','IOS','GeneratedPlugins.swift'], ['macos','MacOS','GeneratedMacOSPlugins.swift']]) {
-        const format = plugins[0][platform];
-        generateNativePlugins(app, [...plugins, { [platform]:{...format, factory:'ExtraPlugin'} }], platform);
+        generateNativePlugins(app, plugins, platform);
         const probe = join(app, 'probe.swift');
         write(probe, generated(file) + `
 @MainActor final class ${type}PlatformExtensions {
@@ -232,14 +260,14 @@ test('example plugin survives npm pack and offline tarball installation with all
     var modules = [String:Int]()
     var subscriptions = [String:Int]()
 }
-@MainActor enum ${format.factory} {
+@MainActor enum ${plugins[0][platform].factory} {
     static func createExtensions() -> ${type}PlatformExtensions {
         let value = ${type}PlatformExtensions()
         value.modules["device"] = 1
         return value
     }
 }
-@MainActor enum ExtraPlugin {
+@MainActor enum ${plugins[1][platform].factory} {
     static func createExtensions() -> ${type}PlatformExtensions {
         let value = ${type}PlatformExtensions()
         value.components["custom"] = 2

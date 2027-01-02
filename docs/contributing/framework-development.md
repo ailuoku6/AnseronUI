@@ -177,4 +177,8 @@ git tag "v${release_version}"
 git push origin "v${release_version}"
 ```
 
-后续版本先执行 `npm version patch --no-git-tag-version`，提交并推送 `package.json`、`package-lock.json` 和本次修改，再创建相应标签。同一个版本号不能再次发布。手动触发也会发布所选 ref 里的版本，所以要选择 npm 上还没有的版本。手动入口需在默认分支包含此工作流后才会出现在 Actions 中。
+发布正式版时，在仓库根目录运行 `npm version patch --no-git-tag-version`。可以把 `patch` 换成 `minor`、`major` 或目标版本号。npm 同步更新根 `package.json` 和 `package-lock.json`。提交并推送改动后，用上面的命令从根版本生成标签。
+
+仓库内的 npm 示例只声明所需 SDK 的最低版本。只有示例开始依赖更高版本的功能时，才需要提高下限。`npm test` 会用当前根版本检查示例的 peer 依赖，`consumer` 用完整 SDK 归档验证原生开关。
+
+同一个版本号不能再次发布。手动触发也会发布所选 ref 里的版本，所以要选择 npm 上还没有的版本。手动入口需在默认分支包含此工作流后才会出现在 Actions 中。

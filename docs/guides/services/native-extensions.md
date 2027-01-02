@@ -176,7 +176,7 @@ function Editor(props: { ref?: RefTarget<EditorHandle> }) {
   "type": "module",
   "files": ["src"],
   "exports": { ".": "./src/index.ts" },
-  "peerDependencies": { "anseronui": "^0.3.1" },
+  "peerDependencies": { "anseronui": "^0.4.0" },
   "anseronui": {
     "schemaVersion": 3,
     "kind": "ui",
@@ -185,7 +185,7 @@ function Editor(props: { ref?: RefTarget<EditorHandle> }) {
 }
 ```
 
-使用包含 `kind: "ui"` 支持的 SDK。本地候选包与旧版 0.3.1 同号，发布时应将 peer 依赖下限设为实际支持该协议的首个正式版本。
+从 AnseronUI 0.4.0 起支持 `kind: "ui"`。上面的第三方包假设已验证 0.4.x，发布自己的包时请按实际支持的版本填写 `peerDependencies`。仓库内的三个示例与框架一起测试，只声明所需功能的最低版本。
 
 在 `src/index.ts` 中导出 `src/account.tsx` 里的组件。包内相对引用使用 `.js` 后缀，应用从包名导入。随包发布源码，遵循 [TypeScript 编译限制](../../reference/typescript.md)。
 

@@ -4,7 +4,7 @@
   "type": "module",
   "exports": { ".": "./src/index.ts" },
   "files": ["src", "android", "ios", "macos", "harmony", "web"],
-  "peerDependencies": { "anseronui": "^0.3.1" },
+  "peerDependencies": { "anseronui": ">=0.4.0" },
   "anseronui": {
     "schemaVersion": 3,
     "typescript": "src/index.ts",
