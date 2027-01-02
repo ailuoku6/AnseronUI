@@ -100,7 +100,7 @@ function checkApp(quiet = false) {
 
 function buildApp() {
   const target = parsed.positionals[0];
-  if (!target || !["ios", "ios-device", "android", "web", "macos", "harmony"].includes(target)) throw new Error("Usage: anseronui build <ios|ios-device|android|web|macos|harmony> --config path");
+  if (!target || !["ios", "ios-device", "android", "web", "macos", "linux", "windows", "harmony"].includes(target)) throw new Error("Usage: anseronui build <ios|ios-device|android|web|macos|linux|windows|harmony> --config path");
   const config = resolve(process.cwd(), valueAfter("--config", "anseronui.config.json"));
   if (!existsSync(config)) throw new Error(`Config not found: ${config}`);
   const release = parsed.values.release ?? false;
@@ -216,17 +216,19 @@ try {
   create <directory> [--name AppName] [--application-id com.example.app] [--package specifier] [--local-framework] [--force]
   upgrade [--dry-run] [--json] [--config path]  Migrate hosts to the installed SDK
   setup | typecheck [--config path]\n  check [--config-only | --page name | --file path] [--target platform] [--config path] [--json]\n  prove [--framework] [--memory [--strict]] [--page name | --file path] [--config path] [--json]\n  prove --certify --file path [--proofs trusted.json] [--compose] [--induct step=init] [--resource acquire=release] [--config path] [--json]\n  prove --memory --file path [--target-object parameter] [--max-live N] [--strict] [--json]\n  prove --ci [--baseline file] [--framework] [--config path] [--json]\n  prove --draft | --write-contracts [--config path] [--json]\n  describe [name] [--target platform] [--json]\n  simulate <flow.yaml|flow.json> | simulate --page name [--json]\n  verify [--page name | --affected] [--json]
-  build <ios|ios-device|android|web|macos|harmony> [--release|--signed] [--config path]
+  build <ios|ios-device|android|web|macos|linux|windows|harmony> [--release|--signed] [--config path]
   run ios [--device UUID-or-name] [--no-build] [--dry-run] [--config path]
   run android [--device serial | --avd name] [--no-build] [--dry-run] [--config path]
   run harmony [--device hdc-target] [--no-build] [--dry-run] [--config path]
   run macos [--no-build] [--dry-run] [--config path]
+  run linux [--no-build] [--dry-run] [--config path]
+  run windows [--no-build] [--dry-run] [--config path]
   dev web [--config path]
   devtools [--port 8091] [--host 127.0.0.1]
   inspect <sessions|layout|accessibility|diff|logs|network|native|nodes|log-detail|network-detail|native-detail|node-detail|props|state|edit|shot> [--pager id] [--query text] [--id id] [--server URL]
   integrate <existing-project> [--name app-name] [--force]
 
-From a generated app: npm run ios / npm run android / npm run macos.
+From a generated app: npm run ios / npm run android / npm run macos / npm run linux / npm run windows.
 iOS run targets simulators. Use --release for production builds; store distribution requires platform signing credentials.`);
   }
 } catch (error) {

@@ -13,6 +13,9 @@
 | `npm run test:ci -- formal` | AST 生成、协议和运行时定理、TSX、业务和资源证明、独立无设备回放 | Lean 4.33.1 和 Lake |
 | `npm run test:ci -- layout` | 布局上游差分、Native library、WASI | C/C++、Zig、首次运行需网络 |
 | `npm run test:ci -- native` | 当前 Native Core、五类示例协议、错误堆栈、细粒度更新预算 | C/C++ 工具链 |
+| `npm run test:ci -- desktop-core` | Linux x64 glibc 2.34 和 Windows x64 GNU Core 归档的交叉编译与 C transport 链接 | Node 24+、Zig |
+| `npm run test:ci -- desktop-linux-app` | Ubuntu 上编译 GTK 4 宿主，并通过 Xvfb 打开 Core 页面、应用首个提交 | Node 24+、Zig、CMake、GTK 4、JSON-GLib、Xvfb |
+| `npm run test:ci -- desktop-windows-app` | Windows 2022 上构建 WinUI 3 宿主和 Core DLL，在 UI runner 中运行点击驱动的页面更新 | Windows 2022 runner、Node 24+、Zig、.NET 8、Windows App SDK |
 | `npm run test:ci -- wasm` | 当前 Wasm Core、五类示例协议、DevTools、细粒度更新预算 | Zig |
 | `npm run test:ci -- web` | JS Web 生产构建、10 个 Playwright WebKit 套件 | Linux / macOS、Playwright WebKit 及系统依赖 |
 | `npm run test:ci -- ios-linux` / `macos-linux` | 生产 Swift 协议测试和 Canvas 像素断言 | Ubuntu 24.04、Swift、C 编译器、libcairo2-dev |
@@ -30,6 +33,8 @@
 Web 测试首次运行前执行 `npx playwright install --with-deps webkit`，安装锁定版本的浏览器和 Linux 系统库。测试使用无头 WebKit 和本地 HTTP 资源服务，无需 Xcode 或桌面会话。
 
 Web 套件使用 JS 运行时，覆盖计时器、无障碍示例、虚拟列表和文本测量，无需 AOT 编译器或 Zig。其他平台套件自动准备编译器。Core 的输出目录共享，因此同一 checkout 内串行运行套件。`native` 和 `wasm` 最后构建专用性能 fixture；后续平台测试会重新构建主配置。
+
+`desktop-core` 在 Ubuntu 上交叉编译 Linux x64 与 Windows x64 Core，并链接 C transport 生命周期探针。`desktop-windows-app` 在 Windows 2022 runner 上构建 WinUI 3 宿主和 Core DLL，在交互桌面会话中启动页面，注入 tap 并验证 Core 更新后的第二次提交。`desktop-linux-app` 在 Ubuntu 上编译 GTK 4 宿主，并通过 Xvfb 启动当前 checkout 的 Core 页面，注入 tap 并验证更新后的第二次提交。两端目前覆盖基础 View、Text、TextInput、frame、tap、input 和文本测量。完整控件样式、图片/视频以及系统服务适配仍待实现。
 
 iOS 自动选择可用 iPhone。用 `IOS_SIMULATOR_UDID` 指定设备。Android 用 `ANDROID_SERIAL`；只有一个设备时自动选择。HarmonyOS 用 `HARMONY_DEVICE`。Android 支持 `arm64-v8a` 和 `x86_64`。设备测试自动选择目标 ABI；`ANSERONUI_ANDROID_ABI` 可指定架构。只构建时默认 `arm64-v8a`。x86_64 的异步 AOT 需要 LLVM 22+：Linux 默认使用 `clang-22`，macOS 默认使用 Homebrew LLVM。自定义路径设置 `ANSERONUI_ANDROID_LLVM_CLANG`。CI 自动安装 LLVM 22。
 

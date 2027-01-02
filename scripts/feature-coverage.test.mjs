@@ -80,7 +80,7 @@ test('every CI suite and browser test is registered with a runnable command', ()
     assert.ok(steps.length > 0, `Suite has no commands: ${name}`);
     assert.match(name, /^[a-z][a-z-]+$/);
   }
-  for (const name of ['unit', 'layout', 'native', 'wasm', 'web', 'ios', 'macos', 'ios-linux', 'macos-linux', 'android-build', 'android', 'harmony']) assert.ok(suites[name], `CI suite is missing: ${name}`);
+  for (const name of ['unit', 'layout', 'native', 'desktop-core', 'desktop-linux-app', 'desktop-windows-app', 'wasm', 'web', 'ios', 'macos', 'ios-linux', 'macos-linux', 'android-build', 'android', 'harmony']) assert.ok(suites[name], `CI suite is missing: ${name}`);
   for (const [suite, platform] of [['ios', 'ios'], ['android-build', 'android']]) {
     assert.ok(suites[suite].some(step => step.includes('scripts/test-native-icons.mjs') && step.at(-1) === platform), `Native icon compilation is missing from ${suite}`);
   }

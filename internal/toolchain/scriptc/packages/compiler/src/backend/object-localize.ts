@@ -857,16 +857,16 @@ export function mergeAndLocalizeCoffObjects(
       }
     }
   }
-  // A weak external's resolution happens at the embedder's link; a weak
-  // reference to a name this pass demotes would dangle there. scriptc's
-  // toolchains emit no weak externals in these objects — refuse rather than
-  // approximate if one ever appears against a demoted name.
+  // Weak externals carry a default-symbol index in their auxiliary record.
+  // Pass 3 remaps that index into the merged symbol table, including when
+  // localization demotes the fallback definition. Keep the weak reference
+  // so COFF linkers can apply its search policy to the remapped fallback.
   for (const object of selected) {
     for (const sym of object.symbols) {
       if (sym.storageClass !== IMAGE_SYM_CLASS_WEAK_EXTERNAL) continue;
       const target = canonical.get(sym.name);
-      if (target?.kind === "defined" && !keep.has(sym.name)) {
-        fail(`${object.label}: weak external ${sym.name} would dangle after localization`);
+      if (target?.kind === "defined" && !keep.has(sym.name) && sym.aux.length < 18) {
+        fail(`${object.label}: weak external ${sym.name} has no fallback-symbol index`);
       }
     }
   }

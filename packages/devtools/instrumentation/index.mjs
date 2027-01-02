@@ -5,7 +5,7 @@ export function debugBuildOptions(target, env = process.env) {
   // direct `build-core` invocation cannot silently produce an uninstrumented
   // inspector session simply because the caller did not export an env var.
   const enabled = env.ANSERONUI_RELEASE_BUILD !== '1' && env.ANSERONUI_DEBUG_BUILD !== '0';
-  const platform = ({'ios-simulator':'ios','ios-device':'ios','macos-arm64':'macos',native:'macos',wasm:'web'})[target] ?? target;
+  const platform = ({'ios-simulator':'ios','ios-device':'ios','macos-arm64':'macos',native:'macos',wasm:'web','linux-x64':'linux','windows-x64':'windows'})[target] ?? target;
   const endpoint = env.ANSERONUI_DEVTOOLS_ENDPOINT ?? 'http://127.0.0.1:8091/__anseronui_devtools/ingest';
   if (enabled && !/^https?:\/\//.test(endpoint)) throw new Error('ANSERONUI_DEVTOOLS_ENDPOINT must be an HTTP(S) URL');
   return { enabled, platform, endpoint: enabled ? endpoint : '' };

@@ -11,6 +11,8 @@ import { renderAppTemplate, upgradeHosts, backupNativeSources, recordNativeSourc
 import { androidABI } from './android-abi.mjs';
 import { buildHarmony, runHarmony } from './harmony-app.mjs';
 import { buildMacOS, requireMacOS, validateMacOSBuild } from './macos-app.mjs';
+import { buildLinux, runLinux } from './linux-app.mjs';
+import { buildWindows, runWindows } from './windows-app.mjs';
 import { discoverNativePlugins, generateNativePlugins, pluginBuildConfig } from './native-plugins.mjs';
 import { validateIconConfig, generateAppIcons, integrateIOSIcons } from './app-icons.mjs';
 
@@ -115,7 +117,7 @@ export function createStandalone(targetPath, { name, applicationId, force = fals
     prove: `${forward} prove`, simulate: `${forward} simulate flows/home.flow.yaml`, verify: `${forward} verify`,
     devtools: `${forward} devtools`,
     'dev:web': `${forward} dev web`,
-    ...Object.fromEntries(['web', 'ios', 'ios-device', 'android', 'macos', 'harmony'].map(platform => [`build:${platform}`, `${forward} build ${platform}`])),
+    ...Object.fromEntries(['web', 'ios', 'ios-device', 'android', 'macos', 'linux', 'windows', 'harmony'].map(platform => [`build:${platform}`, `${forward} build ${platform}`])),
     'build:web:release': `${forward} build web --release`,
     'build:ios:release': `${forward} build ios-device --release`,
     'build:android:release': `${forward} build android --release`,
@@ -123,20 +125,17 @@ export function createStandalone(targetPath, { name, applicationId, force = fals
     'build:ios:signed': `${forward} build ios-device --signed`,
     'build:android:signed': `${forward} build android --signed`,
     'build:macos:signed': `${forward} build macos --signed`,
-    'build:ios:signed': `${forward} build ios-device --signed`,
-    'build:android:signed': `${forward} build android --signed`,
-    'build:macos:signed': `${forward} build macos --signed`,
     'build:harmony:release': `${forward} build harmony --release`,
     'build:harmony:signed': `${forward} build harmony --signed`,
     harmony: `${forward} run harmony`, 'run:harmony': `${forward} run harmony`,
-    ios: `${forward} run ios`, android: `${forward} run android`, macos: `${forward} run macos`,
-    'run:ios': `${forward} run ios`, 'run:android': `${forward} run android`, 'run:macos': `${forward} run macos`,
+    ios: `${forward} run ios`, android: `${forward} run android`, macos: `${forward} run macos`, linux: `${forward} run linux`, windows: `${forward} run windows`,
+    'run:ios': `${forward} run ios`, 'run:android': `${forward} run android`, 'run:macos': `${forward} run macos`, 'run:linux': `${forward} run linux`, 'run:windows': `${forward} run windows`,
   };
   write(join(target, 'package.json'), JSON.stringify({ name: packageName, version: '0.1.0', private: true, type: 'module', engines: { node: '>=24.0.0' }, scripts, ...(!localFramework ? { dependencies: { anseronui: packageSpec ?? json(join(framework, 'package.json')).version } } : {}) }, null, 2) + '\n');
   write(join(target, 'assets/.gitkeep'), '');
   // Gradle resolves these through its root project; paths work outside the framework too.
   write(join(target, 'platforms/android/settings.gradle'), `pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }\nrootProject.name = '${displayName}'\ninclude ':app', ':render'\n`);
-  write(join(target, 'README.md'), `# ${displayName}\n\nAnseronUI 跨平台应用，应用标识 \`${identifier}\`。\n\n\`npm install\` → \`npm run setup\` → \`npm run ios\` / \`npm run android\` / \`npm run macos\`。\n\nsetup 使用 npm 包内的固定版本编译器源码构建工具链，无需 Git。iOS 需要 macOS、Xcode、模拟器 runtime 和 Python 3。macOS AppKit 需要 Apple Silicon、macOS 15+ 构建主机与 Xcode。Android 需要 SDK 35、NDK、JDK 17–22 及 arm64-v8a 或 x86_64 设备/模拟器。运行时自动选择设备 ABI；只构建时默认 ARM64，ANSERONUI_ANDROID_ABI=x86_64 可指定 x86_64。x86_64 构建还需要 LLVM 22+，可通过 ANSERONUI_ANDROID_LLVM_CLANG 指定路径。\n\n指定设备：\`npm run ios -- --device <UUID或名称>\`、\`npm run android -- --device <serial>\`，或 \`npm run android -- --avd <AVD名称>\`。\`--no-build\` 复用已有产物，\`--dry-run\` 预览操作。\n\n\`npm run check\` 检查配置、页面类型与 TSX，旧行为可加 --config-only。npm run prove 用 Lean 4.33.1 检查 TSX 降级和 @prove 业务属性，无需设备。加 -- --framework 同时核验 SDK。npm run simulate 执行计数器示例，npm run verify 验证 flows 目录。\`npm run typecheck\` 检查 TSX。\`npm run build:ios\` / \`npm run build:android\` / \`npm run build:macos\` 只构建；\`build:ios-device\` 生成未签名真机产物，需自行配置 Xcode 签名。\n\nWeb：\`npm run build:web\`，然后 \`npm run dev:web\`。Web 使用 JavaScript 运行时；开发服务器会更新 TSX 页面，无需编译 Wasm。\n\n页面位于 \`src/pages\`；页面清单位于 \`anseronui.config.json\`。${localFramework ? '本地源码模式：页面路径相对于框架目录。' : '配置中的页面、源码及 Web 路径相对于本工程，可整体移动工程。npm 依赖固定版本，提交 package-lock.json 以锁定依赖。SDK 与编译器缓存位于 .anseronui/，构建产物位于 .verification/、platforms/android/app/build/ 和 dist/web/。无需框架源码仓库。'}\n\n应用图标：已附带默认图标及浅色／深色／着色、自适应和单色资源，位于 \`assets/icons/\`。替换图片，或在 \`anseronui.config.json\` 的 \`app.icon\` 配置 1024 × 1024 不透明 PNG，或按平台指定 iOS 浅色／深色／着色及 Icon Composer、Android 自适应／单色／night 资源。运行 \`npm run check\` 后重新构建。完整说明见[应用图标文档](node_modules/anseronui/dist/sdk/docs/guides/project/app-icons.md)，本地源码模式可查看框架 \`docs/guides/project/app-icons.md\`。\n\n五端使用共享 TSX 页面；iOS、Android 与 Web 支持范围见框架文档，macOS 使用原生 AppKit Renderer；鸿蒙使用 Stage/ArkUI Native Node。鸿蒙运行：\`npm run harmony\`，构建：\`npm run build:harmony\`。需要 DevEco HarmonyOS 6.0.1/API 21 SDK 和主机 LLVM 23（HARMONY_LLVM_CLANG）。构建与签名要求见框架 docs/platforms/harmonyos.md。\n\n调试工具：另开终端运行 \`npm run devtools\`，打开 http://127.0.0.1:8091/__anseronui_devtools，再启动 Debug App。业务代码无需导入或注册 DevTools。命令行用 \`npx anseronui inspect sessions\` 获取页面 ID，再用 \`npx anseronui inspect nodes --pager <pagerId>\`、\`logs\`、\`network\`、\`native\` 检索页面信息；支持过滤、分页及单条详情。正式 Release 构建排除调试插桩。完整说明见[DevTools 文档](node_modules/anseronui/dist/sdk/docs/diagnostics/devtools.md)。\n\n原生插件：使用 \`npm install <插件包>\` 安装到生产依赖，\`npm run check\` 查看已发现插件，再重新构建目标平台。构建自动接入包内的原生源码和注册表；生成文件位于 \`.anseronui/plugins/\`，请勿手动修改。插件发布协议见 AnseronUI 框架 README。\n`);
+  write(join(target, 'README.md'), `# ${displayName}\n\nAnseronUI 跨平台应用，应用标识 \`${identifier}\`。\n\n\`npm install\` → \`npm run setup\` → \`npm run ios\` / \`npm run android\` / \`npm run macos\` / \`npm run linux\` / \`npm run windows\`。\n\nsetup 使用 npm 包内的固定版本编译器源码构建工具链，无需 Git。iOS 需要 macOS、Xcode、模拟器 runtime 和 Python 3。macOS AppKit 需要 Apple Silicon、macOS 15+ 构建主机与 Xcode。Linux 桌面构建需要 x64 Linux、CMake、GTK 4 和 JSON-GLib，glibc 基线为 2.34。Windows 桌面构建使用 WinUI 3，需要 x64 Windows、.NET 8、Windows App SDK 和 Zig，最低系统版本为 Windows 10 2004（19041）。Android 需要 SDK 35、NDK、JDK 17–22 及 arm64-v8a 或 x86_64 设备/模拟器。运行时自动选择设备 ABI；只构建时默认 ARM64，ANSERONUI_ANDROID_ABI=x86_64 可指定 x86_64。x86_64 构建还需要 LLVM 22+，可通过 ANSERONUI_ANDROID_LLVM_CLANG 指定路径。\n\n指定设备：\`npm run ios -- --device <UUID或名称>\`、\`npm run android -- --device <serial>\`，或 \`npm run android -- --avd <AVD名称>\`。\`--no-build\` 复用已有产物，\`--dry-run\` 预览操作。\n\n\`npm run check\` 检查配置、页面类型与 TSX，旧行为可加 --config-only。npm run prove 用 Lean 4.33.1 检查 TSX 降级和 @prove 业务属性，无需设备。加 -- --framework 同时核验 SDK。npm run simulate 执行计数器示例，npm run verify 验证 flows 目录。\`npm run typecheck\` 检查 TSX。\`npm run build:ios\` / \`npm run build:android\` / \`npm run build:macos\` / \`npm run build:linux\` / \`npm run build:windows\` 只构建；\`build:ios-device\` 生成未签名真机产物，需自行配置 Xcode 签名。\n\nWeb：\`npm run build:web\`，然后 \`npm run dev:web\`。Web 使用 JavaScript 运行时；开发服务器会更新 TSX 页面，无需编译 Wasm。\n\n页面位于 \`src/pages\`；页面清单位于 \`anseronui.config.json\`。${localFramework ? '本地源码模式：页面路径相对于框架目录。' : '配置中的页面、源码及 Web 路径相对于本工程，可整体移动工程。npm 依赖固定版本，提交 package-lock.json 以锁定依赖。SDK 与编译器缓存位于 .anseronui/，构建产物位于 .verification/、platforms/android/app/build/ 和 dist/web/。无需框架源码仓库。'}\n\n应用图标：已附带默认图标及浅色／深色／着色、自适应和单色资源，位于 \`assets/icons/\`。替换图片，或在 \`anseronui.config.json\` 的 \`app.icon\` 配置 1024 × 1024 不透明 PNG，或按平台指定 iOS 浅色／深色／着色及 Icon Composer、Android 自适应／单色／night 资源。运行 \`npm run check\` 后重新构建。完整说明见[应用图标文档](node_modules/anseronui/dist/sdk/docs/guides/project/app-icons.md)，本地源码模式可查看框架 \`docs/guides/project/app-icons.md\`。\n\n应用使用共享 TSX 页面。macOS 使用原生 AppKit Renderer，Linux 使用 GTK 4 宿主。Linux 首版支持基础 View、Text、TextInput、tap 和 input。Windows 使用 WinUI 3 宿主。鸿蒙使用 Stage/ArkUI Native Node。鸿蒙运行：\`npm run harmony\`，构建：\`npm run build:harmony\`。需要 DevEco HarmonyOS 6.0.1/API 21 SDK 和主机 LLVM 23（HARMONY_LLVM_CLANG）。构建与签名要求见框架 docs/platforms/harmonyos.md。\n\n调试工具：另开终端运行 \`npm run devtools\`，打开 http://127.0.0.1:8091/__anseronui_devtools，再启动 Debug App。业务代码无需导入或注册 DevTools。命令行用 \`npx anseronui inspect sessions\` 获取页面 ID，再用 \`npx anseronui inspect nodes --pager <pagerId>\`、\`logs\`、\`network\`、\`native\` 检索页面信息；支持过滤、分页及单条详情。正式 Release 构建排除调试插桩。完整说明见[DevTools 文档](node_modules/anseronui/dist/sdk/docs/diagnostics/devtools.md)。\n\n原生插件：使用 \`npm install <插件包>\` 安装到生产依赖，\`npm run check\` 查看已发现插件，再重新构建目标平台。构建自动接入包内的原生源码和注册表；生成文件位于 \`.anseronui/plugins/\`，请勿手动修改。插件发布协议见 AnseronUI 框架 README。\n`);
   writeFileSync(join(target, 'README.md'), '\nAI 开发入口见 [AGENTS.md](AGENTS.md)，其中包含 [TSX 开发 skill](.agents/skills/anseronui-development/SKILL.md) 和 [页面调试 skill](.agents/skills/anseronui-debugging/SKILL.md)。\n', { flag: 'a' });
   writeFileSync(join(target, 'README.md'), [
     ...(localFramework ? [] : ['', '升级时安装目标版本并运行 `npm run setup`。宿主入口可用 `npx anseronui upgrade --dry-run` 预览。见[升级与原生定制](node_modules/anseronui/dist/sdk/docs/guides/project/upgrade.md)。']),
@@ -150,7 +149,7 @@ export function createStandalone(targetPath, { name, applicationId, force = fals
     ...(localFramework ? [] : ['提交 package-lock.json 和需求清单。[GitHub Actions](.github/workflows/business.yml) 在 PR 中对比目标分支规则。详见[业务校验](node_modules/anseronui/dist/sdk/docs/diagnostics/agent-tools.md)。', '']),
   ].join('\n'), {flag:'a'});
   generateNativePlugins(target, []);
-  console.log(`Created independent AnseronUI app: ${target}\nApplication ID: ${identifier}\nNext: cd ${JSON.stringify(target)}${localFramework ? '' : ' && npm install'} && npm run setup && npm run ios\nAndroid: npm run android\nmacOS: npm run macos`);
+  console.log(`Created independent AnseronUI app: ${target}\nApplication ID: ${identifier}\nNext: cd ${JSON.stringify(target)}${localFramework ? '' : ' && npm install'} && npm run setup && npm run ios\nAndroid: npm run android\nmacOS: npm run macos\nLinux: npm run linux`);
 }
 
 export function upgradeStandalone(configPath, dryRun) {
@@ -257,7 +256,7 @@ function javaEnvironment(env) {
 }
 export function buildStandalone(configPath, target, { release = false, signed = false, androidAbi } = {}) {
   release ||= signed;
-  if (!['web', 'ios', 'ios-device', 'android', 'macos', 'harmony'].includes(target)) throw new Error('Expected web, ios, ios-device, android, or macos');
+  if (!['web', 'ios', 'ios-device', 'android', 'macos', 'linux', 'windows', 'harmony'].includes(target)) throw new Error('Expected web, ios, ios-device, android, macos, linux, or windows');
   if (signed && target.startsWith('ios') && !process.env.ANSERONUI_IOS_TEAM_ID) throw new Error('Set ANSERONUI_IOS_TEAM_ID to create a signed iOS distribution IPA.');
   if (signed && target === 'android' && !['ANSERONUI_ANDROID_KEYSTORE','ANSERONUI_ANDROID_STORE_PASSWORD','ANSERONUI_ANDROID_KEY_ALIAS','ANSERONUI_ANDROID_KEY_PASSWORD'].every(name => process.env[name])) throw new Error('Set ANSERONUI_ANDROID_KEYSTORE, ANSERONUI_ANDROID_STORE_PASSWORD, ANSERONUI_ANDROID_KEY_ALIAS, and ANSERONUI_ANDROID_KEY_PASSWORD to create signed Android artifacts.');
   if (signed && target === 'macos' && !process.env.ANSERONUI_MACOS_SIGN_IDENTITY) throw new Error('Set ANSERONUI_MACOS_SIGN_IDENTITY to a Developer ID Application certificate for signed distribution.');
@@ -266,7 +265,7 @@ export function buildStandalone(configPath, target, { release = false, signed = 
   const ctx = setupStandalone(configPath);
   const { app, config, file, framework } = ctx;
   const plugins = discoverNativePlugins(app);
-  generateNativePlugins(app, plugins, target);
+  generateNativePlugins(app, plugins, ['linux', 'windows'].includes(target) ? undefined : target);
   if (target !== 'web' && config.schemaVersion === 2 && (!existsSync(join(framework, '.compiler-fingerprint')) || readFileSync(join(framework, '.compiler-fingerprint'), 'utf8') !== readFileSync(join(framework, '.sdk-fingerprint'), 'utf8'))) throw new Error('SDK changed; run npm run setup before building.');
   if (target !== 'web' && !existsSync(join(framework, 'internal/toolchain/scriptc/packages/compiler/dist/index.js'))) throw new Error('Run npm run setup from the app first.');
   const env = { ...(target === 'android' ? javaEnvironment(androidEnvironment()) : process.env), ANSERONUI_DEBUG_BUILD: release ? '0' : '1', ANSERONUI_RELEASE_BUILD: release ? '1' : '0' };
@@ -284,8 +283,8 @@ export function buildStandalone(configPath, target, { release = false, signed = 
   }
   writeFileSync(fd, JSON.stringify({ pid: process.pid, config: file }));
   try {
-    const icons = ['web','macos','harmony'].includes(target) ? undefined : generateAppIcons(app, config, target);
-    const coreTarget = { ios: release ? 'ios-device' : 'ios-simulator', 'ios-device': 'ios-device', android: 'android', macos: 'macos-arm64', harmony:'harmony' }[target];
+    const icons = ['web','macos','linux','windows','harmony'].includes(target) ? undefined : generateAppIcons(app, config, target);
+    const coreTarget = { ios: release ? 'ios-device' : 'ios-simulator', 'ios-device': 'ios-device', android: 'android', macos: 'macos-arm64', linux: 'linux-x64', windows: 'windows-x64', harmony:'harmony' }[target];
     let core;
     let localCore;
     if (target !== 'web') {
@@ -301,6 +300,8 @@ export function buildStandalone(configPath, target, { release = false, signed = 
     }
     if (target === 'harmony') buildHarmony({framework,app,config,core:localCore,standalone:true,release,requireSignature:signed,plugins});
     else if (target === 'macos') buildMacOS({framework,app,config,core:localCore,standalone:true,release,requireSignature:signed});
+    else if (target === 'linux') buildLinux({framework,app,config,core:localCore,standalone:true,release});
+    else if (target === 'windows') buildWindows({framework,app,config,core:localCore,standalone:true,release});
     else if (target === 'web') run(process.execPath, [join(framework, 'scripts/web-app.mjs'), 'build', resolve(framework, config.web.viteConfig), app, configPath], { cwd: framework });
     else if (target === 'android') {
       if (signed && !['ANSERONUI_ANDROID_KEYSTORE','ANSERONUI_ANDROID_STORE_PASSWORD','ANSERONUI_ANDROID_KEY_ALIAS','ANSERONUI_ANDROID_KEY_PASSWORD'].every(name => process.env[name])) throw new Error('Set ANSERONUI_ANDROID_KEYSTORE, ANSERONUI_ANDROID_STORE_PASSWORD, ANSERONUI_ANDROID_KEY_ALIAS, and ANSERONUI_ANDROID_KEY_PASSWORD to create signed Android artifacts.');
@@ -399,7 +400,7 @@ async function untilReady(check, description, timeout = 180000) {
   throw new Error(`Timed out waiting for ${description}.`);
 }
 export async function runStandalone(configPath, target, options = {}) {
-  if (!['ios', 'android', 'macos', 'harmony'].includes(target)) throw new Error('run supports ios (simulator), android, macos, or harmony.');
+  if (!['ios', 'android', 'macos', 'linux', 'windows', 'harmony'].includes(target)) throw new Error('run supports ios (simulator), android, macos, linux, windows, or harmony.');
   if (target === 'macos' && (options.device || options.avd)) throw new Error('macOS runs locally; --device and --avd are not supported.');
   if (options.device && options.avd) throw new Error('Choose --device or --avd, not both.');
   if (target === 'ios' && options.avd) throw new Error('--avd is Android-only.');
@@ -414,6 +415,20 @@ export async function runStandalone(configPath, target, options = {}) {
     runHarmony({app,device:options.device});return;
   }
   const { app, config } = appContext(configPath);
+  if (target === 'linux') {
+    if (options['dry-run']) { console.log(JSON.stringify({ platform: 'linux', build: !options['no-build'], applicationId: config.app.applicationId, steps: ['build GTK 4 host and Core', 'launch locally'] }, null, 2)); return; }
+    if (process.platform !== 'linux') throw new Error('Linux desktop apps require a Linux host.');
+    if (!options['no-build']) buildStandalone(configPath, target);
+    runLinux(app, config);
+    return;
+  }
+  if (target === 'windows') {
+    if (options['dry-run']) { console.log(JSON.stringify({ platform: 'windows', build: !options['no-build'], applicationId: config.app.applicationId, steps: ['build WinUI 3 host and Core DLL', 'launch locally'] }, null, 2)); return; }
+    if (process.platform !== 'win32') throw new Error('Windows desktop apps require a Windows host.');
+    if (!options['no-build']) buildStandalone(configPath, target);
+    runWindows(app, config);
+    return;
+  }
   if (target === 'macos') {
     if (options['dry-run']) {
       console.log(JSON.stringify({platform:target,build:!options['no-build'],applicationId:config.app.applicationId,steps:[...(!options['no-build'] ? ['build'] : []),'validate app','launch locally']},null,2));

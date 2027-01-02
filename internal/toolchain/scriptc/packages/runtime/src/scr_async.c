@@ -8063,7 +8063,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       if (kids && due > now + SCR_CHILD_POLL_MS) due = now + SCR_CHILD_POLL_MS;
       if (due > now) {
         double wait = due - now;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SCR_LIB)
         if (renames_wait) {
           scr_fs_renames_wait(wait);
         } else
@@ -8195,7 +8195,7 @@ static bool scr_loop_run_pass(ScrPromise *top_level, bool first_checkpoint) {
       now = scr_now_ms(); /* woke early on an exit, or hit the deadline */
     } else {
       if (kids && due > now + SCR_CHILD_POLL_MS) due = now + SCR_CHILD_POLL_MS;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(SCR_LIB)
       if (renames_wait && due > now) {
         scr_fs_renames_wait(due - now); /* a completion ends the sleep early */
         now = scr_now_ms();

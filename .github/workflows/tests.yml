@@ -105,7 +105,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [layout, native, wasm, web, ios-linux, macos-linux]
+        suite: [layout, native, desktop-core, desktop-linux-app, wasm, web, ios-linux, macos-linux]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -125,6 +125,11 @@ jobs:
           swiftc --version
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libcairo2-dev
+      - name: Install GTK desktop build and virtual display dependencies
+        if: matrix.suite == 'desktop-linux-app'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake libgtk-4-dev libjson-glib-dev xvfb xauth dbus-x11
       - name: Install WebKit and system dependencies
         if: matrix.suite == 'web'
         run: npx --no-install playwright install --with-deps webkit
@@ -145,6 +150,35 @@ jobs:
             .verification/layout/summary.json
             .verification/layout/*.stderr
             .verification/performance/*.json
+          if-no-files-found: warn
+
+  desktop-windows:
+    name: Windows x64 WinUI application
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.15.2'
+      - run: npm ci --ignore-scripts
+      - run: npm run test:ci -- desktop-core
+      - run: npm run test:ci -- desktop-windows-app
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: test-desktop-windows
+          path: |
+            .verification/tests/desktop-core/
+            .verification/tests/desktop-windows-app/
+            .verification/windows/smoke.log
           if-no-files-found: warn
 
   android-build:
@@ -309,7 +343,7 @@ jobs:
   complete:
     name: Full test gate
     if: always()
-    needs: [unit, consumer, formal, runtime, ios, macos, openharmony, android-build, device-config, android, harmony]
+    needs: [unit, consumer, formal, runtime, desktop-windows, ios, macos, openharmony, android-build, device-config, android, harmony]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

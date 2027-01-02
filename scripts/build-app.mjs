@@ -4,6 +4,8 @@ import { readFileSync, writeFileSync, mkdirSync, copyFileSync, readdirSync } fro
 import { androidABI } from './android-abi.mjs';
 import { buildHarmony } from './harmony-app.mjs';
 import { buildMacOS, requireMacOS } from './macos-app.mjs';
+import { buildLinux } from './linux-app.mjs';
+import { buildWindows } from './windows-app.mjs';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { generateAppIcons, integrateIOSIcons, integrateAndroidIcons } from './app-icons.mjs';
@@ -31,6 +33,12 @@ if (target === 'harmony') {
   requireMacOS();
   run(process.execPath,['scripts/build-core.mjs','macos-arm64',...coreArgs]);
   buildMacOS({framework:process.cwd(),app:process.cwd(),config:appConfig ?? JSON.parse(readFileSync('anseronui.config.json','utf8')),core:join(process.cwd(),'.verification/core-macos-arm64'),release,requireSignature:signed});
+} else if (target === 'linux') {
+  run(process.execPath,['scripts/build-core.mjs','linux-x64',...coreArgs]);
+  buildLinux({framework:process.cwd(),app:process.cwd(),config:iconConfig,core:join(process.cwd(),'.verification/core-linux-x64')});
+} else if (target === 'windows') {
+  run(process.execPath,['scripts/build-core.mjs','windows-x64',...coreArgs]);
+  buildWindows({framework:process.cwd(),app:process.cwd(),config:iconConfig,core:join(process.cwd(),'.verification/core-windows-x64')});
 } else if (target === 'ios' || target === 'ios-device') {
   run(process.execPath,['scripts/build-core.mjs',target==='ios'?'ios-simulator':'ios-device', ...coreArgs]);
   run('python3',['scripts/generate-ios-project.py']);
@@ -92,4 +100,4 @@ if (target === 'harmony') {
   // building the framework demo.
   if (config && resolve(config) !== resolve('anseronui.config.json') && !appConfig?.web?.viteConfig) throw new Error('Configured app must provide web.viteConfig before building a Web host');
   run(process.execPath,['node_modules/vite/bin/vite.js','build','--config', appConfig?.web?.viteConfig ?? 'examples/native/web/vite.config.ts']);
-} else throw new Error('Expected ios, ios-device, android, macos, or web');
+} else throw new Error('Expected ios, ios-device, android, macos, linux, windows, or web');

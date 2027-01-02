@@ -15,7 +15,7 @@ test('Core stamp detects protocol, page, compiler and config changes without dep
   try {
     const config = { sourceDirs: ['examples/page'], pages: [{ source: 'examples/page/page.tsx' }] };
     write('anseronui.config.json', JSON.stringify(config));
-    for (const path of [...androidCompilerInputs, 'scripts/stage-core.mjs', 'scripts/core-inputs.mjs', 'scripts/build-core.mjs', 'scripts/android-abi.mjs',
+    for (const path of [...androidCompilerInputs, 'scripts/stage-core.mjs', 'scripts/core-inputs.mjs', 'scripts/build-core.mjs', 'scripts/native-targets.mjs', 'scripts/android-abi.mjs',
       'internal/toolchain/build-library.mjs', 'internal/toolchain/scriptc.vendor.json', 'internal/toolchain/async-embedding.patch', 'scripts/harmony-library.mjs', 'scripts/harmony-sdk.mjs',
       'internal/toolchain/harmony-api21.patch', 'packages/core/native/profile.json',
       'packages/core/native/framework.profile.json', 'packages/core/native/business.profile.json', 'scripts/prepare-compiler.mjs',

@@ -1,0 +1,11 @@
+{
+  "buildId": "anseronui-linux-smoke",
+  "app": {
+    "name": "AnseronUI Linux Smoke",
+    "applicationId": "org.anseronui.smoke.linux"
+  },
+  "sourceDirs": ["scripts/testing/fixtures/desktop-linux"],
+  "pages": [
+    { "name": "smoke", "source": "scripts/testing/fixtures/desktop-linux/page.tsx", "export": "smokePage" }
+  ]
+}

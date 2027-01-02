@@ -1,10 +1,16 @@
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 
 // Terminate the whole command tree on timeout or cancellation, including Core
 // probes and Gradle/Xcode children. A hung child must not hold a runner forever.
 export function command(bin, args, { timeout = 30 * 60_000, log, ...options } = {}) {
+  if (process.platform === 'win32' && ['npm', 'npx'].includes(bin)) {
+    const npmCLI = process.env.npm_execpath ?? join(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js');
+    args = [bin === 'npx' ? join(dirname(npmCLI), 'npx-cli.js') : npmCLI, ...args];
+    bin = process.execPath;
+  }
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32', ...options });
     let stopped;

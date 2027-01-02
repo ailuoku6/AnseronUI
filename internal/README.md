@@ -9,6 +9,7 @@
 - [细粒度更新设计审查](design/fine-grained-reactivity-review.md)：历史反例与核对证据；处理结果见最终设计。
 - [HarmonyOS 原生支持](design/harmonyos-native-support.md)：平台架构、实现计划和验收边界。
 - [macOS 与 HarmonyOS 支持方案](design/macos-harmony-support.md)：平台方案和实施记录。
+- [Linux 与 Windows 桌面应用支持方案](design/linux-windows-desktop-support.md)：Renderer、Core target、构建、CI 和分发计划。
 - [Flexily 与 scriptc 适配](design/flexily-scriptc-adaptation.md)：布局源码的静态编译适配证据。
 - [布局库调研](design/ts-layout-libraries-research.md)：布局实现选型资料。
 - [框架实施状态记录](design/framework-implementation-status.md)：阶段性验证快照。

@@ -112,6 +112,8 @@ flowchart TD
 - `ios-device`：iOS arm64；
 - `android`：Android arm64；
 - `wasm`：Wasm32 WASI reactor。
+- `linux-x64`：Linux x64、glibc 2.34 基线 Core。
+- `windows-x64`：Windows x64 Core archive，按 Windows 10 基线。
 
 原生目标分别产出独立 Framework Core 与 Business Bundle archive，再合并组合适配器供现有 transport 链接；Android 最终生成 `libanseronui.so`，iOS 通过 Swift/C binding 调用。Web 使用 Vite 编译 TSX 和 TypeScript，产出 JavaScript。显式选择 `build:core:wasm` 时产出两个 Wasm reactor，由组合 adapter 串行调用。iOS 构建固定 arm64。Android 支持 arm64-v8a 和 x86_64，默认构建 arm64-v8a，运行时按设备选择 ABI。
 

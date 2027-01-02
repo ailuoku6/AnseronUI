@@ -1,0 +1,26 @@
+cmake_minimum_required(VERSION 3.20)
+project(anseronui_linux_host LANGUAGES C)
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
+pkg_check_modules(JSON_GLIB REQUIRED IMPORTED_TARGET json-glib-1.0)
+
+add_executable(anseronui-linux-host src/gtk-host.c ../core/native/transport.c)
+target_compile_features(anseronui-linux-host PRIVATE c_std_11)
+target_compile_options(anseronui-linux-host PRIVATE -Wall -Wextra -Werror)
+target_include_directories(anseronui-linux-host PRIVATE ../core/native/include)
+target_link_libraries(anseronui-linux-host PRIVATE PkgConfig::GTK4 PkgConfig::JSON_GLIB "${ANSERONUI_CORE_ARCHIVE}" m)
+target_link_options(anseronui-linux-host PRIVATE -fsanitize=undefined)
+
+if(NOT DEFINED ANSERONUI_CORE_ARCHIVE)
+  message(FATAL_ERROR "ANSERONUI_CORE_ARCHIVE must point to the app's entry.lib.a")
+endif()
+
+if(ANSERONUI_RENDERER_TESTS)
+  add_executable(anseronui-linux-renderer-test test/renderer.c ../core/native/transport.c)
+  target_compile_features(anseronui-linux-renderer-test PRIVATE c_std_11)
+  target_compile_options(anseronui-linux-renderer-test PRIVATE -Wall -Wextra -Werror)
+  target_include_directories(anseronui-linux-renderer-test PRIVATE ../core/native/include)
+  target_link_libraries(anseronui-linux-renderer-test PRIVATE "${ANSERONUI_CORE_ARCHIVE}" PkgConfig::GTK4 PkgConfig::JSON_GLIB m)
+  target_link_options(anseronui-linux-renderer-test PRIVATE -fsanitize=undefined)
+endif()

@@ -280,6 +280,34 @@ test('macOS scaffolds an AppKit host and runs locally with explicit artifact val
   } finally { f.cleanup(); }
 });
 
+test('Linux scaffolds a GTK host, exposes build and run commands, and previews local launch', () => {
+  const f = fixture();
+  try {
+    const pkg = JSON.parse(readFileSync(join(f.app, 'package.json'), 'utf8'));
+    assert.match(pkg.scripts['build:linux'], /build linux/);
+    assert.match(pkg.scripts.linux, /run linux/);
+    assert.match(pkg.scripts['run:linux'], /run linux/);
+    const preview = appCLI(f, ['run', 'linux', '--dry-run']);
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.equal(JSON.parse(preview.stdout).platform, 'linux');
+    assert.match(JSON.parse(preview.stdout).steps.join(' '), /build GTK 4 host and Core/);
+  } finally { f.cleanup(); }
+});
+
+test('Windows scaffolds the WinUI host, exposes build and run commands, and previews local launch', () => {
+  const f = fixture();
+  try {
+    const pkg = JSON.parse(readFileSync(join(f.app, 'package.json'), 'utf8'));
+    assert.match(pkg.scripts['build:windows'], /build windows/);
+    assert.match(pkg.scripts.windows, /run windows/);
+    assert.match(pkg.scripts['run:windows'], /run windows/);
+    assert.match(readFileSync(join(f.app, 'README.md'), 'utf8'), /Windows App SDK/);
+    const preview = appCLI(f, ['run', 'windows', '--dry-run']);
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.equal(JSON.parse(preview.stdout).platform, 'windows');
+  } finally { f.cleanup(); }
+});
+
 test('upgrade previews exact legacy hosts, backs them up and leaves custom or missing files alone', t => {
   const directory = mkdtempSync(join(tmpdir(), 'anseronui upgrade '));
   t.after(() => rmSync(directory, { recursive: true, force: true }));

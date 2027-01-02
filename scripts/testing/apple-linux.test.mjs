@@ -22,6 +22,8 @@ test('all workflows schedule Linux runners, including optional device jobs', () 
     for (const [id, job] of Object.entries(workflow(file).jobs)) {
       if (job.uses) {
         assert.match(job.uses, /^\.\/\.github\/workflows\//);
+      } else if (id === 'desktop-windows') {
+        assert.equal(job['runs-on'], 'windows-2022', file + ' ' + id);
       } else if (Array.isArray(job['runs-on'])) {
         assert.deepEqual(job['runs-on'], ['self-hosted', 'Linux', 'X64', 'anseronui-harmony']);
         assert.ok(job.if.includes("github.event_name != 'pull_request'"));
@@ -38,7 +40,13 @@ test('every Tests entry requires Linux probes and both native guest renders', ()
   assert.deepEqual(on.push['tags-ignore'], ['v*']);
   for (const event of ['pull_request', 'workflow_dispatch', 'workflow_call']) assert.ok(event in on);
   assert.equal(jobs.runtime.strategy['fail-fast'], false);
-  assert.deepEqual(jobs.runtime.strategy.matrix.suite, ['layout','native','wasm','web','ios-linux','macos-linux']);
+  assert.deepEqual(jobs.runtime.strategy.matrix.suite, ['layout','native','desktop-core','desktop-linux-app','wasm','web','ios-linux','macos-linux']);
+  assert.ok(jobs.runtime.steps.some(step => step.if === "matrix.suite == 'desktop-linux-app'" && step.run.includes('libgtk-4-dev')));
+  assert.equal(jobs['desktop-windows']['runs-on'], 'windows-2022');
+  assert.ok(jobs['desktop-windows'].steps.some(step => step.run === 'npm run test:ci -- desktop-core'));
+  assert.ok(jobs['desktop-windows'].steps.some(step => step.run === 'npm run test:ci -- desktop-windows-app'));
+  assert.ok(jobs['desktop-windows'].steps.some(step => step.uses === 'actions/setup-dotnet@v4'));
+  assert.ok(jobs.complete.needs.includes('desktop-windows'));
   assert.ok(jobs.complete.needs.includes('runtime'));
   const benchmark = workflow('platform-benchmarks.yml').jobs;
   for (const [platform, file] of [['ios', 'idroid.yml'], ['macos', 'embercore.yml']]) {

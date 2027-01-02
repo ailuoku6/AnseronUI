@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 const directories = [
   ...['core', 'ui', 'layout', 'flexily', 'protocol', 'ui-compiler', 'render-web', 'devtools'].map(name => `packages/${name}/src`),
   'packages/devtools/native', 'packages/devtools/instrumentation',
-  'packages/core/native', 'packages/render-harmony/src', 'packages/render-ios/Sources', 'packages/render-macos/Sources',
+  'packages/core/native', 'packages/render-harmony/src', 'packages/render-ios/Sources', 'packages/render-macos/Sources', 'packages/render-linux/src', 'packages/render-windows',
   'packages/render-android/src/main/java', 'packages/render-android/src/main/cpp',
   'scripts/templates/app', 'scripts/agent', 'scripts/hosts',
 ];
@@ -19,10 +19,11 @@ const files = [
   'docs/guides/navigation/timers.md', 'docs/guides/services/native-services.md', 'docs/guides/services/native-extensions.md',
   'docs/diagnostics/agent-tools.md', 'docs/diagnostics/devtools.md', 'docs/diagnostics/performance.md', 'docs/diagnostics/error-stacks.md',
   'packages/render-macos/Package.swift', 'packages/flexily/LICENSE', 'packages/render-ios/Package.swift',
+  'packages/render-linux/CMakeLists.txt',
   'packages/render-android/src/main/AndroidManifest.xml',
   'internal/toolchain/build-library.mjs', 'internal/toolchain/harmony-api21.patch', 'docs/platforms/harmonyos.md', 'internal/toolchain/async-embedding.patch', 'internal/toolchain/scriptc.vendor.json',
   ...['anseronui', 'devtools-cli', 'standalone-app', 'host-upgrade', 'native-plugins', 'sdk-files', 'prepare-compiler', 'prepare-tools',
-    'android-abi', 'ios-benchmark', 'macos-app', 'harmony-app', 'harmony-library', 'harmony-sdk', 'app-icons', 'web-app', 'web-runtime', 'build-core', 'build-app', 'stage-core', 'core-inputs', 'lower-timers'].map(name => `scripts/${name}.mjs`),
+    'android-abi', 'native-targets', 'ios-benchmark', 'macos-app', 'linux-app', 'windows-app', 'harmony-app', 'harmony-library', 'harmony-sdk', 'app-icons', 'web-app', 'web-runtime', 'build-core', 'build-app', 'stage-core', 'core-inputs', 'lower-timers'].map(name => `scripts/${name}.mjs`),
 ];
 export const toolchainHost = `${process.platform}-${process.arch}${process.platform === 'linux' ? (process.report.getReport().header.glibcVersionRuntime ? '-gnu' : '-musl') : process.platform === 'win32' ? '-msvc' : ''}`;
 export const sdkAliases = Object.fromEntries([
@@ -42,7 +43,7 @@ export function sdkFiles(root) {
   function walk(path) {
     for (const entry of readdirSync(join(root, path), { withFileTypes: true })) {
       const next = `${path}/${entry.name}`;
-      if ((entry.name === 'AGENTS.md' && next !== 'scripts/templates/app/AGENTS.md') || ['.DS_Store', '__pycache__', 'node_modules', 'test', 'tests'].includes(entry.name)) continue;
+      if (entry.name.startsWith('._') || (entry.name === 'AGENTS.md' && next !== 'scripts/templates/app/AGENTS.md') || ['.DS_Store', '__pycache__', 'node_modules', 'bin', 'obj', 'test', 'tests'].includes(entry.name)) continue;
       if (entry.isDirectory()) walk(next); else result.push(next);
     }
   }

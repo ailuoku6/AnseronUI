@@ -7,6 +7,7 @@ import { homedir } from 'node:os';
 import { coreFingerprint, frameworkFingerprint, businessFingerprint } from './core-inputs.mjs';
 import { createHash } from 'node:crypto';
 import { androidABI, androidTargetIdentity } from './android-abi.mjs';
+import { desktopCoreTargets } from './native-targets.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 process.chdir(root);
 const rawArgs = process.argv.slice(2);
@@ -18,7 +19,7 @@ if (args.length > 2 || args.some(arg => arg.startsWith('--'))) throw new Error('
 const target = args[0] ?? 'native';
 const configPath = args[1] ?? process.env.ANSERONUI_CONFIG;
 const android = target === 'android' ? androidABI() : null;
-const targets = { native:'', 'macos-arm64':'', 'ios-simulator':'aarch64-apple-ios-simulator', 'ios-device':'aarch64-apple-ios', android:android?.target, harmony:'aarch64-linux-ohos', wasm:'wasm32-wasi' };
+const targets = { native:'', 'macos-arm64':'', 'ios-simulator':'aarch64-apple-ios-simulator', 'ios-device':'aarch64-apple-ios', android:android?.target, harmony:'aarch64-linux-ohos', wasm:'wasm32-wasi', ...Object.fromEntries(Object.entries(desktopCoreTargets).map(([name, target]) => [name, target.triple])) };
 if (target === 'macos-arm64' && (process.platform !== 'darwin' || process.arch !== 'arm64')) throw new Error('macOS currently requires an Apple Silicon Mac and Xcode.');
 if (!(target in targets)) throw new Error(`Unknown target ${target}: ${Object.keys(targets).join(', ')}`);
 function run(command, args, env = process.env) {
@@ -33,7 +34,7 @@ function output(command, args) {
 }
 if (!existsSync('internal/toolchain/scriptc/packages/compiler/dist/index.js')) throw new Error('Run npm run prepare:compiler first');
 
-const env = {...process.env, SCRIPTC_TARGET:targets[target], SCRIPTC_CC:['native','macos-arm64'].includes(target) ? 'clang' : 'zigcc', ZIG_GLOBAL_CACHE_DIR:resolve('.verification/zig-cache')};
+const env = {...process.env, SCRIPTC_TARGET:targets[target], SCRIPTC_CC:['native','macos-arm64'].includes(target) ? 'clang' : 'zigcc', ZIG_GLOBAL_CACHE_DIR:resolve('.verification/zig-cache'), ZIG_LOCAL_CACHE_DIR:resolve('.verification/zig-local-cache')};
 // Use the selected Xcode SDK rather than inheriting a Homebrew clang config with a stale sysroot.
 if (['native','macos-arm64'].includes(target) && process.platform === 'darwin') {
   const compiler = output('xcrun',['--find','clang']);
@@ -50,7 +51,7 @@ if (target === 'android') {
   env.ANDROID_NDK_ROOT ??= join(ndks, readdirSync(ndks).sort((a,b)=>b.localeCompare(a,undefined,{numeric:true}))[0]);
 }
 const harmonySDK = process.env.HARMONY_NATIVE_SDK ?? '/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/native';
-const targetIdentity = target === 'harmony' ? {platform:'harmony', arch:'arm64', minimumApi:21, sdk:JSON.parse(readFileSync(join(harmonySDK,'oh-uni-package.json'),'utf8')), compiler:output(join(harmonySDK,'llvm/bin/clang'),['--version']), llvm:output(process.env.HARMONY_LLVM_CLANG ?? '/opt/homebrew/opt/llvm/bin/clang',['--version'])} : target === 'macos-arm64' ? { platform: 'macos', arch: 'arm64', deploymentTarget: '14.0', sdk: output('xcrun',['--sdk','macosx','--show-sdk-version']), xcode: output('xcodebuild',['-version']), compiler: output('xcrun',['clang','--version']) } : target === 'android' ? { ...androidTargetIdentity(env), ...(android.abi === 'x86_64' ? { llvm: output(env.SCRIPTC_ANDROID_LLVM_CLANG, ['--version']) } : {}) } : null;
+const targetIdentity = target === 'harmony' ? {platform:'harmony', arch:'arm64', minimumApi:21, sdk:JSON.parse(readFileSync(join(harmonySDK,'oh-uni-package.json'),'utf8')), compiler:output(join(harmonySDK,'llvm/bin/clang'),['--version']), llvm:output(process.env.HARMONY_LLVM_CLANG ?? '/opt/homebrew/opt/llvm/bin/clang',['--version'])} : target === 'macos-arm64' ? { platform: 'macos', arch: 'arm64', deploymentTarget: '14.0', sdk: output('xcrun',['--sdk','macosx','--show-sdk-version']), xcode: output('xcodebuild',['-version']), compiler: output('xcrun',['clang','--version']) } : target === 'android' ? { ...androidTargetIdentity(env), ...(android.abi === 'x86_64' ? { llvm: output(env.SCRIPTC_ANDROID_LLVM_CLANG, ['--version']) } : {}) } : desktopCoreTargets[target] ? { ...desktopCoreTargets[target], zigVersion: output('zig',['version']) } : null;
 const devtools = debugBuildOptions(target);
 const configuration = configPath ?? 'anseronui.config.json';
 const destination = resolve('.verification/core-' + target);
@@ -107,16 +108,25 @@ if (target === 'wasm') {
     if (!host) throw new Error('No NDK toolchain for this host');
     compiler = join(prebuilt,host,'bin',android.clang);
     archiver = join(prebuilt,host,'bin/llvm-ar');
+  } else if (target === 'linux-x64') {
+    compileFlags = ['-target',desktopCoreTargets[target].bridgeTriple];
+    compiler = 'zig';
+    archiver = 'zig';
+  } else if (target === 'windows-x64') {
+    compileFlags = ['-target',desktopCoreTargets[target].bridgeTriple];
+    compiler = 'zig';
+    archiver = 'zig';
   }
-  run(compiler, [...compileFlags,'-fPIC','-I','packages/core/native/include','-c','packages/core/native/split_bridge.c','-o',object],env);
+  const compilerArgs = compiler === 'zig' ? ['cc', ...compileFlags] : compileFlags;
+  run(compiler, [...compilerArgs,'-fPIC','-I','packages/core/native/include','-c','packages/core/native/split_bridge.c','-o',object],env);
   const combined = join(destination,'entry.lib.a');
   rmSync(combined,{force:true});
-  if (process.platform === 'darwin' && !['android','harmony'].includes(target)) {
+  if (process.platform === 'darwin' && !['android','harmony','linux-x64','windows-x64'].includes(target)) {
     run('xcrun',['libtool','-static','-o',combined,object,artifacts.framework,artifacts.business],env);
   } else {
     // MRI adds archive members rather than embedding nested archive files.
     const script = `CREATE ${combined}\nADDMOD ${object}\nADDLIB ${artifacts.framework}\nADDLIB ${artifacts.business}\nSAVE\nEND\n`;
-    const result = spawnSync(archiver,['-M'],{input:script,encoding:'utf8',env});
+    const result = spawnSync(archiver, archiver === 'zig' ? ['ar','-M'] : ['-M'],{input:script,encoding:'utf8',env});
     if(result.status !== 0) throw new Error(result.stderr || 'Archive merge failed');
   }
 }

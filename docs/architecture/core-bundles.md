@@ -58,13 +58,15 @@ npm run build:web
 npm run build:core:native
 npm run build:core:ios
 npm run build:core:wasm
-# 单独预编译可复用内核；target 可为 native/ios-simulator/ios-device/android/wasm
+# 单独预编译可复用内核；target 可为 native/ios-simulator/ios-device/android/harmony/wasm/linux-x64/windows-x64
 npm run build:framework -- ios-simulator
 # 要求对应内核缓存已存在且有效，只编译业务、链接组合产物
 npm run build:business -- ios-simulator
 ```
 
 构建器分别检查两份源码指纹、目标平台、ABI 和产物 SHA-256：有效时输出 `Reusing framework` / `Reusing business`；缺失、被修改或输入变化时只编译受影响部分。
+
+Linux x64 与 Windows x64 Core 目标可分别用 `npm run build:core:linux` 和 `npm run build:core:windows` 构建。它们只生成静态 Core 归档。完整应用构建命令 `npm run build:linux` 会链接 GTK 4 宿主，`npm run build:windows` 会链接 Core DLL 并发布 WinUI 3 宿主。GTK 依赖 CMake、GTK 4 和 JSON-GLib。Windows 依赖 x64 Windows、Zig、.NET 8 和 Windows App SDK。
 
 | 路径 | 内容 |
 | --- | --- |

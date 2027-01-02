@@ -8,6 +8,7 @@
 npm run ios
 npm run android
 npm run macos
+npm run linux
 npm run harmony
 ```
 
@@ -55,6 +56,8 @@ npm run build:ios
 npm run build:ios-device
 npm run build:android
 npm run build:macos
+npm run build:linux
+npm run build:windows
 npm run build:web
 npm run build:harmony
 ```
@@ -94,6 +97,8 @@ HarmonyOS 签名要求见[HarmonyOS](../platforms/harmonyos.md)。
 | iOS 未签名真机 | `.verification/ios-device/Build/Products/Debug-iphoneos/App.app` |
 | Android Debug | `platforms/android/app/build/outputs/apk/debug/app-debug.apk` |
 | macOS | `.verification/macos/App.app` |
+| Linux x64 | `.verification/linux/build/anseronui-linux-host` |
+| Windows x64 | `.verification/windows/publish/AnseronUI.WindowsHost.exe` and `anseronui.dll` |
 | Web | `dist/web` |
 
 iOS 模拟器构建使用临时签名（`CODE_SIGN_IDENTITY=-`），不要求开发团队。真机构建输出未签名产物，供 Xcode 配置。
